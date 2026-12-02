@@ -72,7 +72,7 @@ class McpToolDetailDialog(
             }
 
             group(AutoDevBundle.message("mcp.tool.detail.dialog.parameters")) {
-                tool.inputSchema.properties.forEach { param: Map.Entry<String, JsonElement> ->
+                tool.inputSchema.properties?.forEach { param: Map.Entry<String, JsonElement> ->
                     row {
                         label(param.key)
                     }

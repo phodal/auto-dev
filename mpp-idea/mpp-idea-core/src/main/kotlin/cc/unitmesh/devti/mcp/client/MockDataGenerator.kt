@@ -12,7 +12,7 @@ import kotlinx.serialization.json.putJsonObject
 object MockDataGenerator {
     fun generateMockData(input: ToolSchema): JsonObject {
         val result = buildJsonObject {
-            input.properties.forEach { (key: String, value: JsonElement) ->
+            input.properties?.forEach { (key: String, value: JsonElement) ->
                 val type = value.jsonObject["type"]?.jsonPrimitive?.content
                 when (type) {
                     "string" -> put(key, JsonPrimitive("mock_$key"))
