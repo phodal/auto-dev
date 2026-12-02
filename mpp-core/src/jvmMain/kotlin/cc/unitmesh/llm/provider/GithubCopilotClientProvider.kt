@@ -1,6 +1,7 @@
 package cc.unitmesh.llm.provider
 
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
+import ai.koog.prompt.llm.LLMProvider
 import cc.unitmesh.llm.LLMProviderType
 import cc.unitmesh.llm.ModelConfig
 import cc.unitmesh.llm.clients.CustomOpenAILLMClient
@@ -85,7 +86,7 @@ class GithubCopilotClientProvider : LLMClientProvider {
         return extractOauthToken() != null
     }
     
-    override suspend fun createExecutor(config: ModelConfig): SingleLLMPromptExecutor? {
+    override suspend fun createExecutor(config: ModelConfig): MultiLLMPromptExecutor? {
         val apiToken = getApiToken()
         if (apiToken == null) {
             logger.warn { "Failed to get GitHub Copilot API token" }
@@ -102,7 +103,7 @@ class GithubCopilotClientProvider : LLMClientProvider {
             )
         )
         
-        return SingleLLMPromptExecutor(client)
+        return MultiLLMPromptExecutor(LLMProvider.OpenAI to client)
     }
     
     /**

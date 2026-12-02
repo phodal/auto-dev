@@ -1,7 +1,9 @@
 package cc.unitmesh.llm
 
+import ai.koog.http.client.ktor.KtorKoogHttpClient
 import ai.koog.prompt.executor.clients.deepseek.DeepSeekLLMClient
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.llm.LLMProvider
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import ai.koog.prompt.executor.llms.all.*
 import cc.unitmesh.llm.clients.CustomOpenAILLMClient
 import cc.unitmesh.llm.provider.LLMClientProvider
@@ -28,7 +30,7 @@ internal expect fun tryAutoRegisterGithubCopilot(): LLMClientProvider?
 internal expect fun createExecutorBlocking(
     provider: LLMClientProvider,
     config: ModelConfig
-): SingleLLMPromptExecutor?
+): MultiLLMPromptExecutor?
 
 /**
  * Executor 工厂 - 负责根据配置创建合适的 LLM Executor
@@ -45,6 +47,7 @@ internal expect fun createExecutorBlocking(
  */
 @OptIn(ExperimentalTime::class)
 object ExecutorFactory {
+    private val httpClientFactory by lazy { KtorKoogHttpClient.Factory() }
     
     /**
      * 根据模型配置创建 Executor
@@ -53,7 +56,7 @@ object ExecutorFactory {
      * this method will use blocking initialization. For non-blocking initialization,
      * use [createAsync] instead.
      */
-    fun create(config: ModelConfig): SingleLLMPromptExecutor {
+    fun create(config: ModelConfig): MultiLLMPromptExecutor {
         // First check if provider is registered in the registry (for extensible providers)
         var registryProvider = LLMClientRegistry.getProvider(config.provider)
         
@@ -100,9 +103,9 @@ object ExecutorFactory {
      * such as GitHub Copilot which needs to fetch API tokens.
      * 
      * @param config Model configuration
-     * @return SingleLLMPromptExecutor or throws if creation fails
+     * @return MultiLLMPromptExecutor or throws if creation fails
      */
-    suspend fun createAsync(config: ModelConfig): SingleLLMPromptExecutor {
+    suspend fun createAsync(config: ModelConfig): MultiLLMPromptExecutor {
         // First, check if there's a registered provider in the registry
         val registryExecutor = LLMClientRegistry.createExecutor(config)
         if (registryExecutor != null) {
@@ -133,35 +136,35 @@ object ExecutorFactory {
         return providerType != LLMProviderType.GITHUB_COPILOT
     }
 
-    private fun createOpenAI(config: ModelConfig): SingleLLMPromptExecutor {
-        return simpleOpenAIExecutor(config.apiKey)
+    private fun createOpenAI(config: ModelConfig): MultiLLMPromptExecutor {
+        return simpleOpenAIExecutor(config.apiKey, httpClientFactory)
     }
 
-    private fun createAnthropic(config: ModelConfig): SingleLLMPromptExecutor {
-        return simpleAnthropicExecutor(config.apiKey)
+    private fun createAnthropic(config: ModelConfig): MultiLLMPromptExecutor {
+        return simpleAnthropicExecutor(config.apiKey, httpClientFactory)
     }
 
-    private fun createGoogle(config: ModelConfig): SingleLLMPromptExecutor {
-        return simpleGoogleAIExecutor(config.apiKey)
+    private fun createGoogle(config: ModelConfig): MultiLLMPromptExecutor {
+        return simpleGoogleAIExecutor(config.apiKey, httpClientFactory)
     }
 
-    private fun createDeepSeek(config: ModelConfig): SingleLLMPromptExecutor {
-        return SingleLLMPromptExecutor(DeepSeekLLMClient(config.apiKey))
+    private fun createDeepSeek(config: ModelConfig): MultiLLMPromptExecutor {
+        return MultiLLMPromptExecutor(LLMProvider.DeepSeek to DeepSeekLLMClient(config.apiKey, httpClientFactory = httpClientFactory))
     }
 
-    private fun createOllama(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createOllama(config: ModelConfig): MultiLLMPromptExecutor {
         val baseUrl = config.baseUrl.ifEmpty { "http://localhost:11434" }
-        return simpleOllamaAIExecutor(baseUrl = baseUrl)
+        return simpleOllamaAIExecutor(baseUrl = baseUrl, httpClientFactory = httpClientFactory)
     }
 
-    private fun createOpenRouter(config: ModelConfig): SingleLLMPromptExecutor {
-        return simpleOpenRouterExecutor(config.apiKey)
+    private fun createOpenRouter(config: ModelConfig): MultiLLMPromptExecutor {
+        return simpleOpenRouterExecutor(config.apiKey, httpClientFactory)
     }
 
-    private fun createGLM(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createGLM(config: ModelConfig): MultiLLMPromptExecutor {
         val baseUrl = config.baseUrl.ifEmpty { ModelRegistry.getDefaultBaseUrl(LLMProviderType.GLM) }
-        return SingleLLMPromptExecutor(
-            CustomOpenAILLMClient(
+        return MultiLLMPromptExecutor(
+            LLMProvider.OpenAI to CustomOpenAILLMClient(
                 apiKey = config.apiKey,
                 baseUrl = baseUrl,
                 customHeaders = config.customHeaders
@@ -169,10 +172,10 @@ object ExecutorFactory {
         )
     }
 
-    private fun createQwen(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createQwen(config: ModelConfig): MultiLLMPromptExecutor {
         val baseUrl = config.baseUrl.ifEmpty { ModelRegistry.getDefaultBaseUrl(LLMProviderType.QWEN) }
-        return SingleLLMPromptExecutor(
-            CustomOpenAILLMClient(
+        return MultiLLMPromptExecutor(
+            LLMProvider.OpenAI to CustomOpenAILLMClient(
                 apiKey = config.apiKey,
                 baseUrl = baseUrl,
                 customHeaders = config.customHeaders
@@ -180,10 +183,10 @@ object ExecutorFactory {
         )
     }
 
-    private fun createKimi(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createKimi(config: ModelConfig): MultiLLMPromptExecutor {
         val baseUrl = config.baseUrl.ifEmpty { ModelRegistry.getDefaultBaseUrl(LLMProviderType.KIMI) }
-        return SingleLLMPromptExecutor(
-            CustomOpenAILLMClient(
+        return MultiLLMPromptExecutor(
+            LLMProvider.OpenAI to CustomOpenAILLMClient(
                 apiKey = config.apiKey,
                 baseUrl = baseUrl,
                 customHeaders = config.customHeaders
@@ -191,10 +194,10 @@ object ExecutorFactory {
         )
     }
 
-    private fun createCustomOpenAI(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createCustomOpenAI(config: ModelConfig): MultiLLMPromptExecutor {
         require(config.baseUrl.isNotEmpty()) { "baseUrl is required for custom OpenAI provider" }
-        return SingleLLMPromptExecutor(
-            CustomOpenAILLMClient(
+        return MultiLLMPromptExecutor(
+            LLMProvider.OpenAI to CustomOpenAILLMClient(
                 apiKey = config.apiKey,
                 baseUrl = config.baseUrl,
                 customHeaders = config.customHeaders
@@ -202,10 +205,10 @@ object ExecutorFactory {
         )
     }
 
-    private fun createMinimax(config: ModelConfig): SingleLLMPromptExecutor {
+    private fun createMinimax(config: ModelConfig): MultiLLMPromptExecutor {
         val baseUrl = config.baseUrl.ifEmpty { ModelRegistry.getDefaultBaseUrl(LLMProviderType.MINIMAX) }
-        return SingleLLMPromptExecutor(
-            CustomOpenAILLMClient(
+        return MultiLLMPromptExecutor(
+            LLMProvider.OpenAI to CustomOpenAILLMClient(
                 apiKey = config.apiKey,
                 baseUrl = baseUrl,
                 customHeaders = config.customHeaders

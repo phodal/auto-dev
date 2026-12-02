@@ -139,11 +139,12 @@ kotlin {
                 implementation(libs.kotlin.logging)
 
                 implementation(libs.kotlinx.datetime)
-                // Koog AI Framework - JVM only for now
+                // Koog model execution and the independent MCP client
                 implementation(libs.koog.agents)
-                implementation(libs.koog.agents.mcp)
+                implementation(libs.mcp.kotlin.sdk)
                 // Koog needs these executors
                 implementation(libs.koog.prompt.executor)
+                implementation(libs.koog.http.ktor)
             }
         }
 

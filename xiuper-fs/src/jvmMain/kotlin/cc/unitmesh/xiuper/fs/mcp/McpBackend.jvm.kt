@@ -2,8 +2,10 @@ package cc.unitmesh.xiuper.fs.mcp
 
 import cc.unitmesh.xiuper.fs.*
 import io.modelcontextprotocol.kotlin.sdk.client.Client
-import io.modelcontextprotocol.kotlin.sdk.Tool
-import io.modelcontextprotocol.kotlin.sdk.Resource
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Resource
+import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequestParams
 import kotlinx.serialization.json.*
 
 /**
@@ -117,7 +119,7 @@ class JvmMcpBackend(
             path.value.startsWith("/resources/") -> {
                 val uri = path.value.removePrefix("/resources/")
                 val result = mcpClient.readResource(
-                    io.modelcontextprotocol.kotlin.sdk.ReadResourceRequest(uri = uri)
+                    ReadResourceRequest(ReadResourceRequestParams(uri = uri))
                 )
                 
                 result.contents.firstOrNull()?.let { content ->
@@ -161,12 +163,7 @@ class JvmMcpBackend(
                 val args = toolArgsCache[toolName] ?: JsonObject(emptyMap())
                 
                 try {
-                    mcpClient.callTool(
-                        io.modelcontextprotocol.kotlin.sdk.CallToolRequest(
-                            name = toolName,
-                            arguments = args
-                        )
-                    )
+                    mcpClient.callTool(toolName, arguments = args)
                     WriteResult(ok = true, message = "Tool executed successfully")
                 } catch (e: Exception) {
                     throw FsException(FsErrorCode.EIO, "Tool execution failed: ${e.message}")

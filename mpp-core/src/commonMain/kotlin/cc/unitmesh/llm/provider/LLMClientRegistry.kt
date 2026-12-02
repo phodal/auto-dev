@@ -1,6 +1,6 @@
 package cc.unitmesh.llm.provider
 
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import cc.unitmesh.llm.LLMProviderType
 import cc.unitmesh.llm.ModelConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -75,9 +75,9 @@ object LLMClientRegistry {
      * Create an executor using a registered provider
      * 
      * @param config The model configuration
-     * @return SingleLLMPromptExecutor or null if provider not found or creation fails
+     * @return MultiLLMPromptExecutor or null if provider not found or creation fails
      */
-    suspend fun createExecutor(config: ModelConfig): SingleLLMPromptExecutor? {
+    suspend fun createExecutor(config: ModelConfig): MultiLLMPromptExecutor? {
         val provider = providers[config.provider]
         if (provider == null) {
             logger.debug { "No registered provider for ${config.provider.displayName}" }

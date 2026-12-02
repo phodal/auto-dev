@@ -1,6 +1,6 @@
 package cc.unitmesh.llm.provider
 
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import cc.unitmesh.llm.LLMProviderType
 import cc.unitmesh.llm.ModelConfig
 
@@ -33,9 +33,9 @@ interface LLMClientProvider {
      * Create an executor for the given model config
      * 
      * @param config The model configuration
-     * @return SingleLLMPromptExecutor or null if creation fails
+     * @return MultiLLMPromptExecutor or null if creation fails
      */
-    suspend fun createExecutor(config: ModelConfig): SingleLLMPromptExecutor?
+    suspend fun createExecutor(config: ModelConfig): MultiLLMPromptExecutor?
     
     /**
      * Get cached available models for this provider (synchronous)

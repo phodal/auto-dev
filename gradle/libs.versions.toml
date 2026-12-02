@@ -20,19 +20,20 @@ i18n4k = "0.11.1"
 kotlinxSerialization = "1.9.0"
 kotlinxCoroutines = "1.10.2"
 kotlinxDatetime = "0.7.1-0.6.x-compat"
-kotlinxIo = "0.8.0"
+kotlinxIo = "0.9.1"
 
 # Ktor
-ktor = "3.2.2"
+ktor = "3.6.2"
 
 # Logging
 logback = "1.5.19"
 kotlinLogging = "7.0.13"
 
 # AI/LLM
-koog = "0.8.0"
+koog = "1.4.0"
+koogProviders = "1.4.0-beta"
 jtokkit = "1.1.0"
-mcpKotlinSdk = "0.7.2"
+mcpKotlinSdk = "0.16.0"
 
 # Database
 exposed = "0.47.0"
@@ -145,9 +146,9 @@ kotlin-logging-jvm = { module = "io.github.oshai:kotlin-logging-jvm", version.re
 
 # AI/LLM
 jtokkit = { module = "com.knuddels:jtokkit", version.ref = "jtokkit" }
+koog-http-ktor = { module = "ai.koog:http-client-ktor", version.ref = "koog" }
 koog-agents = { module = "ai.koog:koog-agents", version.ref = "koog" }
-koog-agents-mcp = { module = "ai.koog:agents-mcp", version.ref = "koog" }
-koog-prompt-executor = { module = "ai.koog:prompt-executor-llms-all", version.ref = "koog" }
+koog-prompt-executor = { module = "ai.koog:prompt-executor-llms-all", version.ref = "koogProviders" }
 mcp-kotlin-sdk = { module = "io.modelcontextprotocol:kotlin-sdk", version.ref = "mcpKotlinSdk" }
 
 # Database
@@ -312,7 +313,7 @@ bonsai = ["bonsai-core", "bonsai-fileSystem"]
 terminal = ["pty4j", "jediterm-core", "jediterm-ui"]
 
 # Koog AI
-koog = ["koog-agents", "koog-agents-mcp", "koog-prompt-executor"]
+koog = ["koog-agents", "koog-prompt-executor"]
 
 # Testing
 testing = ["junit", "assertj", "opentest4j"]

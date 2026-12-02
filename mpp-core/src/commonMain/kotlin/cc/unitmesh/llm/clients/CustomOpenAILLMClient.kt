@@ -1,7 +1,8 @@
 package cc.unitmesh.llm.clients
 
 import ai.koog.prompt.dsl.ModerationResult
-import ai.koog.prompt.dsl.Prompt
+import ai.koog.http.client.ktor.KtorKoogHttpClient
+import ai.koog.prompt.Prompt
 import ai.koog.prompt.executor.clients.ConnectionTimeoutConfig
 import ai.koog.prompt.executor.clients.LLMClient
 import ai.koog.prompt.executor.clients.openai.base.AbstractOpenAILLMClient
@@ -19,7 +20,9 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.client.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.flow
+import ai.koog.prompt.message.ResponseMetaInfo
+import ai.koog.prompt.streaming.buildStreamFrameFlow
+import ai.koog.utils.time.KoogClock
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
@@ -101,7 +104,7 @@ data class CustomOpenAIChatCompletionStreamResponse(
     data class Delta(
         val role: String? = null,
         val content: String? = null,
-        val toolCalls: List<ai.koog.prompt.executor.clients.openai.base.models.OpenAIToolCall>? = null
+        val toolCalls: List<ai.koog.prompt.executor.clients.openai.base.models.OpenAIStreamToolCall>? = null
     )
 }
 
@@ -139,7 +142,7 @@ class CustomOpenAILLMClient(
 ) : AbstractOpenAILLMClient<CustomOpenAIChatCompletionResponse, CustomOpenAIChatCompletionStreamResponse>(
     apiKey,
     CustomOpenAIClientSettings(baseUrl, chatCompletionsPath, timeoutConfig),
-    baseClient.config {
+    KtorKoogHttpClient.Factory(baseClient.config {
         // Add custom headers to all requests
         if (customHeaders.isNotEmpty()) {
             install(io.ktor.client.plugins.DefaultRequest) {
@@ -148,9 +151,9 @@ class CustomOpenAILLMClient(
                 }
             }
         }
-    },
+    }),
     "custom-openai",
-    clock,
+    KoogClock(clock::now),
     staticLogger,
     OpenAICompatibleToolDescriptorSchemaGenerator()
 ) {
@@ -197,10 +200,10 @@ class CustomOpenAILLMClient(
         return json.encodeToString(request)
     }
 
-    override fun processProviderChatResponse(response: CustomOpenAIChatCompletionResponse): List<List<Message.Response>> {
+    override fun processProviderChatResponse(response: CustomOpenAIChatCompletionResponse): List<Message.Assistant> {
         require(response.choices.isNotEmpty()) { "Empty choices in response" }
         return response.choices.map {
-            it.message.toMessageResponses(
+            it.message.toMessageResponse(
                 it.finishReason,
                 createMetaInfo(response.usage),
             )
@@ -215,22 +218,20 @@ class CustomOpenAILLMClient(
 
     override fun processStreamingResponse(
         response: Flow<CustomOpenAIChatCompletionStreamResponse>
-    ): Flow<StreamFrame> = flow {
+    ): Flow<StreamFrame> = buildStreamFrameFlow {
+        var finishReason: String? = null
+        var metaInfo: ResponseMetaInfo? = null
         response.collect { chunk ->
             chunk.choices.firstOrNull()?.let { choice ->
-                choice.delta.content?.let { emit(StreamFrame.TextDelta(it)) }
+                choice.delta.content?.let { emitTextDelta(it, choice.index) }
                 choice.delta.toolCalls?.forEach { toolCall ->
-                    emit(
-                        StreamFrame.ToolCallDelta(
-                            id = toolCall.id,
-                            name = toolCall.function.name,
-                            content = toolCall.function.arguments
-                        )
-                    )
+                    emitToolCallDelta(toolCall.id, toolCall.function?.name, toolCall.function?.arguments, toolCall.index)
                 }
-                choice.finishReason?.let { emit(StreamFrame.End(it, createMetaInfo(chunk.usage))) }
+                choice.finishReason?.let { finishReason = it }
             }
+            chunk.usage?.let { metaInfo = createMetaInfo(it) }
         }
+        emitEnd(finishReason, metaInfo)
     }
 
     override suspend fun moderate(prompt: Prompt, model: LLModel): ModerationResult {

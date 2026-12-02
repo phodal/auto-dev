@@ -16,6 +16,15 @@ pluginManagement {
     }
 }
 
+// Keep dependency versions in the same catalog as the main build.
+dependencyResolutionManagement {
+    versionCatalogs {
+        create("libs") {
+            from(files("../gradle/libs.versions.toml"))
+        }
+    }
+}
+
 // Include all IDEA plugin modules
 include("mpp-idea-core")
 

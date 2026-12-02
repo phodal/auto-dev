@@ -4,6 +4,8 @@ import cc.unitmesh.xuiper.action.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.awt.Desktop
 import java.net.URI
 import java.net.http.HttpClient
@@ -173,28 +175,15 @@ class ComposeActionHandler(
     ): String {
         if (body == null) return ""
 
-        val resolvedBody = body.mapValues { (_, field) ->
-            when (field) {
-                is BodyField.Literal -> field.value
-                is BodyField.StateBinding -> context.get(field.path)?.toString() ?: ""
-            }
-        }
-
-        // Simple JSON serialization with proper escaping
-        return buildString {
-            append("{")
-            resolvedBody.entries.forEachIndexed { index, (key, value) ->
-                if (index > 0) append(",")
-                append("\"$key\":")
-                when (value) {
-                    is String -> append("\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
-                    is Number, is Boolean -> append(value)
-                    null -> append("null")
-                    else -> append("\"${value.toString().replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        return buildJsonObject {
+            body.forEach { (key, field) ->
+                val value = when (field) {
+                    is BodyField.Literal -> field.value
+                    is BodyField.StateBinding -> context.get(field.path)?.toString() ?: ""
                 }
+                put(key, value)
             }
-            append("}")
-        }
+        }.toString()
     }
 }
 

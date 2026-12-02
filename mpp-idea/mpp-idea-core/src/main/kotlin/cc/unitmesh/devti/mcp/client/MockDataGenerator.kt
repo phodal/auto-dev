@@ -1,6 +1,6 @@
 package cc.unitmesh.devti.mcp.client
 
-import io.modelcontextprotocol.kotlin.sdk.Tool.Input
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -10,7 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.putJsonObject
 
 object MockDataGenerator {
-    fun generateMockData(input: Input): JsonObject {
+    fun generateMockData(input: ToolSchema): JsonObject {
         val result = buildJsonObject {
             input.properties.forEach { (key: String, value: JsonElement) ->
                 val type = value.jsonObject["type"]?.jsonPrimitive?.content

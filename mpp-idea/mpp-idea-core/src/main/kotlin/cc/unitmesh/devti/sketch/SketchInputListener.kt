@@ -21,7 +21,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.util.messages.MessageBusConnection
 import kotlinx.coroutines.flow.cancellable
 import kotlinx.coroutines.launch
-import io.modelcontextprotocol.kotlin.sdk.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 
 open class SketchInputListener(
     private val project: Project,

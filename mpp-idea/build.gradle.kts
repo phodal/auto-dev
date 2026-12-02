@@ -76,16 +76,32 @@ repositories {
     }
 }
 
+val ktorClientCore = libs.ktor.client.core
+val ktorClientCio = libs.ktor.client.cio
+val ktorClientContentNegotiation = libs.ktor.client.contentNegotiation
+val ktorSerializationJson = libs.ktor.serialization.kotlinx.json
+val ktorServerSse = libs.ktor.serverSse
+val mcpSdk = libs.mcp.kotlin.sdk
+val ktorVersion = libs.versions.ktor.get()
+val mcpSdkVersion = libs.versions.mcpKotlinSdk.get()
+
+// Keep runtime libraries consistent in both the root plugin and its included modules.
+allprojects {
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            if (requested.group == "io.modelcontextprotocol" && requested.name.startsWith("kotlin-sdk")) {
+                useVersion(mcpSdkVersion)
+            }
+            if (requested.group == "io.ktor" && requested.name.startsWith("ktor-")) {
+                useVersion(ktorVersion)
+            }
+        }
+    }
+}
+
 // Global exclusions for heavy dependencies not needed in IntelliJ plugin
 // These exclusions apply to ALL configurations including transitive dependencies from includeBuild projects
 configurations.all {
-    resolutionStrategy.eachDependency {
-        if (requested.group == "io.modelcontextprotocol" && requested.name.startsWith("kotlin-sdk")) {
-            useVersion("0.7.2")
-            because("The IDEA MCP integration is compiled against kotlin-sdk 0.7.2 API names")
-        }
-    }
-
     exclude(group = "aws.sdk.kotlin")           // AWS SDK (~30MB) - from ai.koog:prompt-executor-bedrock-client
     exclude(group = "aws.smithy.kotlin")        // AWS Smithy runtime
     exclude(group = "org.apache.tika")          // Apache Tika (~100MB) - document parsing
@@ -363,7 +379,7 @@ project(":") {
         // Ktor dependencies - required at runtime by ai.koog:prompt-executor-llms-all
         // (AbstractOpenAILLMClient uses ContentNegotiation and JsonSupport for HTTP client)
         // Must exclude kotlinx dependencies to use IntelliJ's bundled versions
-        implementation("io.ktor:ktor-client-core:3.2.2") {
+        implementation(ktorClientCore) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -375,7 +391,7 @@ project(":") {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core-jvm")
         }
-        implementation("io.ktor:ktor-client-cio:3.2.2") {
+        implementation(ktorClientCio) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -387,7 +403,7 @@ project(":") {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core-jvm")
         }
-        implementation("io.ktor:ktor-client-content-negotiation:3.2.2") {
+        implementation(ktorClientContentNegotiation) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -399,7 +415,7 @@ project(":") {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core-jvm")
         }
-        implementation("io.ktor:ktor-serialization-kotlinx-json:3.2.2") {
+        implementation(ktorSerializationJson) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -429,12 +445,12 @@ project(":") {
             excludeKotlinDeps()
         }
         // ACP stdio transport uses kotlinx-io (not bundled by IntelliJ).
-        implementation("org.jetbrains.kotlinx:kotlinx-io-core:0.8.0") {
+        implementation(libs.kotlinx.io.core) {
             // Ensure Kotlin stdlib is not packaged into the plugin distribution.
             excludeKotlinDeps()
         }
 
-        implementation("io.modelcontextprotocol:kotlin-sdk:0.7.2") {
+        implementation(mcpSdk) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -794,7 +810,7 @@ project(":mpp-idea-core") {
         implementation("org.jetbrains.xodus:xodus-entity-store:2.0.1")
         implementation("org.jetbrains.xodus:xodus-vfs:2.0.1")
 
-        implementation("io.modelcontextprotocol:kotlin-sdk:0.7.2") {
+        implementation(mcpSdk) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -807,7 +823,7 @@ project(":mpp-idea-core") {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core-jvm")
         }
         /// # Ktor - exclude kotlinx dependencies to use IntelliJ's bundled versions
-        implementation("io.ktor:ktor-client-cio:3.2.3") {
+        implementation(ktorClientCio) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")
@@ -819,7 +835,7 @@ project(":mpp-idea-core") {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-io-core-jvm")
         }
-        implementation("io.ktor:ktor-server-sse:3.2.3") {
+        implementation(ktorServerSse) {
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
             exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-serialization-json")

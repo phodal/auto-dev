@@ -2,7 +2,7 @@ package cc.unitmesh.llm
 
 import ai.koog.agents.core.agent.AIAgent
 import ai.koog.prompt.dsl.prompt
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.params.LLMParams
 import ai.koog.prompt.streaming.StreamFrame
@@ -36,7 +36,7 @@ class LLMService(
     val activeConfig: ModelConfig = config
     private val logger = getLogger("LLMService")
 
-    private val executor: SingleLLMPromptExecutor by lazy {
+    private val executor: MultiLLMPromptExecutor by lazy {
         ExecutorFactory.create(config)
     }
 
@@ -79,6 +79,7 @@ class LLMService(
         val prompt = buildPrompt(finalPrompt, historyMessages)
         var chunkCount = 0
         var totalChars = 0
+        val streamedTextIndices = mutableSetOf<Int?>()
 
         try {
             executor.executeStreaming(prompt, model)
@@ -86,6 +87,7 @@ class LLMService(
                 .collect { frame ->
                     when (frame) {
                         is StreamFrame.TextDelta -> {
+                            streamedTextIndices += frame.index
                             chunkCount++
                             totalChars += frame.text.length
                             if (chunkCount == 1) {
@@ -100,9 +102,11 @@ class LLMService(
                             emit(frame.text)
                         }
                         is StreamFrame.TextComplete -> {
-                            chunkCount++
-                            totalChars += frame.text.length
-                            emit(frame.text)
+                            if (frame.index !in streamedTextIndices) {
+                                chunkCount++
+                                totalChars += frame.text.length
+                                emit(frame.text)
+                            }
                         }
                         is StreamFrame.End -> {
                             val elapsed = Clock.System.now().toEpochMilliseconds() - startTime

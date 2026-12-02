@@ -9,11 +9,11 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.project.Project
 import com.intellij.util.messages.Topic
-import io.modelcontextprotocol.kotlin.sdk.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import cc.unitmesh.devti.mcp.client.toAgentTool
-import io.modelcontextprotocol.kotlin.sdk.Tool.Input
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 
 interface SketchConfigListener {
     fun onSelectedToolsChanged(tools: Map<String, Set<Tool>>)
@@ -52,7 +52,7 @@ class McpConfigService(private val project: Project) : PersistentStateComponent<
             selectedTools[server] = tools.associateWith { toolName ->
                 // Create placeholder Tool until we can load the actual Tool
                 cachedTools[Pair(server, toolName)]
-                    ?: Tool(toolName, null, "Placeholder until loaded", Tool.Input(), null, null)
+                    ?: Tool(name = toolName, inputSchema = ToolSchema(), description = "Placeholder until loaded")
             }.toMutableMap()
         }
     }

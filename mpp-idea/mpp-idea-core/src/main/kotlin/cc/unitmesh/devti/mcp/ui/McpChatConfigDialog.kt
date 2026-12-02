@@ -19,7 +19,7 @@ import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.sun.java.accessibility.util.AWTEventMonitor.addActionListener
-import io.modelcontextprotocol.kotlin.sdk.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import javax.swing.JComponent
 import javax.swing.JSlider
 
