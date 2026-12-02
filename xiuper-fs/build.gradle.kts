@@ -101,7 +101,7 @@ kotlin {
                 implementation(libs.ktor.client.cio)
                 implementation(libs.sqldelight.sqlite)
                 // MCP SDK for JVM only (iOS not supported yet)
-                implementation(libs.mcp.kotlin.sdk)
+                implementation(libs.mcp.kotlin.client)
             }
         }
 
@@ -110,7 +110,7 @@ kotlin {
                 implementation(libs.ktor.client.cio)
                 implementation(libs.sqldelight.android)
                 // MCP SDK for Android
-                implementation(libs.mcp.kotlin.sdk)
+                implementation(libs.mcp.kotlin.client)
             }
         }
 
@@ -118,7 +118,7 @@ kotlin {
             dependencies {
                 implementation(libs.ktor.client.js)
                 // MCP SDK for JS
-                implementation(libs.mcp.kotlin.sdk)
+                implementation(libs.mcp.kotlin.client)
             }
         }
 
@@ -131,7 +131,7 @@ kotlin {
                 implementation(npm("sql.js", "1.8.0"))
                 implementation(npm("@cashapp/sqldelight-sqljs-worker", "2.1.0"))
                 // MCP SDK for WASM
-                implementation(libs.mcp.kotlin.sdk)
+                implementation(libs.mcp.kotlin.client)
             }
         }
 

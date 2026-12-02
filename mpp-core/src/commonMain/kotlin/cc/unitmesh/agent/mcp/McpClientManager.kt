@@ -16,12 +16,10 @@ import kotlinx.serialization.json.jsonObject
 /**
  * MCP Client Manager - Manages connections to MCP servers and tool discovery
  * 
- * This implementation uses Koog's agents-mcp library which provides cross-platform
- * support through the Kotlin MCP SDK. Platform-specific process launching is delegated
+ * This implementation uses the Kotlin MCP SDK directly. Platform-specific process launching is delegated
  * to McpProcessLauncher expect/actual interface.
  * 
  * Based on:
- * - Koog agents-mcp: Samples/koog/agents/agents-mcp
  * - AutoDev IDEA: core/src/main/kotlin/cc/unitmesh/devti/mcp/client/CustomMcpServerManager.kt
  */
 class McpClientManager(

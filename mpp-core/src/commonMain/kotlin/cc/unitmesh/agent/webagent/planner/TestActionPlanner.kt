@@ -546,7 +546,7 @@ internal class SimpleDslParser {
         if (steps.isEmpty()) return null
 
         return TestScenario(
-            id = "scenario_${_root_ide_package_.cc.unitmesh.agent.subagent.currentTimeMillis()}",
+            id = "scenario_${currentTimeMillis()}",
             name = scenarioName,
             description = scenarioDescription,
             startUrl = scenarioUrl,

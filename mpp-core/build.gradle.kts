@@ -139,11 +139,16 @@ kotlin {
                 implementation(libs.kotlin.logging)
 
                 implementation(libs.kotlinx.datetime)
-                // Koog AI Framework - JVM only for now
-                implementation(libs.koog.agents)
-                implementation(libs.koog.agents.mcp)
+                // Koog model execution and the independent MCP client
+                implementation("ai.koog:koog-agents:${libs.versions.koog.get()}") {
+                    // Xiuper already supplies a Ktor engine per target. Koog's extra Android
+                    // OkHttp engine pulls an AAR requiring SDK 37, while we target SDK 36.
+                    exclude(group = "io.ktor", module = "ktor-client-okhttp")
+                }
+                implementation(libs.mcp.kotlin.client)
                 // Koog needs these executors
                 implementation(libs.koog.prompt.executor)
+                implementation(libs.koog.http.ktor)
             }
         }
 
@@ -226,6 +231,7 @@ kotlin {
 
         jvmTest {
             dependencies {
+                implementation(libs.mcp.kotlin.server)
                 implementation(kotlin("test-junit"))
                 // H2 database for testing
                 implementation(libs.h2)

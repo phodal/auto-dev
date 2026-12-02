@@ -4,8 +4,8 @@ import cc.unitmesh.devti.agent.tool.AgentTool
 import cc.unitmesh.devti.provider.toolchain.ToolchainFunctionProvider
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
-import io.modelcontextprotocol.kotlin.sdk.Tool
-import io.modelcontextprotocol.kotlin.sdk.Tool.Input
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 
@@ -63,7 +63,7 @@ fun toAgentTool(
     tool: Tool,
     serverName: String
 ): AgentTool {
-    val schemaJson = Json.encodeToString<Input>(tool.inputSchema)
+    val schemaJson = Json.encodeToString<ToolSchema>(tool.inputSchema)
     val mockData = Json.encodeToString(MockDataGenerator.generateMockData(tool.inputSchema))
     val agentTool = AgentTool(
         tool.name,

@@ -107,7 +107,7 @@ object ModelRegistry {
         }
 
         return LLModel(
-            LLMProvider.OpenAI,
+            llmProvider,
             modelName,
             listOf(LLMCapability.Completion, LLMCapability.Temperature),
             contextLength

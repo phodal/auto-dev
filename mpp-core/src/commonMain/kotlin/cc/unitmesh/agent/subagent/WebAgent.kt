@@ -1,6 +1,9 @@
 package cc.unitmesh.agent.subagent
 
 import cc.unitmesh.agent.core.SubAgent
+import cc.unitmesh.agent.webagent.ActionRecord
+import cc.unitmesh.agent.webagent.TestMemory
+import cc.unitmesh.agent.webagent.WebAgentConfig
 import cc.unitmesh.agent.webagent.executor.*
 import cc.unitmesh.agent.webagent.model.*
 import cc.unitmesh.agent.webagent.perception.PageStateExtractor
@@ -29,7 +32,7 @@ import kotlinx.serialization.Serializable
  */
 class WebAgent(
     private val llmService: LLMService,
-    private val config: cc.unitmesh.agent.webagent.WebAgentConfig = _root_ide_package_.cc.unitmesh.agent.webagent.WebAgentConfig()
+    private val config: WebAgentConfig = WebAgentConfig()
 ) : SubAgent<WebAgentInput, ToolResult.AgentResult>(
     AgentDefinition(
         name = "WebAgent",
@@ -221,7 +224,7 @@ class WebAgent(
     ): E2ETestResult {
         val startTime = currentTimeMillis()
         val stepResults = mutableListOf<StepResult>()
-        var memory = _root_ide_package_.cc.unitmesh.agent.webagent.TestMemory.Companion.empty(config.maxMemorySize)
+        var memory = TestMemory.empty(config.maxMemorySize)
 
         // Execute setup actions
         scenario.setup.forEach { action ->
@@ -237,7 +240,7 @@ class WebAgent(
 
             // Update memory
             memory = memory.withAction(
-                _root_ide_package_.cc.unitmesh.agent.webagent.ActionRecord(
+                ActionRecord(
                     actionType = step.action::class.simpleName ?: "Unknown",
                     targetId = getTargetId(step.action),
                     timestamp = currentTimeMillis(),

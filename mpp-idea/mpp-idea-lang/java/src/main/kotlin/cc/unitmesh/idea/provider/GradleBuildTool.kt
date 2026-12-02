@@ -9,7 +9,6 @@ import com.intellij.openapi.externalSystem.service.project.ProjectDataManager
 import com.intellij.openapi.externalSystem.service.ui.completion.TextCompletionInfo
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
-import com.intellij.openapi.util.NlsSafe
 import com.intellij.openapi.vfs.VirtualFile
 import org.jetbrains.plugins.gradle.service.execution.GradleExternalTaskConfigurationType
 import org.jetbrains.plugins.gradle.service.execution.GradleRunConfiguration
@@ -43,12 +42,7 @@ class GradleBuildTool: BuildTool {
             .filterNot { it.isInherited }
             .groupBy { it.name }
             .map { TextCompletionInfo(it.key, it.value.first().description) }
-            .sortedWith(
-                Comparator.comparing<TextCompletionInfo?, @NlsSafe String?>(
-                    { it.text },
-                    JAVA_TASK_COMPLETION_COMPARATOR
-                )
-            )
+            .sortedWith { left, right -> JAVA_TASK_COMPLETION_COMPARATOR.compare(left.text, right.text) }
         return tasks
     }
 

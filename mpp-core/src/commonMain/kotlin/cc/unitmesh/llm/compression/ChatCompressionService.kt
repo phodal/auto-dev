@@ -2,7 +2,7 @@ package cc.unitmesh.llm.compression
 
 import ai.koog.agents.core.agent.AIAgent
 import ai.koog.prompt.dsl.prompt
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import ai.koog.prompt.llm.LLModel
 import ai.koog.prompt.params.LLMParams
 import cc.unitmesh.devins.llm.Message
@@ -15,7 +15,7 @@ import kotlinx.serialization.json.Json
  * 负责将长对话历史压缩为简洁的状态快照，保留关键信息同时大幅减少 token 使用量
  */
 class ChatCompressionService(
-    private val executor: SingleLLMPromptExecutor,
+    private val executor: MultiLLMPromptExecutor,
     private val model: LLModel,
     private val config: CompressionConfig = CompressionConfig()
 ) {

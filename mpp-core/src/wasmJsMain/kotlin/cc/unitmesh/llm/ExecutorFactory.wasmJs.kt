@@ -1,6 +1,6 @@
 package cc.unitmesh.llm
 
-import ai.koog.prompt.executor.llms.SingleLLMPromptExecutor
+import ai.koog.prompt.executor.llms.MultiLLMPromptExecutor
 import cc.unitmesh.llm.provider.LLMClientProvider
 
 /**
@@ -15,5 +15,5 @@ internal actual fun tryAutoRegisterGithubCopilot(): LLMClientProvider? = null
 internal actual fun createExecutorBlocking(
     provider: LLMClientProvider,
     config: ModelConfig
-): SingleLLMPromptExecutor? = null
+): MultiLLMPromptExecutor? = null
 

@@ -1,6 +1,6 @@
 package cc.unitmesh.devti.mcp.ui.model
 
-import io.modelcontextprotocol.kotlin.sdk.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 

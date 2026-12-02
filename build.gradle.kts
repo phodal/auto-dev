@@ -27,6 +27,10 @@ allprojects {
             if (requested.group == "org.jetbrains.kotlin" && requested.name.startsWith("kotlin-stdlib")) {
                 useVersion(libs.versions.kotlin.get())
             }
+            if (requested.group == "io.ktor" && requested.name.startsWith("ktor-")) {
+                useVersion(libs.versions.ktor.get())
+                because("Keep transitively introduced Ktor modules aligned across all KMP targets")
+            }
         }
     }
 }

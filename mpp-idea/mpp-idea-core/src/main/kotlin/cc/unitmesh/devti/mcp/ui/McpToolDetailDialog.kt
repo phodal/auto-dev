@@ -11,7 +11,7 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.dsl.builder.panel
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
-import io.modelcontextprotocol.kotlin.sdk.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -72,7 +72,7 @@ class McpToolDetailDialog(
             }
 
             group(AutoDevBundle.message("mcp.tool.detail.dialog.parameters")) {
-                tool.inputSchema.properties.forEach { param: Map.Entry<String, JsonElement> ->
+                tool.inputSchema.properties?.forEach { param: Map.Entry<String, JsonElement> ->
                     row {
                         label(param.key)
                     }
