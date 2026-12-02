@@ -46,9 +46,9 @@ xodus = "2.0.1"
 kaml = "0.61.0"
 jsqlparser = "4.9"
 markdown = "0.7.3"
-tika = "3.2.3"
-pdfbox = "3.0.3"
-jsoup = "1.21.2"
+tika = "3.4.0"
+pdfbox = "3.0.8"
+jsoup = "1.23.2"
 
 # TreeSitter
 treesitter = "0.25.3"
