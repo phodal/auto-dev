@@ -44,7 +44,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [21.x]  # 简化为单一版本以减少 CI 时间
+        node-version: [22.x]  # Keep the integration runner on a supported Vitest Node line
         test-category:
           - ${{ github.event.inputs.test_category || 'all' }}
       fail-fast: false
