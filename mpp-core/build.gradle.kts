@@ -140,7 +140,11 @@ kotlin {
 
                 implementation(libs.kotlinx.datetime)
                 // Koog model execution and the independent MCP client
-                implementation(libs.koog.agents)
+                implementation("ai.koog:koog-agents:${libs.versions.koog.get()}") {
+                    // Xiuper already supplies a Ktor engine per target. Koog's extra Android
+                    // OkHttp engine pulls an AAR requiring SDK 37, while we target SDK 36.
+                    exclude(group = "io.ktor", module = "ktor-client-okhttp")
+                }
                 implementation(libs.mcp.kotlin.client)
                 // Koog needs these executors
                 implementation(libs.koog.prompt.executor)
