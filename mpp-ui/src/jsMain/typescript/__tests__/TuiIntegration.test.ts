@@ -29,12 +29,12 @@ vi.mock('../config/ConfigManager.js', () => ({
 }));
 
 vi.mock('../agents/LLMService.js', () => ({
-  LLMService: vi.fn().mockImplementation(() => ({
+  LLMService: vi.fn().mockImplementation(function () { return {
     chat: vi.fn().mockResolvedValue({
       content: 'Mock LLM response',
       usage: { totalTokens: 100 }
     })
-  }))
+  }; })
 }));
 
 vi.mock('@xiuper/mpp-core', () => ({
@@ -46,12 +46,12 @@ vi.mock('@xiuper/mpp-core', () => ({
           JsModelConfig: vi.fn()
         },
         agent: {
-          JsCodingAgent: vi.fn().mockImplementation(() => ({
+          JsCodingAgent: vi.fn().mockImplementation(function () { return {
             executeTask: vi.fn().mockResolvedValue({
               success: true,
               message: 'Task completed'
             })
-          })),
+          }; }),
           JsAgentTask: vi.fn()
         }
       }
@@ -60,7 +60,7 @@ vi.mock('@xiuper/mpp-core', () => ({
 }));
 
 vi.mock('../agents/render/TuiRenderer.js', () => ({
-  TuiRenderer: vi.fn().mockImplementation(() => ({
+  TuiRenderer: vi.fn().mockImplementation(function () { return {
     renderIterationHeader: vi.fn(),
     renderLLMResponseStart: vi.fn(),
     renderLLMResponseChunk: vi.fn(),
@@ -72,7 +72,7 @@ vi.mock('../agents/render/TuiRenderer.js', () => ({
     renderError: vi.fn(),
     renderRepeatWarning: vi.fn(),
     renderRecoveryAdvice: vi.fn()
-  }))
+  }; })
 }));
 
 vi.mock('../utils/commandUtils.js', () => ({
@@ -86,19 +86,19 @@ vi.mock('../utils/commandUtils.js', () => ({
 
 // Mock SlashCommandProcessor
 vi.mock('../processors/SlashCommandProcessor.js', () => ({
-  SlashCommandProcessor: vi.fn().mockImplementation(() => ({
+  SlashCommandProcessor: vi.fn().mockImplementation(function () { return {
     name: 'SlashCommandProcessor',
     canHandle: vi.fn((input) => input.startsWith('/')),
     process: vi.fn().mockResolvedValue({
       type: 'handled',
       output: 'Command processed successfully'
     })
-  }))
+  }; })
 }));
 
 // Mock InputRouter
 vi.mock('../processors/InputRouter.js', () => ({
-  InputRouter: vi.fn().mockImplementation(() => ({
+  InputRouter: vi.fn().mockImplementation(function () { return {
     register: vi.fn(),
     route: vi.fn().mockImplementation((input, context) => {
       if (input.startsWith('/help')) {
@@ -128,29 +128,29 @@ vi.mock('../processors/InputRouter.js', () => ({
         type: 'skip'
       });
     })
-  }))
+  }; })
 }));
 
 // Mock AtCommandProcessor
 vi.mock('../processors/AtCommandProcessor.js', () => ({
-  AtCommandProcessor: vi.fn().mockImplementation(() => ({
+  AtCommandProcessor: vi.fn().mockImplementation(function () { return {
     name: 'AtCommandProcessor',
     canHandle: vi.fn((input) => input.startsWith('@')),
     process: vi.fn().mockResolvedValue({
       type: 'skip'
     })
-  }))
+  }; })
 }));
 
 // Mock VariableProcessor
 vi.mock('../processors/VariableProcessor.js', () => ({
-  VariableProcessor: vi.fn().mockImplementation(() => ({
+  VariableProcessor: vi.fn().mockImplementation(function () { return {
     name: 'VariableProcessor',
     canHandle: vi.fn(() => false),
     process: vi.fn().mockResolvedValue({
       type: 'skip'
     })
-  }))
+  }; })
 }));
 
 // Mock domain dict utils

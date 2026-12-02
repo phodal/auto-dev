@@ -11,15 +11,15 @@ vi.mock('@xiuper/mpp-core', () => ({
     cc: {
       unitmesh: {
         llm: {
-          JsDomainDictGenerator: vi.fn().mockImplementation(() => ({
+          JsDomainDictGenerator: vi.fn().mockImplementation(function () { return {
             generateAndSave: vi.fn().mockResolvedValue({
               success: true,
               content: 'test,测试,测试内容\nuser,用户,用户管理',
               errorMessage: null
             }),
             exists: vi.fn().mockResolvedValue(false)
-          })),
-          JsModelConfig: vi.fn().mockImplementation(() => ({}))
+          }; }),
+          JsModelConfig: vi.fn().mockImplementation(function () { return {}; })
         }
       }
     }
@@ -100,14 +100,14 @@ describe('DomainDictService', () => {
       // Mock the generator to return exists = true
       const mppCore = await import('@xiuper/mpp-core');
       const mockGenerator = vi.mocked(mppCore.default.cc.unitmesh.llm.JsDomainDictGenerator);
-      mockGenerator.mockImplementation(() => ({
+      mockGenerator.mockImplementation(function () { return {
         generateAndSave: vi.fn().mockResolvedValue({
           success: true,
           content: 'test,测试,测试内容\nuser,用户,用户管理',
           errorMessage: null
         }),
         exists: vi.fn().mockResolvedValue(true)
-      }));
+      }; });
 
       const service = DomainDictService.create('/test/project', mockConfig);
       const exists = await service.exists();
@@ -127,14 +127,14 @@ describe('DomainDictService', () => {
       // Mock the generator to return exists = false
       const mppCore = await import('@xiuper/mpp-core');
       const mockGenerator = vi.mocked(mppCore.default.cc.unitmesh.llm.JsDomainDictGenerator);
-      mockGenerator.mockImplementation(() => ({
+      mockGenerator.mockImplementation(function () { return {
         generateAndSave: vi.fn().mockResolvedValue({
           success: true,
           content: 'test,测试,测试内容\nuser,用户,用户管理',
           errorMessage: null
         }),
         exists: vi.fn().mockResolvedValue(false)
-      }));
+      }; });
 
       const service = DomainDictService.create('/test/project', mockConfig);
       const exists = await service.exists();
@@ -173,14 +173,14 @@ describe('DomainDictService', () => {
       // Mock the generator to throw an error
       const mppCore = await import('@xiuper/mpp-core');
       const mockGenerator = vi.mocked(mppCore.default.cc.unitmesh.llm.JsDomainDictGenerator);
-      mockGenerator.mockImplementation(() => ({
+      mockGenerator.mockImplementation(function () { return {
         generateAndSave: vi.fn().mockResolvedValue({
           success: false,
           content: null,
           errorMessage: 'Generation failed'
         }),
         exists: vi.fn().mockResolvedValue(false)
-      }));
+      }; });
 
       const service = DomainDictService.create('/test/project', mockConfig);
       const result = await service.generateAndSave();
@@ -260,14 +260,14 @@ describe('Project Path Utils', () => {
       // Mock the generator for successful generation
       const mppCore = await import('@xiuper/mpp-core');
       const mockGenerator = vi.mocked(mppCore.default.cc.unitmesh.llm.JsDomainDictGenerator);
-      mockGenerator.mockImplementation(() => ({
+      mockGenerator.mockImplementation(function () { return {
         generateAndSave: vi.fn().mockResolvedValue({
           success: true,
           content: 'test,测试,测试内容\nuser,用户,用户管理',
           errorMessage: null
         }),
         exists: vi.fn().mockResolvedValue(false)
-      }));
+      }; });
 
       // Mock successful generation
       const service = DomainDictService.create('/test/project', testConfig);
@@ -289,14 +289,14 @@ describe('Project Path Utils', () => {
       // Mock the generator for force flag behavior
       const mppCore = await import('@xiuper/mpp-core');
       const mockGenerator = vi.mocked(mppCore.default.cc.unitmesh.llm.JsDomainDictGenerator);
-      mockGenerator.mockImplementation(() => ({
+      mockGenerator.mockImplementation(function () { return {
         generateAndSave: vi.fn().mockResolvedValue({
           success: true,
           content: 'test,测试,测试内容\nuser,用户,用户管理',
           errorMessage: null
         }),
         exists: vi.fn().mockResolvedValue(false)
-      }));
+      }; });
 
       const service = DomainDictService.create('/test/project', testConfig);
 

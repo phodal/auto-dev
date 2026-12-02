@@ -11,6 +11,7 @@ vi.mock('vscode', () => ({
     file: vi.fn().mockReturnValue({ fsPath: '/mock/path' })
   },
   window: {
+    onDidChangeActiveTextEditor: vi.fn().mockReturnValue({ dispose: vi.fn() }),
     createOutputChannel: vi.fn().mockReturnValue({
       appendLine: vi.fn(),
       show: vi.fn()
