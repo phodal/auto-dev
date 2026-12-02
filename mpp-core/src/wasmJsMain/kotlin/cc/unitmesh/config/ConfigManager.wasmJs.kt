@@ -29,14 +29,14 @@ actual object ConfigManager {
         return try {
             val content = BrowserStorage.getItem(CONFIG_KEY)
             if (content == null) {
-                logger.info("WASM: No config found in localStorage, returning empty config")
+                logger.info { "WASM: No config found in localStorage, returning empty config" }
                 return createEmpty()
             }
 
             val configFileData = parseYamlConfig(content)
             AutoDevConfigWrapper(configFileData)
         } catch (e: Exception) {
-            logger.error("WASM: Error loading config: ${e.message}")
+            logger.error { "WASM: Error loading config: ${e.message}" }
             createEmpty()
         }
     }
@@ -45,9 +45,9 @@ actual object ConfigManager {
         try {
             val yamlContent = toYaml(configFile)
             BrowserStorage.setItem(CONFIG_KEY, yamlContent)
-            logger.info("WASM: Config saved to localStorage")
+            logger.info { "WASM: Config saved to localStorage" }
         } catch (e: Exception) {
-            logger.error("WASM: Error saving config: ${e.message}")
+            logger.error { "WASM: Error saving config: ${e.message}" }
             throw e
         }
     }
@@ -164,13 +164,13 @@ actual object ConfigManager {
         return try {
             val content = BrowserStorage.getItem(TOOL_CONFIG_KEY)
             if (content == null) {
-                logger.info("WASM: No tool config found in localStorage, returning default")
+                logger.info { "WASM: No tool config found in localStorage, returning default" }
                 return ToolConfigFile.default()
             }
 
             json.decodeFromString<ToolConfigFile>(content)
         } catch (e: Exception) {
-            logger.error("WASM: Error loading tool config: ${e.message}")
+            logger.error { "WASM: Error loading tool config: ${e.message}" }
             ToolConfigFile.default()
         }
     }
@@ -179,9 +179,9 @@ actual object ConfigManager {
         try {
             val jsonContent = json.encodeToString(ToolConfigFile.serializer(), toolConfig)
             BrowserStorage.setItem(TOOL_CONFIG_KEY, jsonContent)
-            logger.info("WASM: Tool config saved to localStorage")
+            logger.info { "WASM: Tool config saved to localStorage" }
         } catch (e: Exception) {
-            logger.error("WASM: Error saving tool config: ${e.message}")
+            logger.error { "WASM: Error saving tool config: ${e.message}" }
             throw e
         }
     }
