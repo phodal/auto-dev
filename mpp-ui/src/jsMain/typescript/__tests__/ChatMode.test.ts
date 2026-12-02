@@ -8,7 +8,7 @@ import type { ModeContext } from '../modes/Mode.js';
 
 // Mock dependencies
 vi.mock('../agents/LLMService.js', () => ({
-  LLMService: vi.fn().mockImplementation(() => ({
+  LLMService: vi.fn().mockImplementation(function () { return {
     chat: vi.fn().mockResolvedValue({
       content: 'Mock LLM response',
       usage: { totalTokens: 100 }
@@ -20,7 +20,7 @@ vi.mock('../agents/LLMService.js', () => ({
         onChunk(chunk);
       }
     })
-  }))
+  }; })
 }));
 
 vi.mock('../utils/commandUtils.js', () => ({
@@ -33,7 +33,7 @@ vi.mock('../utils/commandUtils.js', () => ({
 }));
 
 vi.mock('../processors/InputRouter.js', () => ({
-  InputRouter: vi.fn().mockImplementation(() => ({
+  InputRouter: vi.fn().mockImplementation(function () { return {
     register: vi.fn(),
     route: vi.fn().mockImplementation((input, context) => {
       if (input === '/help') {
@@ -83,7 +83,7 @@ Shortcuts:
         query: input
       });
     })
-  }))
+  }; })
 }));
 
 describe('ChatMode', () => {
