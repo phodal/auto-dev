@@ -149,7 +149,8 @@ jtokkit = { module = "com.knuddels:jtokkit", version.ref = "jtokkit" }
 koog-http-ktor = { module = "ai.koog:http-client-ktor", version.ref = "koog" }
 koog-agents = { module = "ai.koog:koog-agents", version.ref = "koog" }
 koog-prompt-executor = { module = "ai.koog:prompt-executor-llms-all", version.ref = "koogProviders" }
-mcp-kotlin-sdk = { module = "io.modelcontextprotocol:kotlin-sdk", version.ref = "mcpKotlinSdk" }
+mcp-kotlin-client = { module = "io.modelcontextprotocol:kotlin-sdk-client", version.ref = "mcpKotlinSdk" }
+mcp-kotlin-server = { module = "io.modelcontextprotocol:kotlin-sdk-server", version.ref = "mcpKotlinSdk" }
 
 # Database
 exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }

@@ -81,7 +81,7 @@ val ktorClientCio = libs.ktor.client.cio
 val ktorClientContentNegotiation = libs.ktor.client.contentNegotiation
 val ktorSerializationJson = libs.ktor.serialization.kotlinx.json
 val ktorServerSse = libs.ktor.serverSse
-val mcpSdk = libs.mcp.kotlin.sdk
+val mcpSdk = libs.mcp.kotlin.client
 val ktorVersion = libs.versions.ktor.get()
 val mcpSdkVersion = libs.versions.mcpKotlinSdk.get()
 

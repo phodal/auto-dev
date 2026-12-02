@@ -141,7 +141,7 @@ kotlin {
                 implementation(libs.kotlinx.datetime)
                 // Koog model execution and the independent MCP client
                 implementation(libs.koog.agents)
-                implementation(libs.mcp.kotlin.sdk)
+                implementation(libs.mcp.kotlin.client)
                 // Koog needs these executors
                 implementation(libs.koog.prompt.executor)
                 implementation(libs.koog.http.ktor)
@@ -227,6 +227,7 @@ kotlin {
 
         jvmTest {
             dependencies {
+                implementation(libs.mcp.kotlin.server)
                 implementation(kotlin("test-junit"))
                 // H2 database for testing
                 implementation(libs.h2)

@@ -46,7 +46,10 @@ jobs:
           large-packages: false
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4.0.4
+        with:
+          packages: platform-tools platforms;android-34 platforms;android-36
+          log-accepted-android-sdk-licenses: false
 
       # Check out the current repository
       - name: Checkout code
@@ -62,11 +65,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-
-      # Accept Android SDK licenses
-      - name: Accept Android SDK licenses
-        run: |
-          yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
       - name: Write local.properties
         run: echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
