@@ -20,9 +20,9 @@ gradle.startParameter.showStacktrace = ShowStacktrace.ALWAYS
 @Suppress("DSL_SCOPE_VIOLATION")
 plugins {
     id("java") // Java support
-    kotlin("jvm") version "2.3.20"
-    kotlin("plugin.compose") version "2.3.20"
-    kotlin("plugin.serialization") version "2.3.20"
+    kotlin("jvm") version "2.4.21"
+    kotlin("plugin.compose") version "2.4.21"
+    kotlin("plugin.serialization") version "2.4.21"
     id("org.jetbrains.intellij.platform") version "2.16.0"
     id("org.jetbrains.changelog") version "2.5.0"
     id("org.jetbrains.grammarkit") version "2022.3.2.2"
