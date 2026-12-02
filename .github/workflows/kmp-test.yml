@@ -45,12 +45,6 @@ jobs:
           tool-cache: false
           large-packages: false
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4.0.4
-        with:
-          packages: platform-tools platforms;android-34 platforms;android-36
-          log-accepted-android-sdk-licenses: false
-
       # Check out the current repository
       - name: Checkout code
         uses: actions/checkout@v4
@@ -66,8 +60,17 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4.0.4
+        with:
+          packages: platform-tools platforms;android-34 platforms;android-36
+          log-accepted-android-sdk-licenses: false
+
       - name: Write local.properties
-        run: echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+        run: |
+          test -f "$ANDROID_SDK_ROOT/platforms/android-34/android.jar"
+          test -f "$ANDROID_SDK_ROOT/platforms/android-36/android.jar"
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
 
       # Setup Gradle
       - name: Setup Gradle
