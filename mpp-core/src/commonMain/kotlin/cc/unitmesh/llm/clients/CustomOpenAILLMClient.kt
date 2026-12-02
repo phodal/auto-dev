@@ -274,7 +274,7 @@ class CustomOpenAILLMClient(
             emitToolCallComplete(
                 call.id,
                 requireNotNull(call.name) { "Tool call at index $index has no name" },
-                call.arguments.toString(),
+                call.arguments.toString().ifBlank { "{}" },
                 index
             )
         }
