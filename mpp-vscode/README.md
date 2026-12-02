@@ -99,7 +99,7 @@ CodeLens and code parsing support:
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22.12 or newer (development and build only)
 - VSCode 1.77+
 
 ### Build from Source
