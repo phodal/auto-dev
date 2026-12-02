@@ -21,7 +21,12 @@ import io.ktor.client.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import ai.koog.prompt.message.ResponseMetaInfo
-import ai.koog.prompt.streaming.buildStreamFrameFlow
+import ai.koog.prompt.streaming.emitEnd
+import ai.koog.prompt.streaming.emitTextComplete
+import ai.koog.prompt.streaming.emitTextDelta
+import ai.koog.prompt.streaming.emitToolCallComplete
+import ai.koog.prompt.streaming.emitToolCallDelta
+import ai.koog.prompt.streaming.streamFrameFlow
 import ai.koog.utils.time.KoogClock
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -216,20 +221,62 @@ class CustomOpenAILLMClient(
     override fun decodeResponse(data: String): CustomOpenAIChatCompletionResponse =
         json.decodeFromString(data)
 
+    private class PendingToolCall {
+        var id: String? = null
+        var name: String? = null
+        val arguments = StringBuilder()
+    }
+
     override fun processStreamingResponse(
         response: Flow<CustomOpenAIChatCompletionStreamResponse>
-    ): Flow<StreamFrame> = buildStreamFrameFlow {
+    ): Flow<StreamFrame> = streamFrameFlow {
         var finishReason: String? = null
         var metaInfo: ResponseMetaInfo? = null
+        var textIndex: Int? = null
+        var text = StringBuilder()
+        val toolCalls = linkedMapOf<Pair<Int?, String?>, PendingToolCall>()
+        var unindexedCallId: String? = null
+
+        suspend fun finishText() {
+            if (textIndex != null) emitTextComplete(text.toString(), textIndex)
+            textIndex = null
+            text = StringBuilder()
+        }
+
         response.collect { chunk ->
             chunk.choices.firstOrNull()?.let { choice ->
-                choice.delta.content?.let { emitTextDelta(it, choice.index) }
+                choice.delta.content?.let {
+                    if (textIndex != null && textIndex != choice.index) finishText()
+                    textIndex = choice.index
+                    text.append(it)
+                    emitTextDelta(it, choice.index)
+                }
                 choice.delta.toolCalls?.forEach { toolCall ->
-                    emitToolCallDelta(toolCall.id, toolCall.function?.name, toolCall.function?.arguments, toolCall.index)
+                    finishText()
+                    val id = toolCall.id?.takeIf { it.isNotBlank() }
+                    val name = toolCall.function?.name
+                    val arguments = toolCall.function?.arguments
+                    if (toolCall.index == null && id != null) unindexedCallId = id
+                    val key = toolCall.index to (if (toolCall.index == null) unindexedCallId else null)
+                    val pending = toolCalls.getOrPut(key) { PendingToolCall() }
+                    if (id != null) pending.id = id
+                    if (!name.isNullOrBlank()) pending.name = name
+                    if (arguments != null) pending.arguments.append(arguments)
+                    emitToolCallDelta(id, name, arguments, toolCall.index)
                 }
                 choice.finishReason?.let { finishReason = it }
             }
             chunk.usage?.let { metaInfo = createMetaInfo(it) }
+        }
+        finishText()
+        for ((key, call) in toolCalls) {
+            val index = key.first
+            emitToolCallComplete(
+                call.id,
+                requireNotNull(call.name) { "Tool call at index $index has no name" },
+                call.arguments.toString(),
+                index
+            )
         }
         emitEnd(finishReason, metaInfo)
     }
