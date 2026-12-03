@@ -400,8 +400,6 @@ kotlin {
                 implementation(project(":mpp-viewer-web"))
                 implementation(project(":xiuper-ui"))
 
-                // Match the Kotlin 2.4.21 webpack runner so npm cannot install a newer peer for this plugin.
-                implementation(devNpm("webpack", "5.108.1"))
                 implementation(devNpm("copy-webpack-plugin", "12.0.2"))
 
                 implementation(npm("wasm-git", "0.0.13"))
