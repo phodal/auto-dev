@@ -4,18 +4,24 @@ on:
   push:
     branches:
       - master
+  pull_request:
+    paths:
+      - .github/workflows/deploy-wasm.yml
+      - gradle/libs.versions.toml
+      - gradle.properties
+      - build.gradle.kts
+      - settings.gradle.kts
+      - mpp-ui/build.gradle.kts
+      - mpp-ui/webpack.config.d/**
   workflow_dispatch:
 
-# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
+# Build and pull-request jobs only need read access.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
-# Allow only one concurrent deployment, skipping runs queued between the run in-progress and latest queued.
-# However, do NOT cancel in-progress runs as we want to allow these production deployments to complete.
+# Keep pull-request builds independent from the serialized production deployments.
 concurrency:
-  group: "pages"
+  group: pages-${{ github.event.pull_request.number || 'deployment' }}
   cancel-in-progress: false
 
 jobs:
@@ -68,12 +74,14 @@ jobs:
           done
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: mpp-ui/build/dist/wasmJs/productionExecutable/
 
   # Deployment job
   deploy:
+    if: github.event_name != 'pull_request'
     name: Deploy to GitHub Pages
     # Add a dependency to the build job
     needs: build
