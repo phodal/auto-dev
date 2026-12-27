@@ -20,7 +20,7 @@ data class TruncationResult(
     val truncated get() = truncatedBy != null
     val outputBytes = content.utf8Size()
 
-    internal fun toJson() = buildJsonObject {
+    internal fun toJson(reportedMaxLines: Long = maxLines.toLong()) = buildJsonObject {
         put("content", content)
         put("truncated", truncated)
         put("truncatedBy", JsonPrimitive(truncatedBy))
@@ -30,7 +30,7 @@ data class TruncationResult(
         put("outputBytes", outputBytes)
         put("lastLinePartial", lastLinePartial)
         put("firstLineExceedsLimit", firstLineExceedsLimit)
-        put("maxLines", maxLines)
+        put("maxLines", reportedMaxLines)
         put("maxBytes", maxBytes)
     }
 }

@@ -29,7 +29,9 @@ class AgentSession(
     private val retryPolicy: RetryPolicy? = null,
     existingAgent: Agent? = null,
     hooks: SessionHooks? = null,
-    private val forceSystemPrompt: (() -> String?)? = null
+    private val forceSystemPrompt: (() -> String?)? = null,
+    private val lookupModel: ((String, String) -> Model?)? = null,
+    private val projectBranch: () -> cc.unitmesh.autodev.coding.session.SessionProjection = { manager.buildSessionProjection() }
 ) {
     private class Work(val signal: AbortSignal) {
         val idle = CompletableDeferred<Unit>()
@@ -42,7 +44,7 @@ class AgentSession(
         sessionConfig(config), steeringMode = steeringMode, followUpMode = followUpMode
     )
     private var compactionPolicy = compaction
-    internal val recovery = SessionCompaction(manager, { compactionPolicy }, { state.model }) {
+    internal val recovery = SessionCompaction(manager, { compactionPolicy }, { state.model }, lookupModel, projectBranch) {
         agent.replaceMessages(history())
     }
     private val retryListeners = MutableStateFlow<Set<suspend (RetryEvent) -> Unit>>(emptySet())
@@ -78,7 +80,7 @@ class AgentSession(
             agent.clearAllQueues()
         }
         agent.replaceTools(initialTools)
-        // The session is authoritative even when a reused agent still holds another conversation.
+        // A caller-supplied constructor baseline may seed the first turn. Never inherit prior turns.
         agent.replaceMessages(restored.ifEmpty { listOfNotNull(existingAgent?.initialSystem) })
     }
 
@@ -147,7 +149,8 @@ class AgentSession(
         prepareNextTurn = { turn, signal ->
             recovery.beforeRequest(signal)
             // Rebuild from committed entries, including context edits made by session-bound extensions.
-            val next = turn.copy(context = turn.context.copy(messages = history(), tools = state.tools))
+            val messages = if (isVirtualModel(state.model)) projectBranch().context.messages.map(::Message) else history()
+            val next = turn.copy(context = turn.context.copy(messages = messages, tools = state.tools))
             val update = config.prepareNextTurn(next, signal)
             val context = update?.context ?: next.context
             val changes = systemUpdate(context.messages)
@@ -213,6 +216,7 @@ class AgentSession(
             if (manager.entryCount > 0) agent.replaceMessages(history())
             if (input != null) {
                 recovery.beforePrompt(signal)
+                lookupModel?.let { manager.recordSelection(state.model, it) }
                 val stored = manager.buildSessionContext().thinkingLevel
                 if (effectiveLevel(state.model, stored) != effectiveLevel(state.model, state.thinkingLevel)) {
                     manager.appendThinkingLevelChange(state.thinkingLevel)
@@ -289,6 +293,16 @@ class AgentSession(
     fun setModel(model: Model, thinkingLevel: String = state.thinkingLevel) = exclusive {
         if (state.model != model) manager.appendModelChange(model.provider, model.id)
         if (state.thinkingLevel != thinkingLevel) manager.appendThinkingLevelChange(thinkingLevel)
+        configureModel(model, thinkingLevel)
+    }
+
+    // A registry update can change the endpoint without changing the user's model selection.
+    internal fun refreshModel(model: Model) {
+        require(model.provider == state.model.provider && model.id == state.model.id)
+        configureModel(model, state.thinkingLevel)
+    }
+
+    private fun configureModel(model: Model, thinkingLevel: String) {
         settings = settings.copy(model = model, thinkingLevel = thinkingLevel)
         agent.configure(sessionConfig(settings))
     }

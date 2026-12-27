@@ -79,6 +79,14 @@ fun ToolOutcome.applyOverride(changes: JsonObject): ToolOutcome {
     return copy(result = ToolResult(JsonObject(fields)), isError = error)
 }
 
+/** Materialize in-place host edits before applying its explicit result override. */
+suspend fun ToolHooks.afterResult(input: ToolInput, outcome: ToolOutcome): ToolOutcome {
+    val changes = after(input, outcome)
+    val snapshot = snapshotResult(outcome.result)
+    val current = if (snapshot === outcome.result) outcome else outcome.copy(result = snapshot)
+    return changes?.let { current.applyOverride(it) } ?: current
+}
+
 private suspend fun execute(
     ready: Preparation.Ready,
     hooks: ToolHooks,
@@ -114,10 +122,7 @@ private suspend fun execute(
     }
     batchStarted?.await()
     return try {
-        val changes = hooks.after(input, measured)
-        val snapshot = hooks.snapshotResult(measured.result)
-        val current = if (snapshot === measured.result) measured else measured.copy(result = snapshot)
-        changes?.let { current.applyOverride(it) } ?: current
+        hooks.afterResult(input, measured)
     } catch (e: Exception) {
         val message = e.userMessage()
         if (measured.refused) measured else failed(call, message).copy(durationMs = measured.durationMs)

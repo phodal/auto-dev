@@ -17,6 +17,13 @@ interface FileOperations {
     suspend fun read(path: String, context: OperationContext): String
 
     /**
+     * Binary contents after the same path and access checks as [read].
+     * Default encodes the text result as UTF-8 so existing hosts keep working.
+     */
+    suspend fun readBytes(path: String, context: OperationContext): ByteArray =
+        read(path, context).encodeToByteArray()
+
+    /**
      * Null expectedContent means create parents and create/overwrite.
      * Otherwise atomically replace only if the file still equals expectedContent, or throw.
      */
@@ -49,4 +56,26 @@ interface SearchOperations {
     suspend fun list(path: String, context: OperationContext): List<DirectoryEntry>
     suspend fun find(path: String, pattern: String, maxResults: Int, context: OperationContext): List<String>
     suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext): List<GrepLine>
+
+    /** Stream find hits. Default walks [find] so existing hosts keep working. */
+    suspend fun visitFind(
+        path: String, pattern: String, maxResults: Int, context: OperationContext,
+        visit: suspend (String) -> Boolean
+    ) {
+        for (name in find(path, pattern, maxResults, context)) {
+            context.checkActive()
+            if (!visit(name)) return
+        }
+    }
+
+    /** Stream grep rows. Default walks [grep] so existing hosts keep working. */
+    suspend fun visitGrep(
+        path: String, query: GrepQuery, maxResults: Int, context: OperationContext,
+        visit: suspend (GrepLine) -> Boolean
+    ) {
+        for (line in grep(path, query, maxResults, context)) {
+            context.checkActive()
+            if (!visit(line)) return
+        }
+    }
 }
