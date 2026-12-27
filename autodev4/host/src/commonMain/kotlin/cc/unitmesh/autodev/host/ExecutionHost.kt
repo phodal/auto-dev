@@ -17,6 +17,8 @@ import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.compaction.Summarizer
 import cc.unitmesh.autodev.coding.compaction.modelSummarizer
+import cc.unitmesh.autodev.coding.compaction.estimateTokens
+import cc.unitmesh.autodev.coding.compaction.shouldCompact
 import cc.unitmesh.autodev.coding.findLatestResponse
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.models.ModelKey
@@ -30,7 +32,13 @@ import cc.unitmesh.autodev.durable.TaskStatus
 import cc.unitmesh.autodev.durable.replayPolicyFor
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,6 +109,10 @@ class ExecutionHost(
     private var pending: PluginSet? = null
     private var pendingBackgroundCompact: String? = null
     private var backgroundCompactRequested = false
+    private val compactSettings = automaticCompaction ?: compaction?.settings
+    private val compactWindow = compaction?.contextWindow
+    private val backgroundJobs = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var backgroundCompactJob: Deferred<CompactionResult?>? = null
     private val authorizer: Authorizer = memoizingAuthorizer(authorizer, durable)
     private val memoizedHooks: SessionHooks? = memoizingHooks(sessionHooks, durable)
     private val approvedTargets = freezeModelTargets(model, modelTargets)
@@ -271,6 +283,8 @@ class ExecutionHost(
     fun subscribeCompaction(listener: suspend (CompactionEvent) -> Unit) = session.subscribeCompaction(listener)
 
     fun close() {
+        backgroundCompactJob?.cancel()
+        backgroundJobs.cancel()
         check(control.tryLock()) { "Wait for the active operation before closing" }
         val retired = try {
             check(active == null && replacement == null) { "Stop the active attempt before closing" }
@@ -288,6 +302,7 @@ class ExecutionHost(
     }
 
     suspend fun prompt(text: String, requestId: String? = null): RunResult {
+        awaitBackgroundCompactionIfNeeded(estimateTokens(Message.user(text).fields))
         if (requestId != null && durable != null) {
             durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
                 when (stored.string("status")) {
@@ -326,7 +341,16 @@ class ExecutionHost(
         return result
     }
 
-    suspend fun resume(): RunResult = execute(Active(binding.sessionId), null, recover = true)
+    suspend fun resume(): RunResult {
+        awaitBackgroundCompactionIfNeeded()
+        return execute(Active(binding.sessionId), null, recover = true)
+    }
+
+    /** Wait for a deferred background compaction. Tests use this before closing the host. */
+    suspend fun awaitBackgroundCompaction() {
+        backgroundCompactJob?.await()
+        backgroundCompactJob = null
+    }
 
     private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
 
@@ -405,7 +429,8 @@ class ExecutionHost(
             pendingBackgroundCompact = instructions
             return null
         }
-        return finishBackgroundCompaction(instructions)
+        launchBackgroundCompaction(instructions)
+        return null
     }
 
     private fun persistTool(registration: Registration, tool: AgentTool): AgentTool {
@@ -461,11 +486,40 @@ class ExecutionHost(
         }
     }
 
-    private suspend fun drainBackgroundCompaction() {
+    private fun launchDeferredBackgroundCompaction() {
         if (!backgroundCompactRequested) return
         backgroundCompactRequested = false
-        finishBackgroundCompaction(pendingBackgroundCompact)
+        val instructions = pendingBackgroundCompact
         pendingBackgroundCompact = null
+        launchBackgroundCompaction(instructions)
+    }
+
+    private fun launchBackgroundCompaction(instructions: String?) {
+        backgroundCompactJob?.cancel()
+        backgroundCompactJob = backgroundJobs.async { finishBackgroundCompaction(instructions) }
+    }
+
+    private suspend fun awaitBackgroundCompactionIfNeeded(extraTokens: Int = 0) {
+        val job = backgroundCompactJob ?: return
+        if (nextRequestNeedsSummary(extraTokens)) {
+            job.await()
+            backgroundCompactJob = null
+            return
+        }
+        job.cancel()
+        job.join()
+        backgroundCompactJob = null
+        backgroundCompactRequested = true
+    }
+
+    private fun nextRequestNeedsSummary(extraTokens: Int = 0): Boolean {
+        val settings = compactSettings ?: return false
+        if (!settings.enabled) return false
+        val usage = session.contextUsage()
+        val window = compactWindow ?: usage?.contextWindow ?: return false
+        val tokens = usage?.tokens
+            ?: session.manager.buildSessionContext().messages.sumOf { estimateTokens(it) }
+        return shouldCompact(tokens + extraTokens, window, settings)
     }
 
     private suspend fun finishBackgroundCompaction(instructions: String?): CompactionResult? {
@@ -551,7 +605,7 @@ class ExecutionHost(
             if (recover) recoverInterruptedTurn()
             if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
         }
-        drainBackgroundCompaction()
+        launchDeferredBackgroundCompaction()
         return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
     }
 

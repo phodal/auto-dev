@@ -110,6 +110,7 @@ class DurableSessionTest {
         DurableSession.open(store, binding, owner = "writer-b").use { session ->
             assertEquals(sibling, session.manager.leafId)
             assertTrue(session.manager.getEntries().none { it["id"]?.jsonPrimitive?.content == abandoned })
+            assertEquals(2, session.manager.entryCount)
             session.manager.branch(abandoned)
             assertEquals(abandoned, session.manager.leafId)
         }

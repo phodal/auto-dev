@@ -104,11 +104,20 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
             val owner = call.request.queryParameters["owner"]
                 ?: return@post call.respond(HttpStatusCode.BadRequest, "owner required")
+            val hosted = sessions.host(id)
+            if (hosted != null) {
+                try {
+                    if (needsResume(store, id)) hosted.resume()
+                    call.respond(SubmitResponse(id, hosted.attempts.value?.id ?: owner, aborted = false))
+                } catch (failure: IllegalStateException) {
+                    call.respond(HttpStatusCode.Conflict, failure.message ?: "takeover failed")
+                }
+                return@post
+            }
             try {
                 val lease = store.acquire(id, owner)
                 try {
                     StoreTaskRunner(store).resumeUnfinished(lease)
-                    sessions.host(id)?.resume()
                     call.respond(AcquireResponse(lease.sessionId, lease.owner, lease.token.value))
                 } finally {
                     lease.release()
@@ -134,4 +143,18 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             }
         }
     }
+}
+
+private suspend fun needsResume(store: DurableStore, sessionId: String): Boolean {
+    if (store.unfinishedTasks(sessionId).isNotEmpty()) return true
+    val loaded = store.load(sessionId) ?: return false
+    val last = loaded.entries.asReversed().firstOrNull { entry ->
+        entry["type"]?.toString()?.contains("message") == true
+    } ?: return false
+    val message = last["message"] as? kotlinx.serialization.json.JsonObject ?: return false
+    val role = (message["role"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+    if (role == "user" || role == "toolResult") return true
+    if (role != "assistant") return false
+    val stop = (message["stopReason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+    return stop != "stop"
 }

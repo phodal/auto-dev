@@ -15,6 +15,7 @@ import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.MemoryDurableStore
 import cc.unitmesh.autodev.durable.MemoKey
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -60,7 +61,7 @@ class DurableRecoveryTest {
         val run = host.resume()
         assertEquals(0, writes)
         assertEquals("recovered", run.messages.last().text)
-        assertTrue(manager.getEntries().any { it["type"].toString().contains("message") })
+        assertTrue(manager.getEntries().any { it.toString().contains("interrupted") })
         assertFalse(run.messages.any { it.text.contains("Cannot continue") })
         host.close()
         store.close()
@@ -156,8 +157,31 @@ class DurableRecoveryTest {
         val assistantId = manager.getEntries().last { entry ->
             entry["type"].toString().contains("message") && entry.toString().contains("assistant")
         }["id"].toString().trim('"')
-        assertTrue(store.getMemo(binding.sessionId, MemoKey(assistantId, "turn_end")) != null)
+        val memo = store.getMemo(binding.sessionId, MemoKey(assistantId, "turn_end"))
+        assertTrue(memo != null)
         host.close()
+
+        val restored = SessionManager.inMemory(binding.workspace, binding.sessionId, listOf(manager.header) + manager.getEntries())
+        var restartedHookCalls = 0
+        val restarted = ExecutionHost(
+            binding, restored, model, ModelStream { request, _ ->
+                if (request.messages.last().role == "toolResult") {
+                    Message.assistant(model, listOf(textBlock("recovered")))
+                } else {
+                    Message.assistant(model, listOf(textBlock("again")))
+                }
+            },
+            emptyList(), allow,
+            sessionHooks = SessionHooks(handles = { it == BoundaryPhase.TURN_END }) { event, preview ->
+                restartedHookCalls++
+                if (event.messageEntryId == assistantId) error("restarted hook should reuse memo")
+                BoundaryDecision(continueRun = false)
+            },
+            durable = DurableRuntime(store, lease),
+        )
+        restarted.prompt("hello again")
+        assertEquals(1, restartedHookCalls)
+        restarted.close()
         store.close()
     }
 
@@ -225,6 +249,47 @@ class DurableRecoveryTest {
         assertEquals(null, host.compactInBackground())
         release.complete(Unit)
         assertEquals("done", run.await().messages.last().text)
+        host.awaitBackgroundCompaction()
+        host.close()
+        store.close()
+    }
+
+    @Test fun nextPromptWaitsForBackgroundCompactionOnlyWhenContextDoesNotFit() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        val compacting = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseCompact = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var hang = false
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("done"))) },
+            emptyList(), allow, durable = DurableRuntime(store, lease),
+            compaction = cc.unitmesh.autodev.coding.CompactionPolicy(
+                summarizer = { _, _ ->
+                    if (hang) {
+                        compacting.complete(Unit)
+                        releaseCompact.await()
+                    }
+                    Message.assistant(model, listOf(textBlock("summary")))
+                },
+                settings = cc.unitmesh.autodev.coding.compaction.CompactionSettings(
+                    enabled = true, reserveTokens = 0, keepRecentTokens = 1,
+                ),
+                contextWindow = 80,
+            ),
+        )
+        host.prompt("hello")
+        hang = true
+        val background = async { host.compactInBackground() }
+        compacting.await()
+        val next = async { host.prompt("again ".repeat(80)) }
+        delay(50)
+        assertFalse(next.isCompleted)
+        releaseCompact.complete(Unit)
+        background.await()
+        host.awaitBackgroundCompaction()
+        assertEquals("done", next.await().messages.last().text)
         host.close()
         store.close()
     }

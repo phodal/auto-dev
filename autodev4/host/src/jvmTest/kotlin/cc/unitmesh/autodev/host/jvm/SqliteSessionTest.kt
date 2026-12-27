@@ -84,6 +84,30 @@ class SqliteSessionTest {
         }
     }
 
+    @Test fun sqliteHostPromptSurvivesRestart() = fixture { home, binding ->
+        val workspace = java.nio.file.Path.of(binding.workspace)
+        val model = Model("fixture", "local", "test")
+        LocalCodingAgent.open(
+            workspace, home, model,
+            cc.unitmesh.autodev.ai.ModelStream { _, _ ->
+                Message.assistant(model, listOf(cc.unitmesh.autodev.ai.textBlock("saved")))
+            },
+            sessionId = binding.sessionId, principal = binding.principal,
+            storage = SessionStorage.SQLITE,
+        ).use { agent ->
+            assertEquals("saved", agent.prompt("hello").messages.last().text)
+        }
+        LocalCodingAgent.open(
+            workspace, home, model,
+            cc.unitmesh.autodev.ai.ModelStream { _, _ -> error("unused") },
+            sessionId = binding.sessionId, principal = binding.principal,
+            storage = SessionStorage.SQLITE, createIfMissing = false,
+        ).use { agent ->
+            assertEquals(binding.sessionId, agent.sessionId)
+            assertTrue(agent.conversation().any { it.text.contains("saved") })
+        }
+    }
+
     @Test fun localCodingAgentCanOpenTheSqliteStore() = fixture { home, binding ->
         val workspace = java.nio.file.Path.of(binding.workspace)
         val model = Model("fixture", "local", "test")
