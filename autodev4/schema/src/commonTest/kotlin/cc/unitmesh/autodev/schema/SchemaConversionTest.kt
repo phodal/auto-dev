@@ -399,6 +399,27 @@ class SchemaConversionTest {
         assertEquals(JsonPrimitive("x"), convert("""{"type":"undefined"}""", JsonPrimitive("x")))
     }
 
+    @Test
+    fun convertsFiniteNumbersToBigIntWithoutNarrowingThroughLong() {
+        val schema = """{"type":"bigint"}"""
+        for ((number, digits) in listOf(
+            "0.5" to "0",
+            "3.75" to "3",
+            "9007199254740994" to "9007199254740994",
+            "9223372036854775808" to "9223372036854775808",
+            "1e20" to "100000000000000000000",
+            // The exact binary64 integer differs from the shortest decimal representation.
+            "1e23" to "99999999999999991611392",
+        )) {
+            assertEquals(bigint(digits), convert(schema, json(number)), number)
+            val negative = if (digits == "0") digits else "-$digits"
+            assertEquals(bigint(negative), convert(schema, json("-$number")), "-$number")
+        }
+        assertEquals(bigint("0"), convert(schema, JsonUnquotedLiteral("-0")))
+        val literal = bigintConst("100000000000000000000")
+        assertEquals(bigint("100000000000000000000"), convertSchemaValue(literal, json("1e20")))
+    }
+
     private fun bigintConst(digits: String): JsonElement =
         kotlinx.serialization.json.buildJsonObject { put("const", bigint(digits)) }
 }

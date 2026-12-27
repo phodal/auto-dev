@@ -103,17 +103,19 @@ it("keeps explicit undefined from satisfying a required integer", async () => {
   expect(expected.text).toContain("n: missing");
 });
 
-it("coerces bigint to integer and keeps bigint schema values", async () => {
+it("preserves integer precision across bigint tool conversions", async () => {
   const coerced = await compare(
     { type: "toolCall", id: "t", name: "echo", arguments: { n: 1n } },
     {},
   );
   expect(coerced).toMatchObject({ isError: false, executed: true, ran: [{ n: 1 }] });
-  const kept = await compare(
-    { type: "toolCall", id: "t", name: "echo", arguments: { n: 1n } },
-    { parameters: { type: "object", properties: { n: { type: "bigint" } }, required: ["n"] } },
-  );
-  expect(kept).toMatchObject({ isError: false, executed: true, ran: [{ n: "1n" }] });
+  const parameters = { type: "object", properties: { n: { type: "bigint" } }, required: ["n"] };
+  for (const n of [1n, 1e20, -1e23]) {
+    const kept = await compare(
+      { type: "toolCall", id: "t", name: "echo", arguments: { n } }, { parameters },
+    );
+    expect(kept).toMatchObject({ isError: false, executed: true, ran: [{ n: BigInt(n).toString() + "n" }] });
+  }
 });
 
 it("does not treat bytes as objects and accepts bytes schema values", async () => {

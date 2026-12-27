@@ -267,7 +267,10 @@ private fun tryNumber(value: JsonElement): JsonElement? {
 private fun tryBigInt(value: JsonElement): JsonElement? {
     if (isBigInt(value)) return value
     jsonBoolean(value)?.let { return bigintJson(if (it) "1" else "0") }
-    finiteNumber(value)?.let { return bigintJson(truncate(it).toLong().toString()) }
+    finiteNumber(value)?.let { number ->
+        // BigInt(Math.trunc(number)) uses the exact binary64 integer even beyond Long.MAX_VALUE.
+        return exactIntegerDigits(truncate(number))?.let(::bigintJson)
+    }
     if (value is JsonNull || isUndefined(value)) return bigintJson("0")
     if (!isJsonString(value)) return null
     val text = (value as JsonPrimitive).content

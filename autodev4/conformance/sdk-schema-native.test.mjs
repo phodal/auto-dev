@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bigint, nullable } from "../schema/js/builders.mjs";
 import { compile } from "../schema/js/validator.mjs";
+import { Coercer, Compiler } from "./schema-internals.mjs";
 
 test("JS bigint bounds reject numbers and keep TypeBox messages", () => {
   const metric = nullable(bigint({ minimum: 0n }));
@@ -129,4 +130,17 @@ test("leaf object checks ignore key order and count code points", () => {
   assert.equal(compile({ type: "string", maxLength: 1 }).check("\uD83D\uDE00"), true);
   assert.equal(compile({ type: "string", minLength: 2 }).check("\uD83D\uDE00"), false);
   assert.equal(compile({ type: "string", minLength: 2 }).check("\uDC00\uD800"), true);
+});
+
+test("bigint convertOnly and coerce truncate finite numbers like BigInt(Math.trunc)", () => {
+  const schema = { type: "bigint" };
+  const kernel = new Coercer(new Compiler(schema, { coerce: true }));
+  const validator = compile(schema, { coerce: true });
+  const magnitudes = [0, 0.75, 1.25, 2 ** 53, 2 ** 63, 2 ** 64, 1e20, 1e23, Number.MAX_VALUE];
+  for (const input of magnitudes.flatMap(value => [value, -value])) {
+    const expected = BigInt(Math.trunc(input));
+    assert.equal(kernel.convertOnly(input), expected);
+    assert.equal(validator.coerce(input), expected);
+    assert.equal(validator.parse(input).value, expected);
+  }
 });
