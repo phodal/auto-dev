@@ -108,6 +108,39 @@ private fun missingAction(): Nothing {
 private fun stackOf(failure: dynamic): dynamic =
     if (failure is Throwable) failure.stack else undefined
 
+private fun missing(value: dynamic): Boolean =
+    value == null || jsTypeOf(value) == "undefined"
+
+private fun capabilityOf(value: dynamic): dynamic {
+    if (missing(value)) return null
+    if (jsTypeOf(value) == "function") return value
+    val nested = value.execCommand
+    return if (jsTypeOf(nested) == "function") nested.bind(value) else null
+}
+
+private fun loaderCwd(value: dynamic): String {
+    val cwd = value as? String
+    return if (cwd.isNullOrEmpty()) "." else cwd
+}
+
+private fun abortController(): dynamic = js("new AbortController()")
+
+private fun abortNow(controller: dynamic) {
+    if (controller != null) controller.abort()
+}
+
+private fun combineSignals(request: dynamic, load: dynamic, lifetime: dynamic, runtime: dynamic): dynamic {
+    val signals = jsList()
+    if (!missing(request)) signals.push(request)
+    signals.push(load)
+    if (!missing(lifetime)) signals.push(lifetime)
+    signals.push(runtime)
+    check(js("typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function'") as Boolean) {
+        "Extension exec requires AbortSignal.any"
+    }
+    return js("AbortSignal").any(signals)
+}
+
 /** Shared runtime. Action methods throw until the session runner binds them. */
 internal class ExtensionRuntimeState {
     var stale: String? = null
@@ -117,6 +150,7 @@ internal class ExtensionRuntimeState {
     val cleanups = mutableListOf<() -> Unit>()
     val listeners: dynamic = jsMap()
     val exported: dynamic
+    private val execLife: dynamic = abortController()
 
     init {
         exported = json(
@@ -171,6 +205,15 @@ internal class ExtensionRuntimeState {
         runtimeIndex.set(exported, this)
     }
 
+    fun execFn(): dynamic = if (stale != null) null
+        else capabilityOf(exported.execCommand) ?: capabilityOf(exported.exec)
+
+    fun execSignal(): dynamic = execLife?.signal
+
+    fun abortExec() {
+        abortNow(execLife)
+    }
+
     fun track(unsubscribe: () -> Unit): () -> Unit {
         var active = true
         lateinit var tracked: () -> Unit
@@ -196,6 +239,7 @@ internal class ExtensionRuntimeState {
     }
 
     fun invalidate(message: String? = null) {
+        abortExec()
         if (stale == null) {
             stale = message ?: STALE
             for (unsubscribe in unsubscribers.toList()) {
@@ -286,6 +330,9 @@ internal class ExtensionLoad(
     private val runtime: ExtensionRuntimeState,
     private val eventBus: dynamic = null,
     private val borrowed: Boolean = false,
+    private val cwd: String = ".",
+    private val execOf: () -> dynamic = { runtime.execFn() },
+    private val lifetime: dynamic = null,
 ) {
     private val pendingFlags: dynamic = jsMap()
     private val pendingFlagWrites: dynamic = jsSet()
@@ -295,6 +342,7 @@ internal class ExtensionLoad(
     private val cleanupUntrack = mutableListOf<() -> Unit>()
     private var state = "loading"
     private val shared = runtime.exported
+    private val loadLife: dynamic = abortController()
 
     private fun assertActive() {
         if (state == "disposed") error("Extension has been disposed")
@@ -302,6 +350,22 @@ internal class ExtensionLoad(
             error("Extension \"${extension.path}\" failed to load and its API is no longer active.")
         }
         runtime.assertActive()
+        if (lifetime?.aborted == true) error("Extension loader has been disposed")
+    }
+
+    private fun runExec(command: dynamic, args: dynamic, execOptions: dynamic): Promise<dynamic> = startPromise {
+        assertActive()
+        val run = execOf()
+        check(jsTypeOf(run) == "function") { "Extension exec is not authorized" }
+        val requested = execOptions?.cwd as? String
+        val workdir = if (!requested.isNullOrEmpty()) requested else cwd
+        val mapped = json("cwd" to workdir)
+        if (!missing(execOptions?.timeout)) mapped.asDynamic().timeout = execOptions.timeout
+        if (!missing(execOptions?.maxBuffer)) mapped.asDynamic().maxBuffer = execOptions.maxBuffer
+        val signal = combineSignals(execOptions?.signal, loadLife.signal, lifetime, runtime.execSignal())
+        if (!missing(signal)) mapped.asDynamic().signal = signal
+        val argv = if (missing(args)) jsList() else args
+        resolve(run(command, argv, workdir, mapped))
     }
 
     private fun applyRuntimeChange(change: () -> Unit) {
@@ -345,6 +409,7 @@ internal class ExtensionLoad(
     }
 
     private fun release() {
+        abortNow(loadLife)
         // A throwing event-bus unsubscribe must not skip onDispose or hide the factory error.
         for (unsubscribe in subscriptions.toList()) {
             try {
@@ -443,7 +508,7 @@ internal class ExtensionLoad(
         "onDispose" to { handler: dynamic ->
             require(jsTypeOf(handler) == "function") { "Invalid extension disposer" }
             require(!asyncFunction(handler)) { "Extension disposers must be synchronous" }
-            if (state == "loading" && runtime.stale != null) {
+            if (state == "loading" && (runtime.stale != null || lifetime?.aborted == true)) {
                 // A pending async factory acquired a resource while its loader was being closed.
                 runDisposer(handler)
             } else {
@@ -555,6 +620,9 @@ internal class ExtensionLoad(
             assertActive()
             extension.entryRenderers.set(customType, renderer)
         }
+        api.exec = { command: dynamic, args: dynamic, execOptions: dynamic ->
+            runExec(command, args, execOptions)
+        }
         api.setFlag = { name: String, value: dynamic ->
             assertActive()
             if (extension.flags.has(name) == true) {
@@ -608,13 +676,16 @@ private suspend fun initializeExtension(
     named: dynamic,
     activate: suspend (dynamic) -> Unit,
     borrowed: Boolean = false,
+    cwd: String = ".",
+    execOf: () -> dynamic = { runtime.execFn() },
+    lifetime: dynamic = null,
     alive: () -> Boolean = { true },
 ): LoadedExtension? {
     val extension = LoadedExtension(path, resolved)
     if (named != null && named.hidden == true) extension.hidden = true
     if (named != null && named.replaceable == true) extension.replaceable = true
     runtime.assertActive()
-    val load = ExtensionLoad(extension, runtime, eventBus, borrowed)
+    val load = ExtensionLoad(extension, runtime, eventBus, borrowed, cwd, execOf, lifetime)
     try {
         activate(load.api)
         if (!alive()) {
@@ -642,6 +713,12 @@ class JsExtensionLoader(private val options: dynamic) {
     private var epoch = 0
     private var closed = false
     private var loading = false
+    private var execLifetime: dynamic = abortController()
+
+    private fun currentCwd(): String = loaderCwd(options.cwd ?: runtime.exported.cwd)
+
+    private fun currentExec(): dynamic =
+        capabilityOf(options.execCommand) ?: capabilityOf(options.exec) ?: runtime.execFn()
 
     fun getExtensions(): dynamic = json(
         "extensions" to extensions.map { it.export() }.toTypedArray(),
@@ -693,6 +770,7 @@ class JsExtensionLoader(private val options: dynamic) {
             retire()
             if (!alive(token)) return@startPromise undefined
             if (borrowed) runtime.assertActive() else runtime = ExtensionRuntimeState()
+            execLifetime = abortController()
             extensions = mutableListOf()
             errors = mutableListOf()
             loadAll(token, paths)
@@ -713,6 +791,7 @@ class JsExtensionLoader(private val options: dynamic) {
     private fun alive(token: Int) = !closed && epoch == token
 
     private fun retire() {
+        abortNow(execLifetime)
         if (borrowed) {
             for (entry in extensions.asReversed().toList()) entry.releaseFromSharedRuntime?.invoke()
         } else {
@@ -756,7 +835,7 @@ class JsExtensionLoader(private val options: dynamic) {
                         if (jsTypeOf(cleanup) == "function") resolve(api.onDispose(cleanup))
                     }
                 },
-                borrowed,
+                borrowed, currentCwd(), { currentExec() }, execLifetime.signal,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
@@ -777,7 +856,7 @@ class JsExtensionLoader(private val options: dynamic) {
             val extension = initializeExtension(
                 path, path, runtime, options.eventBus, if (named) input else null,
                 { api -> resolve(factory(api)) },
-                borrowed,
+                borrowed, currentCwd(), { currentExec() }, execLifetime.signal,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
@@ -795,6 +874,7 @@ fun jsLoadExtensionFromFactory(
     runtime: dynamic,
     extensionPath: String,
     eventBus: dynamic,
+    options: dynamic = undefined,
 ): Promise<dynamic> = startPromise {
     val state = runtimeOf(runtime)
     state.assertActive()
@@ -802,7 +882,9 @@ fun jsLoadExtensionFromFactory(
         "Extension does not export a valid factory function: $extensionPath"
     }
     val path = extensionPath.ifEmpty { "<inline>" }
-    initializeExtension(path, path, state, eventBus, null, { api ->
-        resolve(factory(api))
-    })!!.export()
+    val cwd = loaderCwd(options?.cwd ?: runtime.cwd)
+    initializeExtension(
+        path, path, state, eventBus, null, { api -> resolve(factory(api)) },
+        false, cwd, { capabilityOf(options?.execCommand) ?: capabilityOf(options?.exec) ?: state.execFn() },
+    )!!.export()
 }

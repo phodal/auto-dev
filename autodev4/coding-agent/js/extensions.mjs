@@ -34,7 +34,7 @@ export { jsEmitProjectTrustEvent as emitProjectTrustEvent, jsEmitSessionShutdown
 export async function loadExtensionFromFactory(factory, options = {}) {
   if (options != null && typeof options === "object" && options.runtime != null) {
     const path = options.extensionPath ?? options.path ?? "<inline>";
-    return jsLoadExtensionFromFactory(factoryOf(factory), options.runtime, path, options.eventBus);
+    return jsLoadExtensionFromFactory(factoryOf(factory), options.runtime, path, options.eventBus, options);
   }
   const loader = await createExtensionResourceLoader({ ...options, factories: [factory], paths: [] });
   const result = loader.getExtensions();
