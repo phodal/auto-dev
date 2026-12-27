@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.host.jvm
 
+import cc.unitmesh.autodev.coding.resources.ProjectTrustStage
 import cc.unitmesh.autodev.coding.resources.decodeProjectTrustStore
 import cc.unitmesh.autodev.coding.resources.encodeProjectTrustStore
 import java.nio.file.attribute.BasicFileAttributes
@@ -7,10 +8,14 @@ import java.nio.file.attribute.FileTime
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -385,12 +390,16 @@ class JvmProjectTrustStoreTest {
     @Test
     fun concurrentStaleLockReclaimRetriesInsteadOfFailingOnAMissingDirectory() = fixture { tempDir, agentDir, _ ->
         val lockPath = agentDir.resolve("trust.json.lock")
-        repeat(8) { round ->
+        repeat(12) { round ->
             Files.createDirectory(lockPath)
+            when (round % 3) {
+                1 -> Files.writeString(lockPath.resolve(ProjectTrustStage.createName()), "crashed")
+                2 -> Files.createFile(lockPath.resolve(ProjectTrustStage.RESERVATION))
+            }
             Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
             val store = JvmProjectTrustStore(agentDir)
             val errors = ConcurrentLinkedQueue<Throwable>()
-            val workers = (0 until 2).map { index ->
+            val workers = (0 until 4).map { index ->
                 thread {
                     try {
                         val dir = Files.createDirectories(tempDir.resolve("stale-$round-$index"))
@@ -402,9 +411,194 @@ class JvmProjectTrustStoreTest {
             }
             workers.forEach { it.join() }
             assertTrue(errors.isEmpty(), errors.joinToString { it.toString() })
-            assertEquals(true, store.get(tempDir.resolve("stale-$round-0")))
-            assertEquals(false, store.get(tempDir.resolve("stale-$round-1")))
-            Files.deleteIfExists(lockPath)
+            assertFalse(Files.exists(lockPath))
+            repeat(4) { index ->
+                assertEquals(index == 0, store.get(tempDir.resolve("stale-$round-$index")))
+            }
+        }
+    }
+
+    @Test
+    fun aStaleLockWithOneCrashStageFileIsReclaimed() = fixture { _, agentDir, cwd ->
+        val lock = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val stage = lock.resolve(".autodev-trust-${UUID.randomUUID()}.part")
+        Files.writeString(stage, "crash-residue")
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        val store = JvmProjectTrustStore(agentDir)
+        store.set(cwd, true)
+        assertEquals(true, store.get(cwd))
+        assertFalse(Files.exists(lock))
+        assertFalse(Files.exists(stage))
+    }
+
+    @Test
+    fun staleLocksWithForeignStageShapesAreLeftUntouched() = fixture { root, agentDir, cwd ->
+        val store = JvmProjectTrustStore(agentDir)
+        val lock = agentDir.resolve("trust.json.lock")
+        Files.createDirectory(lock)
+
+        val first = lock.resolve(".autodev-trust-${UUID.randomUUID()}.part")
+        val second = lock.resolve(".autodev-trust-${UUID.randomUUID()}.part")
+        Files.writeString(first, "one")
+        Files.writeString(second, "two")
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        assertFails { store.set(cwd, true) }
+        assertEquals("one", Files.readString(first))
+        assertEquals("two", Files.readString(second))
+        Files.delete(first)
+        Files.delete(second)
+
+        val bogus = lock.resolve(".autodev-trust-not-a-uuid.part")
+        Files.writeString(bogus, "bogus")
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        assertFails { store.set(cwd, false) }
+        assertEquals("bogus", Files.readString(bogus))
+        Files.delete(bogus)
+
+        if (!windows) {
+            val target = Files.writeString(root.resolve("stage-target"), "linked")
+            val linked = lock.resolve(".autodev-trust-${UUID.randomUUID()}.part")
+            Files.createSymbolicLink(linked, target)
+            Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+            assertFails { store.set(cwd, true) }
+            assertTrue(Files.isSymbolicLink(linked))
+            assertEquals("linked", Files.readString(target))
+            Files.delete(linked)
+        }
+        Files.delete(lock)
+        assertFalse(Files.exists(agentDir.resolve("trust.json")))
+    }
+
+    @Test
+    fun pausedWriterCannotOverwriteASuccessorAfterStaleReclaim() = fixture { tempDir, agentDir, _ ->
+        val dirA = Files.createDirectory(tempDir.resolve("writer-a"))
+        val dirB = Files.createDirectory(tempDir.resolve("writer-b"))
+        val lockPath = agentDir.resolve("trust.json.lock")
+        val paused = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val storeA = JvmProjectTrustStore(agentDir, null) { stage, target ->
+            paused.countDown()
+            check(resume.await(5, TimeUnit.SECONDS))
+            Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
+        }
+        val error = AtomicReference<Throwable>()
+        val writer = thread {
+            try {
+                storeA.set(dirA, true)
+            } catch (failure: Throwable) {
+                error.set(failure)
+            }
+        }
+        try {
+            assertTrue(paused.await(3, TimeUnit.SECONDS))
+            val staged = Files.newDirectoryStream(lockPath).use { stream -> stream.map { it.fileName.toString() } }
+            assertEquals(1, staged.size)
+            assertTrue(ProjectTrustStage.matches(staged.single()))
+            Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+            JvmProjectTrustStore(agentDir).set(dirB, false)
+            assertEquals(false, JvmProjectTrustStore(agentDir).get(dirB))
+        } finally {
+            resume.countDown()
+            writer.join(5_000)
+        }
+        assertTrue(error.get() is java.nio.file.NoSuchFileException, error.get().toString())
+        val saved = decodeProjectTrustStore(Files.readString(agentDir.resolve("trust.json")))
+        assertEquals(false, saved[dirB.toString()])
+        assertNull(saved[dirA.toString()])
+        assertFalse(Files.exists(lockPath))
+    }
+
+    @Test
+    fun successfulPublishDoesNotFailOrDeleteASuccessorLock() = fixture { _, agentDir, cwd ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        val store = JvmProjectTrustStore(agentDir, null) { stage, target ->
+            Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            Files.delete(lockPath)
+            Files.createDirectory(lockPath)
+            Files.writeString(lockPath.resolve("owner"), "B")
+        }
+        store.set(cwd, true)
+        val saved = decodeProjectTrustStore(Files.readString(agentDir.resolve("trust.json")))
+        assertEquals(true, saved[cwd.toString()])
+        assertTrue(Files.isDirectory(lockPath, NOFOLLOW_LINKS))
+        assertEquals("B", Files.readString(lockPath.resolve("owner")))
+        Files.delete(lockPath.resolve("owner"))
+        Files.delete(lockPath)
+    }
+
+    @Test
+    fun staleRecoveryKeepsTheObservedDirectoryAndRevokesThePreviousStage() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val expired = Files.writeString(path.resolve(ProjectTrustStage.createName()), "abandoned")
+        val key = lockKey(path)
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        JvmTrustDirectoryLock(path).withLock { held ->
+            held.ensureHeld()
+            assertEquals(key, lockKey(path))
+            assertFalse(Files.exists(expired))
+            val marker = Files.newDirectoryStream(path).use { it.single() }
+            assertTrue(ProjectTrustStage.matches(marker.fileName.toString()))
+        }
+        assertFalse(Files.exists(path))
+    }
+
+    @Test
+    fun aPausedReclaimerCannotDeleteAFreshReplacement() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        var replacement: Any? = null
+        val lock = JvmTrustDirectoryLock(path, waitMs = 100, duringReclaim = {
+            Files.delete(path)
+            Files.createDirectory(path)
+            replacement = lockKey(path)
+        })
+        assertFailsWith<java.nio.file.FileAlreadyExistsException> {
+            lock.withLock { error("A live replacement must stay locked") }
+        }
+        assertTrue(Files.isDirectory(path, NOFOLLOW_LINKS))
+        assertEquals(replacement, lockKey(path))
+        assertTrue(Files.newDirectoryStream(path).use { it.none() })
+        Files.delete(path)
+    }
+
+    @Test
+    fun changedReservationIsLeftInPlaceEvenWhenDirectoryMtimeDoesNotChange() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val marker = Files.createFile(path.resolve(ProjectTrustStage.RESERVATION))
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        val lock = JvmTrustDirectoryLock(path, waitMs = 100, duringReclaim = {
+            Files.writeString(marker, "other")
+        })
+        assertFailsWith<java.nio.file.FileAlreadyExistsException> {
+            lock.withLock { error("A changed reservation cannot be reclaimed") }
+        }
+        assertEquals("other", Files.readString(marker))
+    }
+
+    @Test
+    fun recoveryOnlyAdoptsAnEmptyReservation() = fixture { _, agentDir, cwd ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val marker = Files.writeString(path.resolve(ProjectTrustStage.RESERVATION), "other")
+        val past = FileTime.fromMillis(System.currentTimeMillis() - 11_000)
+        Files.setLastModifiedTime(path, past)
+        val store = JvmProjectTrustStore(agentDir)
+        assertFails { store.set(cwd, true) }
+        assertEquals("other", Files.readString(marker))
+        Files.writeString(marker, "")
+        Files.setLastModifiedTime(path, past)
+        store.set(cwd, false)
+        assertEquals(false, store.get(cwd))
+        assertFalse(Files.exists(path))
+    }
+
+    @Test
+    fun readsDoNotLeaveStageFilesInsideTheLock() = fixture { _, agentDir, cwd ->
+        val store = JvmProjectTrustStore(agentDir)
+        store.set(cwd, true)
+        assertEquals(true, store.get(cwd))
+        assertFalse(Files.exists(agentDir.resolve("trust.json.lock")))
+        Files.newDirectoryStream(agentDir).use { stream ->
+            assertTrue(stream.none { ProjectTrustStage.matches(it.fileName.toString()) || it.fileName.toString().startsWith(".trust-") })
         }
     }
 

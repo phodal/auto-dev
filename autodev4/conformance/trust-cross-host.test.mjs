@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ProjectTrustStore } from "./trust-manager.mjs";
+import { ProjectTrustStore as HostTrustStore } from "../coding-agent/js/project-trust.mjs";
 
 const require = createRequire(new URL("../../build/pi-reference/packages/coding-agent/package.json", import.meta.url));
 const lockfile = require("proper-lockfile");
@@ -30,6 +32,30 @@ test("packaged JVM and Node stores coordinate trust decisions under the same dir
     public class Writer {
       public static void main(String[] args) throws Exception {
         var store = new JvmProjectTrustStore(Path.of(args[0]), null);
+        if (args.length == 3 && args[2].equals("pause")) {
+          var paused = new JvmProjectTrustStore(Path.of(args[0]), null, (stage, target) -> {
+            System.out.println("staged");
+            try {
+              if (System.in.read() < 0) throw new AssertionError("writer not released");
+              Files.move(stage, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+              return kotlin.Unit.INSTANCE;
+            } catch (java.io.IOException revoked) {
+              throw new java.io.UncheckedIOException(revoked);
+            }
+          });
+          try {
+            paused.set(Path.of(args[1]), true);
+            throw new AssertionError("stale writer published");
+          } catch (java.io.UncheckedIOException revoked) {
+            if (!(revoked.getCause() instanceof NoSuchFileException)) throw revoked;
+            System.out.println("revoked");
+          }
+          return;
+        }
+        if (args.length == 2) {
+          store.set(Path.of(args[1]), false);
+          return;
+        }
         try {
           if (!Boolean.FALSE.equals(store.get(Path.of(args[1])))) throw new AssertionError("missing Node decision");
           System.out.println("ready");
@@ -45,7 +71,8 @@ test("packaged JVM and Node stores coordinate trust decisions under the same dir
   `);
   const cp = join(lib, "*");
   execFileSync("javac", ["-proc:none", "--release", "17", "-cp", cp, "-d", root, source], { timeout: 20000 });
-  const args = ["-cp", root + delimiter + cp, "Writer", dir, ...keys];
+  const java = ["-cp", root + delimiter + cp, "Writer", dir];
+  const args = [...java, ...keys];
   store.set(keys[0], false);
   const original = readFileSync(state, "utf8");
   const release = lockfile.lockSync(dir, { realpath: false, lockfilePath });
@@ -78,4 +105,53 @@ test("packaged JVM and Node stores coordinate trust decisions under the same dir
   assert.equal(Object.keys(JSON.parse(readFileSync(state, "utf8"))).length, keys.length);
   keys.forEach((key, i) => assert.equal(store.get(key), i % 2 === 1));
   assert.equal(existsSync(lockfilePath), false);
+
+  await t.test("JVM takeover revokes a paused Node rename and preserves the newer denial", () => {
+    let tookOver = false;
+    const paused = new HostTrustStore(dir, {
+      lockfile,
+      host: { fs: { ...fs, renameSync(from, to) {
+        assert.equal(to, state);
+        const old = new Date(Date.now() - 30_000);
+        fs.utimesSync(lockfilePath, old, old);
+        execFileSync("java", [...java, keys[1]], { timeout: 6000 });
+        tookOver = true;
+        return fs.renameSync(from, to);
+      } } },
+    });
+    assert.equal(store.get(keys[1]), true);
+    assert.throws(() => paused.set(keys[2], true), { code: "ENOENT" });
+    assert.ok(tookOver);
+    assert.equal(store.get(keys[1]), false);
+    assert.equal(store.get(keys[2]), false);
+    assert.equal(Object.keys(JSON.parse(readFileSync(state, "utf8"))).length, keys.length);
+    assert.equal(existsSync(lockfilePath), false);
+  });
+
+  await t.test("Node takeover revokes a paused JVM rename and preserves the newer denial", async () => {
+    const paused = spawn("java", [...java, keys[2], "pause"], { timeout: 10000 });
+    const ready = once(paused.stdout, "data");
+    const done = once(paused, "close");
+    let output = "", error = "";
+    paused.stdout.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    paused.stderr.setEncoding("utf8").on("data", chunk => { error += chunk; });
+    try {
+      await Promise.race([ready, done]);
+      assert.equal(output.trim(), "staged", error);
+      const old = new Date(Date.now() - 30_000);
+      fs.utimesSync(lockfilePath, old, old);
+      store.set(keys[3], false);
+      paused.stdin.end("go\n");
+      const [status] = await done;
+      assert.equal(status, 0, error);
+      assert.deepEqual(output.trim().split(/\r?\n/), ["staged", "revoked"]);
+    } finally {
+      if (paused.exitCode === null && paused.signalCode === null) paused.kill();
+      await done;
+    }
+    assert.equal(store.get(keys[2]), false);
+    assert.equal(store.get(keys[3]), false);
+    assert.equal(Object.keys(JSON.parse(readFileSync(state, "utf8"))).length, keys.length);
+    assert.equal(existsSync(lockfilePath), false);
+  });
 });

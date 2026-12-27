@@ -23,11 +23,20 @@ private const val TRUST_STORE_MAX_BYTES = 1024 * 1024
  * Decision lookup, parent inheritance, and deny-first matching stay in [ProjectTrust].
  * Path canonicalization uses real paths so parent and symlink aliases are not
  * forced through a workspace-scoped [JvmWorkspace] root.
+ *
+ * Writes stage `.autodev-trust-<uuid>.part` inside trust.json.lock so a stale
+ * reclaim must remove that unique source before a successor can publish.
+ * A reader adopting an expired lock holds the same unique marker until release.
  */
-class JvmProjectTrustStore(
+class JvmProjectTrustStore internal constructor(
     agentDir: Path,
-    homeDir: Path? = null,
+    homeDir: Path?,
+    private val move: (Path, Path) -> Unit,
 ) {
+    constructor(agentDir: Path, homeDir: Path? = null) : this(agentDir, homeDir, { stage, target ->
+        Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
+    })
+
     private val agentDir = agentDir.toAbsolutePath().normalize()
     private val trustPath = this.agentDir.resolve("trust.json")
     private val lockPath = this.agentDir.resolve("trust.json.lock")
@@ -49,7 +58,7 @@ class JvmProjectTrustStore(
 
     fun setMany(updates: List<Pair<Path, Boolean?>>) {
         if (updates.isEmpty()) return
-        withStoreLock { held ->
+        withStoreLock(writing = true) { held ->
             val store = readStore()
             store.setMany(updates.map { (path, decision) -> ProjectTrustUpdate(pathOf(path), decision) })
             writeStore(store.encode(), held)
@@ -95,24 +104,27 @@ class JvmProjectTrustStore(
         }
         val bytes = encoded.encodeToByteArray(throwOnInvalidSequence = true)
         require(bytes.size <= TRUST_STORE_MAX_BYTES) { "Trust store exceeds the configured limit" }
-        val temp = Files.createTempFile(agentDir, ".trust-", ".part")
-        try {
-            FileChannel.open(temp, WRITE, NOFOLLOW_LINKS).use { channel ->
-                val data = ByteBuffer.wrap(bytes)
-                while (data.hasRemaining()) channel.write(data)
-                channel.force(true)
-            }
-            held.prepareCommit()
-            Files.move(temp, trustPath, ATOMIC_MOVE, REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(temp)
-        }
+        held.publish(
+            write = { stage ->
+                FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
+                    val data = ByteBuffer.wrap(bytes)
+                    while (data.hasRemaining()) channel.write(data)
+                    channel.force(true)
+                }
+            },
+            move = { stage ->
+                require(Files.notExists(trustPath, NOFOLLOW_LINKS) || Files.isRegularFile(trustPath, NOFOLLOW_LINKS)) {
+                    "Trust store must be a regular file"
+                }
+                move(stage, trustPath)
+            },
+        )
     }
 
-    private fun <T> withStoreLock(block: (JvmTrustDirectoryLock.Held) -> T): T {
+    private fun <T> withStoreLock(writing: Boolean = false, block: (JvmTrustDirectoryLock.Held) -> T): T {
         Files.createDirectories(agentDir)
         // proper-lockfile uses mkdir plus mtime freshness; never drop a live foreign lock.
-        return lock.withLock(block)
+        return lock.withLock(writing, block)
     }
 }
 

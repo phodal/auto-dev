@@ -1,6 +1,6 @@
 /** Caller-injected lockfile. The Node adapter does not load a lock implementation. */
 export interface ProjectTrustLockfile {
-  lockSync(path: string, options?: { realpath?: boolean; lockfilePath?: string }): () => void;
+  lockSync(path: string, options?: { realpath?: boolean; lockfilePath?: string; fs?: ProjectTrustHost["fs"] }): () => void;
 }
 
 export type ProjectTrustDecision = boolean | null;
@@ -26,18 +26,26 @@ export interface ProjectTrustOption {
 export interface ProjectTrustHost {
   fs: {
     existsSync(path: string): boolean;
-    constants?: { O_NOFOLLOW?: number; O_NONBLOCK?: number };
+    constants?: { O_NOFOLLOW?: number; O_NONBLOCK?: number; O_WRONLY?: number };
     mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown;
+    /** Real directory locks use these ports. In-memory locks can omit them. */
+    readdirSync?(path: string): string[];
+    rmdirSync?(path: string): void;
+    utimesSync?(path: string, atime: Date, mtime: Date): void;
     openSync(path: string, flags: number | "wx", mode?: number): number;
-    fstatSync(fd: number): { isFile(): boolean; dev: number; ino: number; size: number };
+    fstatSync(fd: number): { isFile(): boolean; dev: number; ino: number; size: number; birthtimeMs?: number };
     readFileSync(fd: number): Uint8Array;
     writeFileSync(fd: number, data: string, encoding: "utf-8"): void;
+    fsyncSync?(fd: number): void;
     closeSync(fd: number): void;
     renameSync(from: string, to: string): void;
     unlinkSync(path: string): void;
     realpathSync(path: string): string;
     statSync(path: string): { isFile(): boolean; isDirectory(): boolean };
-    lstatSync(path: string, options: { throwIfNoEntry: false }): { isFile(): boolean; dev: number; ino: number } | undefined;
+    lstatSync(path: string, options: { throwIfNoEntry: false }): {
+      isFile(): boolean; isDirectory?(): boolean; dev: number; ino: number;
+      size?: number; birthtimeMs?: number; mtimeMs?: number; mtime?: Date;
+    } | undefined;
   };
   path: {
     isAbsolute(path: string): boolean;
