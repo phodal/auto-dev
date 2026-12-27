@@ -248,16 +248,14 @@ class JsModelRuntime(options: dynamic) {
         require(existing == null) { "Virtual model $provider/$id conflicts with a physical model." }
         virtuals.register(definition)
         virtualDefinitions["$provider/$id"] = definition
-        updateVirtualSelection(provider, id, true)
-        rebuild()
+        publishVirtualChange(provider, id, true)
     }
 
     fun unregisterVirtualModel(provider: String, id: String) {
         ensureOpen()
         virtuals.unregister(provider, id)
         virtualDefinitions.remove("$provider/$id")
-        updateVirtualSelection(provider, id, false)
-        rebuild()
+        publishVirtualChange(provider, id, false)
     }
 
     internal fun leaseClosed(): Boolean = closed
@@ -285,7 +283,13 @@ class JsModelRuntime(options: dynamic) {
             virtuals.register(definition)
             virtualDefinitions["$provider/$id"] = definition
         }
-        updateVirtualSelection(provider, id, definition != null)
+        publishVirtualChange(provider, id, definition != null)
+    }
+
+    private fun publishVirtualChange(provider: String, id: String, added: Boolean) {
+        updateVirtualSelection(provider, id, added)
+        // Physical providers keep auth, but an in-flight full pass must not publish the old catalog.
+        if (providers[provider] != null) availability.invalidate(provider)
         rebuild()
     }
 
@@ -373,25 +377,38 @@ class JsModelRuntime(options: dynamic) {
         val result = mutableListOf<dynamic>()
         for (id in providerIds()) {
             if (wanted != null && id != wanted) continue
+            result.addAll(queryAvailable(id, signal, chatOnly))
+        }
+        return result.toTypedArray()
+    }
+
+    private suspend fun queryAvailable(id: String, signal: dynamic, chatOnly: Boolean): List<dynamic> {
+        // Retry once if the provider record changes while credentials or auth are in flight.
+        repeat(2) { attempt ->
             val record = providers[id]
-            if (record == null) {
-                result.addAll(virtuals.list(id).map(::copyModel))
-                continue
-            }
+            if (record == null) return virtuals.list(id).map(::copyModel)
             val credential = credentials.read(id, signal)
+            throwIfAborted(signal)
             if (chatOnly) {
                 val checked = inspect(id, signal, credential)
                 throwIfAborted(signal)
-                if (checked != null && providers[id] === record) result.addAll(checked.models.map(::copyModel))
-                continue
+                if (providers[id] !== record) {
+                    if (attempt == 0) return@repeat
+                    return emptyList()
+                }
+                return checked?.models?.map(::copyModel) ?: emptyList()
             }
             val status = record.check(signal, credential)
             throwIfAborted(signal)
-            if (status == null || providers[id] !== record) continue
+            if (providers[id] !== record) {
+                if (attempt == 0) return@repeat
+                return emptyList()
+            }
+            if (status == null) return emptyList()
             val models = getAllModels(id).map(::copyModel).toTypedArray()
-            result.addAll(record.filterAllAvailable(models, credential).map(::copyModel))
+            return record.filterAllAvailable(models, credential).map(::copyModel)
         }
-        return result.toTypedArray()
+        return emptyList()
     }
 
     fun generateImages(model: dynamic, context: dynamic, options: dynamic = undefined): Promise<dynamic> = startPromise {

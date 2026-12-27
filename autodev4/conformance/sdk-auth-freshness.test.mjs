@@ -174,6 +174,179 @@ test("a stale provider availability failure cannot overwrite a newer pass", asyn
   assert.equal(runtime.getError(), undefined);
 });
 
+function stallNextRead(store, providerId) {
+  const original = store.read.bind(store);
+  let started;
+  const startedPromise = new Promise(resolve => { started = resolve; });
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let stall = true;
+  let calls = 0;
+  store.read = async (id, options) => {
+    const value = await original(id, options);
+    if (id === providerId) calls += 1;
+    if (!stall || id !== providerId) return value;
+    stall = false;
+    started();
+    await gate;
+    return value;
+  };
+  return { started: startedPromise, release, calls: () => calls };
+}
+
+function virtualAuto(provider = "alpha") {
+  return {
+    provider, id: "auto", name: "Auto",
+    route() { throw new Error("unused"); },
+  };
+}
+
+function availableIds(runtime, provider) {
+  return runtime.getAvailableSnapshot()
+    .filter(model => model.provider === provider)
+    .map(model => model.id)
+    .sort();
+}
+
+async function runtimeWithAlphaBeta(t) {
+  const credentials = memoryStore({
+    alpha: { type: "api_key", key: "alpha-key" },
+    beta: { type: "api_key", key: "beta-key" },
+  });
+  const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
+  t.after(() => runtime.dispose());
+  runtime.registerNativeProvider(nativeProvider("alpha"));
+  runtime.registerNativeProvider(nativeProvider("beta"));
+  await runtime.refresh({ allowNetwork: false });
+  return { credentials, runtime };
+}
+
+test("a stalled full refresh cannot drop a virtual model registered on a physical provider", async t => {
+  const { credentials, runtime } = await runtimeWithAlphaBeta(t);
+  const stalled = stallNextRead(credentials, "beta");
+  const staleRefresh = runtime.getAvailable();
+  await stalled.started;
+  runtime.registerVirtualModel(virtualAuto());
+  assert.deepEqual(availableIds(runtime, "alpha"), ["auto", "model"]);
+  stalled.release();
+  await staleRefresh;
+  assert.deepEqual(availableIds(runtime, "alpha"), ["auto", "model"]);
+});
+
+test("a stalled full refresh cannot restore a virtual model removed from a physical provider", async t => {
+  const { credentials, runtime } = await runtimeWithAlphaBeta(t);
+  runtime.registerVirtualModel(virtualAuto());
+  await runtime.refresh({ allowNetwork: false });
+  assert.deepEqual(availableIds(runtime, "alpha"), ["auto", "model"]);
+  const stalled = stallNextRead(credentials, "beta");
+  const staleRefresh = runtime.getAvailable();
+  await stalled.started;
+  runtime.unregisterVirtualModel("alpha", "auto");
+  assert.deepEqual(availableIds(runtime, "alpha"), ["model"]);
+  stalled.release();
+  await staleRefresh;
+  assert.deepEqual(availableIds(runtime, "alpha"), ["model"]);
+});
+
+test("a stalled full refresh cannot undo a virtual model lease rollback", async t => {
+  const { createAgentSession, SessionManager } = await import("../coding-agent/js/index.mjs");
+  const { createExtensionResourceLoader } = await import("../coding-agent/js/extensions.mjs");
+  const credentials = memoryStore({
+    alpha: { type: "api_key", key: "alpha-key" },
+    beta: { type: "api_key", key: "beta-key" },
+  });
+  const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
+  t.after(() => runtime.dispose());
+  runtime.registerNativeProvider(nativeProvider("alpha"));
+  runtime.registerNativeProvider(nativeProvider("beta"));
+  await runtime.refresh({ allowNetwork: false });
+  let generation = 0;
+  const loader = await createExtensionResourceLoader({
+    cwd: process.cwd(),
+    factories: [pi => {
+      if (++generation === 1) pi.registerVirtualModel(virtualAuto());
+    }],
+  });
+  t.after(() => loader.dispose());
+  const { session } = await createAgentSession({
+    cwd: process.cwd(), resourceLoader: loader, sessionManager: SessionManager.inMemory(process.cwd()),
+    modelRuntime: runtime,
+  });
+  t.after(() => session.dispose());
+  await runtime.refresh({ allowNetwork: false });
+  assert.deepEqual(availableIds(runtime, "alpha"), ["auto", "model"]);
+  const stalled = stallNextRead(credentials, "beta");
+  const staleRefresh = runtime.getAvailable();
+  await stalled.started;
+  await session.reload();
+  assert.equal(runtime.getModel("alpha", "auto"), undefined);
+  assert.deepEqual(availableIds(runtime, "alpha"), ["model"]);
+  stalled.release();
+  await staleRefresh;
+  assert.deepEqual(availableIds(runtime, "alpha"), ["model"]);
+});
+
+test("live availability re-queries a provider re-registered with credentials", async t => {
+  const credentials = memoryStore({ live: { type: "api_key", key: "live-key" } });
+  const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
+  t.after(() => runtime.dispose());
+  runtime.registerNativeProvider(nativeProvider("live"));
+  await runtime.refresh({ allowNetwork: false });
+  const stalled = stallNextRead(credentials, "live");
+  const pending = runtime.getAvailable("live");
+  await stalled.started;
+  runtime.unregisterProvider("live");
+  runtime.registerNativeProvider({
+    ...nativeProvider("live"),
+    getModels: () => [model("live", "fresh")],
+  });
+  stalled.release();
+  const available = await pending;
+  assert.deepEqual(available.map(entry => entry.id), ["fresh"]);
+  assert.equal(available.some(entry => entry.id === "model"), false);
+  assert.equal(stalled.calls() <= 4, true);
+
+  const again = stallNextRead(credentials, "live");
+  const pendingAll = runtime.getAllAvailable("live");
+  await again.started;
+  runtime.unregisterProvider("live");
+  runtime.registerNativeProvider({
+    ...nativeProvider("live"),
+    getModels: () => [model("live", "later")],
+    getAllModels: () => [model("live", "later")],
+  });
+  again.release();
+  assert.deepEqual((await pendingAll).map(entry => entry.id), ["later"]);
+  assert.equal(again.calls() <= 4, true);
+});
+
+test("live availability stays empty when a re-registered provider is unconfigured or gone", async t => {
+  const runtime = await ModelRuntime.create({ modelsPath: null, allowModelNetwork: false });
+  t.after(() => runtime.dispose());
+  const checking = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  runtime.registerNativeProvider(nativeProvider("retired", {
+    check: async () => { checking.resolve(); await finish.promise; return { type: "api_key", source: "fixture" }; },
+  }));
+  const pending = runtime.getAvailable("retired");
+  await checking.promise;
+  runtime.unregisterProvider("retired");
+  runtime.registerNativeProvider(nativeProvider("retired"));
+  finish.resolve();
+  assert.deepEqual(await pending, []);
+
+  const gone = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  runtime.registerNativeProvider(nativeProvider("gone", {
+    check: async () => { gone.resolve(); await release.promise; return { type: "api_key", source: "fixture" }; },
+  }));
+  const missing = runtime.getAvailable("gone");
+  await gone.promise;
+  runtime.unregisterProvider("gone");
+  release.resolve();
+  assert.deepEqual(await missing, []);
+});
+
 test("an empty runtime API key falls back to the store without dropping the runtime flag", async t => {
   const credentials = memoryStore({ scoped: { type: "api_key", key: "store-key" } });
   const runtime = await ModelRuntime.create({ credentials, modelsPath: null, allowModelNetwork: false });
