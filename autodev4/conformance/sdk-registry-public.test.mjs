@@ -158,7 +158,8 @@ test("credential routing uses registered literals and stored keys only", async (
   assert.equal(await registry.getApiKeyForProvider("env-ref"), undefined);
 
   registry.registerProvider("command-key", namedConfig("cmd-model", { apiKey: "!echo unique-token-not-run" }));
-  assert.equal(await registry.getApiKeyForProvider("command-key"), "!echo unique-token-not-run");
+  assert.equal(await registry.getApiKeyForProvider("command-key"), undefined);
+  assert.deepEqual(registry.getProviderAuthStatus("command-key"), { configured: false });
 
   registry.registerProvider("header-only", {
     baseUrl: "https://example.test/v1", api: "memory", authHeader: true,

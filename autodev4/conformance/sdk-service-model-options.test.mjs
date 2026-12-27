@@ -7,6 +7,8 @@ import {
   jsCreateAgentSessionServices, JsModelRuntime, JsSessionResourceLoader,
 } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
+import { ConfigValues } from "../coding-agent/js/config-values.mjs";
+import { ModelRegistry, clearApiKeyCache } from "../coding-agent/js/model-registry.mjs";
 import { ModelRuntime } from "../coding-agent/js/model-runtime.mjs";
 import { resolvePath } from "../coding-agent/js/paths.mjs";
 import { loadPromptTemplates, loadSkills } from "../coding-agent/js/resources.mjs";
@@ -26,6 +28,59 @@ async function fixture(t) {
   t.after(() => rm(cwd, { recursive: true, force: true }));
   return cwd;
 }
+
+test("session-scoped catalog capabilities are lazy, survive reload, and cannot leak to another session", async t => {
+  const cwd = await fixture(t);
+  const modelsPath = join(cwd, "models.json");
+  const catalog = key => JSON.stringify({ providers: { local: {
+    baseUrl: "https://local.test", api: "openai-completions",
+    apiKey: key, authHeader: true, headers: { "x-v": "scope-$NAME" },
+    models: [{ id: "small", headers: { "x-project": "${NAME}-project" } }],
+  } } });
+  await writeFile(modelsPath, catalog("!token"));
+  const commands = [];
+  const configValues = new ConfigValues({
+    environment: name => name === "NAME" ? "local" : undefined,
+    execute(command) {
+      commands.push(command);
+      return command === "token" ? "key-" + commands.length : undefined;
+    },
+  });
+  const services = await createAgentSessionServices({ cwd, agentDir: cwd, modelsPath, configValues });
+  t.after(() => services.resourceLoader.dispose());
+  t.after(() => services.modelRuntime.dispose());
+  const registry = new ModelRegistry(services.modelRuntime);
+  const untrusted = await ModelRuntime.create({ modelsPath });
+  t.after(() => untrusted.dispose());
+  assert.match(untrusted.getError(), /command values are not supported/);
+  await assert.rejects(ModelRuntime.create({ modelsPath, configValues: { allowsCommands: true } }), /ConfigValues/);
+  await registry.refresh();
+  assert.deepEqual(registry.getProviderAuthStatus("local"), { configured: true, source: "models_json_command" });
+  assert.equal(registry.getAvailable()[0].id, "small");
+  assert.deepEqual(commands, []);
+  const model = registry.find("local", "small");
+  const auth = await registry.getApiKeyAndHeaders(model);
+  assert.equal(auth.apiKey, "key-1");
+  assert.deepEqual(auth.headers, { "x-v": "scope-local", "x-project": "local-project", Authorization: "Bearer key-1" });
+  assert.equal((await registry.getApiKeyAndHeaders(model)).apiKey, "key-2");
+  const override = await services.modelRuntime.getAuth(model, { apiKey: "override", env: { NAME: "override" } });
+  assert.equal(override.auth.headers.Authorization, "Bearer override");
+  assert.equal(override.auth.headers["x-v"], "scope-override");
+  assert.equal(override.auth.headers["x-project"], "override-project");
+  assert.deepEqual(commands, ["token", "token"]);
+  await writeFile(modelsPath, catalog("!private-command"));
+  await registry.refresh();
+  assert.equal(commands.length, 2);
+  const failure = await registry.getApiKeyAndHeaders(registry.find("local", "small"));
+  assert.equal(failure.ok, false);
+  assert.match(failure.error, /shell command/);
+  assert.doesNotMatch(failure.error, /private-command/);
+  assert.equal(commands.length, 3);
+  assert.equal(configValues.resolveConfigValue("!token"), "key-4");
+  assert.equal(configValues.resolveConfigValue("!token"), "key-4");
+  clearApiKeyCache(configValues);
+  assert.equal(configValues.resolveConfigValue("!token"), "key-5");
+});
 
 function memoryStore(initial = {}) {
   const data = { ...initial };

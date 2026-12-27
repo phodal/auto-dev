@@ -10,6 +10,7 @@ internal class JsRuntimeProvider(
     val id: String,
     val native: dynamic,
     val config: dynamic,
+    private val configValues: JsConfigValues,
 ) {
     private var refreshed: Array<dynamic>? = null
     private var projected: Array<dynamic>? = null
@@ -38,7 +39,8 @@ internal class JsRuntimeProvider(
 
     fun configured(): Boolean {
         if (!hasStream() && models().isEmpty()) return false
-        if (literalKey(config?.apiKey)) return true
+        val key = config?.apiKey as? String
+        if (key != null) return configValues.isConfigValueConfigured(key)
         if (native != null && native.auth != null) return false
         if (isOAuthOnly()) return false
         return hasStream()
@@ -100,6 +102,12 @@ internal class JsRuntimeProvider(
         throwIfAborted(signal)
         if (stored?.type == "oauth") {
             return if (oauthMethod() != null) json("type" to "oauth", "source" to "OAuth") else undefined
+        }
+        if (native == null && config != null) {
+            if (stored?.type == "api_key" && credPresent(stored.key)) {
+                return json("type" to "api_key", "source" to "stored credential")
+            }
+            return if (configured()) json("type" to "api_key", "source" to "registered") else undefined
         }
         val checker = apiKeyMethod()?.check
         if (jsTypeOf(checker) == "function") {
@@ -253,12 +261,22 @@ internal class JsRuntimeProvider(
             return namedAuth(overrideKey, overrides, "request")
         }
         if (stored?.type == "oauth") return resolveOauth(stored, signal, session, overrides)
-        if (stored?.type == "api_key" && credPresent(stored.key)) return namedAuth(stored.key, overrides, "stored credential")
-        val key = resolveKey(config?.apiKey, overrides?.env)
-        if (key != null) return namedAuth(key, overrides, "registered")
-        if (!configured() && config?.apiKey == null && config?.headers == null && stored == null) return undefined
-        if (!configured() && key == null && stored == null && config?.oauth == null) return undefined
-        return namedAuth(overrides?.apiKey ?: key, overrides, "registered")
+        if (stored?.type == "api_key" && credPresent(stored.key)) {
+            val env = js("Object").assign(json(), stored.env ?: json(), overrides?.env ?: json())
+            val result = namedAuth(stored.key, json("env" to env), "stored credential")
+            if (stored.env != null) result.env = stored.env
+            return result
+        }
+        val requiresKey = config?.authHeader == true
+        val configuredKey = config?.apiKey as? String
+        if (configuredKey != null) {
+            val key = if (requiresKey) {
+                configValues.resolveConfigValueOrThrow(configuredKey, "API key for provider \"$id\"", overrides?.env)
+            } else configValues.resolveConfigValueUncached(configuredKey, overrides?.env) ?: return undefined
+            return namedAuth(key, overrides, "registered")
+        }
+        if (!configured() && stored == null && config?.oauth == null) return undefined
+        return namedAuth(overrides?.apiKey, overrides, "registered")
     }
 
     private suspend fun resolveApiKey(overrides: dynamic, signal: dynamic, credential: dynamic): dynamic {
@@ -338,7 +356,7 @@ internal class JsRuntimeProvider(
     }
 
     private fun namedAuth(apiKey: dynamic, overrides: dynamic, source: String): dynamic {
-        var headers = resolveHeaders(config?.headers, overrides?.env)
+        var headers = configValues.resolveHeadersOrThrow(config?.headers, "provider \"$id\"", overrides?.env)
         val key = apiKey ?: overrides?.apiKey
         if (config?.authHeader == true) {
             require(key != null) { "authHeader requires a resolved API key" }
@@ -378,7 +396,11 @@ internal class JsRuntimeProvider(
                 val key: dynamic = if (jsTypeOf(interaction?.prompt) == "function") {
                     resolve(interaction.prompt(json("type" to "secret", "message" to "Enter API key")))
                 } else undefined
-                val stored = if (credPresent(key)) key else if (literalKey(config?.apiKey)) config.apiKey else undefined
+                val stored = if (credPresent(key)) key else (config?.apiKey as? String)?.let {
+                    if (configValues.isCommandConfigValue(it) || configValues.getConfigValueEnvVarNames(it).isNotEmpty()) {
+                        undefined
+                    } else configValues.resolveConfigValue(it)
+                }
                 require(credPresent(stored)) { "API key login needs a secret" }
                 json("type" to "api_key", "key" to stored)
             }
@@ -419,7 +441,8 @@ internal class JsRuntimeProvider(
     private fun configuredOauthAuth(auth: dynamic, credential: dynamic): dynamic {
         if (auth == null || jsTypeOf(auth) == "undefined") return auth
         val copy: dynamic = js("Object").assign(json(), auth)
-        var headers = mergeHeaders(copy.headers, resolveHeaders(config?.headers, credential?.env))
+        val headersFromConfig = configValues.resolveHeadersOrThrow(config?.headers, "provider \"$id\"", credential?.env)
+        var headers = mergeHeaders(copy.headers, headersFromConfig)
         if (config?.authHeader == true) {
             require(copy.apiKey != null) { "authHeader requires a resolved API key" }
             val token = copy.apiKey as? String ?: js("String")(copy.apiKey) as String
@@ -535,33 +558,6 @@ private fun copyHeaders(headers: dynamic): dynamic =
 
 private fun throwIfAborted(signal: dynamic) {
     if (signal?.aborted == true) signal.throwIfAborted()
-}
-
-internal fun envRef(value: dynamic): Boolean {
-    val text = value as? String ?: return false
-    return text.startsWith("$") && text.length > 1 && text.drop(1).all { it.isLetterOrDigit() || it == '_' }
-}
-
-internal fun literalKey(value: dynamic): Boolean = value != null && jsTypeOf(value) != "undefined" && !envRef(value)
-
-internal fun resolveKey(value: dynamic, env: dynamic): dynamic {
-    if (value == null || jsTypeOf(value) == "undefined") return null
-    if (!envRef(value)) return value
-    val name = (value as String).drop(1)
-    val found = if (env == null || jsTypeOf(env) == "undefined") null else env[name]
-    return if (found == null || jsTypeOf(found) == "undefined" || found == "") null else found
-}
-
-internal fun resolveHeaders(headers: dynamic, env: dynamic): dynamic {
-    if (headers == null) return null
-    val copy: dynamic = js("Object").assign(json(), headers)
-    val names: Array<String> = js("Object").keys(copy)
-    for (name in names) {
-        val resolved = resolveKey(copy[name], env)
-        if (resolved == null && envRef(copy[name])) js("delete copy[name]")
-        else if (resolved != null) copy[name] = resolved
-    }
-    return copy
 }
 
 private fun oauthValidity(overrides: dynamic): Int {

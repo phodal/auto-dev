@@ -42,6 +42,11 @@ class JsModelRuntime(options: dynamic) {
     private var operations: Array<dynamic> = emptyArray()
     private var available: Array<dynamic> = emptyArray()
     private val credentials = JsCredentialSession(options?.credentials)
+    private val configValues: JsConfigValues = when (val capability = options?.configValues) {
+        null, undefined -> JsConfigValues()
+        is JsConfigValues -> capability
+        else -> error("configValues must be a ConfigValues instance")
+    }
     private val configured = linkedSetOf<String>()
     private val stored = linkedMapOf<String, String>()
     private val auth = linkedMapOf<String, dynamic>()
@@ -126,7 +131,7 @@ class JsModelRuntime(options: dynamic) {
         ensureOpen()
         val id = provider?.id as? String
         require(!id.isNullOrBlank()) { "Provider id must not be empty." }
-        val overlay = JsProviderOverlay(id, provider, null, null, transport, apiProviders = apiProviders)
+        val overlay = JsProviderOverlay(id, provider, null, null, transport, apiProviders = apiProviders, configValues = configValues)
         require(overlay.listsModels()) { "Provider $id needs model definitions" }
         val streams = jsTypeOf(provider.stream) == "function" || jsTypeOf(provider.streamSimple) == "function" ||
             jsTypeOf(configs[id]?.stream) == "function" || jsTypeOf(configs[id]?.streamSimple) == "function" ||
@@ -166,8 +171,15 @@ class JsModelRuntime(options: dynamic) {
         if (providerId in stored) return json("configured" to (providerId in configured), "source" to "stored")
         val overlay = configs[providerId]?.apiKey
         val key = overlay ?: catalogs[providerId]?.apiKey
-        if (key != null) {
-            if (envRef(key)) return json("configured" to false)
+        if (key is String) {
+            if (!configValues.isConfigValueConfigured(key)) return json("configured" to false)
+            if (configValues.isCommandConfigValue(key)) {
+                return json("configured" to true, "source" to "models_json_command")
+            }
+            val names = configValues.getConfigValueEnvVarNames(key)
+            if (names.isNotEmpty()) {
+                return json("configured" to true, "source" to "environment", "label" to names.joinToString(", "))
+            }
             return json("configured" to true, "source" to if (overlay != null) "fallback" else "models_json_key")
         }
         val check = auth[providerId] ?: return json("configured" to false)
@@ -178,7 +190,9 @@ class JsModelRuntime(options: dynamic) {
         val provider = model.provider as String
         val base = catalogs[provider]
         val extension = configs[provider]
-        val headers = resolveHeaders(mergeHeaders(base?.headers, extension?.headers), undefined)
+        val headers = configValues.resolveHeadersOrThrow(
+            mergeHeaders(base?.headers, extension?.headers), "provider \"$provider\"",
+        )
         val configured = mergeHeaders(headers, configuredModelHeaders(model, undefined))
         return json(
             "headers" to (mergeHeaders(model?.headers, configured) ?: undefined),
@@ -933,7 +947,7 @@ class JsModelRuntime(options: dynamic) {
         }
         val overrideHeaders = if (table == null || model?.id == null) null else table[model.id]?.headers
         val raw = mergeHeaders(mergeHeaders(catalogHeaders, extensionHeaders), overrideHeaders)
-        return resolveHeaders(raw, env)
+        return configValues.resolveHeadersOrThrow(raw, "model \"$providerId/${model.id}\"", env)
     }
 
     private fun lastModelHeaders(models: dynamic, type: String, id: dynamic): dynamic {
@@ -1040,10 +1054,10 @@ class JsModelRuntime(options: dynamic) {
             val composed = overlay.composed()
             providers[id] = when {
                 native == null && catalog == null ->
-                    JsRuntimeProvider(id, native = null, config = streamingConfig(config))
+                    JsRuntimeProvider(id, native = null, config = streamingConfig(config), configValues = configValues)
                 catalog == null && config == null && composed === native ->
-                    JsRuntimeProvider(id, native = native, config = null)
-                else -> JsRuntimeProvider(id, native = composed, config = null)
+                    JsRuntimeProvider(id, native = native, config = null, configValues = configValues)
+                else -> JsRuntimeProvider(id, native = composed, config = null, configValues = configValues)
             }
             compositionErrors.remove(id)
         } catch (error: Throwable) {
@@ -1057,12 +1071,12 @@ class JsModelRuntime(options: dynamic) {
 
     private fun rememberComposition(id: String, native: dynamic, message: String) {
         compositionErrors[id] = message
-        if (native != null) providers[id] = JsRuntimeProvider(id, native = native, config = null)
+        if (native != null) providers[id] = JsRuntimeProvider(id, native = native, config = null, configValues = configValues)
         else providers.remove(id)
     }
 
     private fun overlayOf(id: String, native: dynamic, catalog: dynamic, config: dynamic): JsProviderOverlay =
-        JsProviderOverlay(id, native, catalog, config, transport, collectKnownApis(natives.values), apiProviders)
+        JsProviderOverlay(id, native, catalog, config, transport, collectKnownApis(natives.values), apiProviders, configValues)
 
     private fun rebindCatalogs(except: String) {
         for (id in catalogs.keys) if (id != except) bindProvider(id, strict = false)

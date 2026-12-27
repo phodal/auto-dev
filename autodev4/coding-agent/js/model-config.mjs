@@ -74,7 +74,7 @@ export class ModelConfig {
     this.inner = inner ?? kotlin.jsEmptyModelConfig();
   }
 
-  static async load(modelsJsonPath) {
+  static async load(modelsJsonPath, configValues) {
     if (modelsJsonPath == null) {
       requireKotlin();
       return new ModelConfig(kotlin.jsEmptyModelConfig());
@@ -88,7 +88,7 @@ export class ModelConfig {
       return new ModelConfig(kotlin.jsEmptyModelConfig());
     }
     if (loaded.error) return failed(loaded.error);
-    return new ModelConfig(kotlin.jsParseModelConfig(loaded.text, modelsJsonPath));
+    return new ModelConfig(kotlin.jsParseModelConfig(loaded.text, modelsJsonPath, configValues));
   }
 
   getProvider(providerId) {
@@ -105,14 +105,14 @@ export class ModelConfig {
   }
 }
 
-export async function loadModelsConfig(modelsPath) {
-  return ModelConfig.load(modelsPath);
+export async function loadModelsConfig(modelsPath, configValues) {
+  return ModelConfig.load(modelsPath, configValues);
 }
 
 // Pi can keep running without a catalog. A directory is never searched for a replacement file.
-export async function loadRuntimeCatalog(modelsPath) {
+export async function loadRuntimeCatalog(modelsPath, configValues) {
   try {
-    return await ModelConfig.load(modelsPath);
+    return await ModelConfig.load(modelsPath, configValues);
   } catch (error) {
     if (error?.code !== "EISDIR") throw error;
     return failed(loadError(modelsPath, error));

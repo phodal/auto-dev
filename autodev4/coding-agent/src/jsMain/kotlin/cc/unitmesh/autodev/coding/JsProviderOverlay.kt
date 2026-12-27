@@ -18,6 +18,7 @@ internal class JsProviderOverlay(
     val transport: dynamic,
     val knownApis: dynamic = undefined,
     val apiProviders: dynamic = undefined,
+    private val configValues: JsConfigValues = JsConfigValues(),
 ) {
     fun composed(): dynamic {
         if (native != null && missing(catalog) && missing(extension) && listsViaGetModels(native)) return native
@@ -68,7 +69,10 @@ internal class JsProviderOverlay(
         }
         if (hasFn(native, "getAuth")) {
             provider.getAuth = { target: dynamic, overrides: dynamic ->
-                startPromise { decorateAuth(resolve(native.getAuth.call(native, target, overrides)), overrides?.env) }
+                startPromise {
+                    val result = resolve(native.getAuth.call(native, target, overrides))
+                    decorateAuth(result, overrides?.env, useFallbackKey = true)
+                }
             }
         }
         provider.stream = { m: dynamic, c: dynamic, o: dynamic -> streamWith(false, m, c, o) }
@@ -400,29 +404,37 @@ internal class JsProviderOverlay(
                         )
                     }
                 } else if (!missing(configured.apiKey)) {
-                    val key = resolveKey(configured.apiKey, env)
-                    if (key != null) {
-                        result = if (hasFn(inheritedKey, "resolve")) {
-                            resolve(inheritedKey.resolve.call(inheritedKey, js("Object").assign(json(), input ?: json(), json(
-                                "credential" to json("type" to "api_key", "key" to key, "env" to env),
-                            ))))
-                        } else json("auth" to json("apiKey" to key), "source" to "configured API key")
-                    }
+                    val key = configValues.resolveConfigValueOrThrow(
+                        configured.apiKey, "API key for provider \"$id\"", env,
+                    )
+                    result = if (hasFn(inheritedKey, "resolve")) {
+                        resolve(inheritedKey.resolve.call(inheritedKey, js("Object").assign(json(), input ?: json(), json(
+                            "credential" to json("type" to "api_key", "key" to key, "env" to env),
+                        ))))
+                    } else json("auth" to json("apiKey" to key), "source" to "configured API key")
                 } else if (hasFn(inheritedKey, "resolve")) {
                     result = resolve(inheritedKey.resolve.call(inheritedKey, input))
                 }
                 decorateAuth(if (missing(result)) json("auth" to json(), "source" to "registered") else result, env)
             }
         }
-        if (inheritedKey?.check != null) apiKey.check = inheritedKey.check
-        else apiKey.check = { input: dynamic ->
+        apiKey.check = { input: dynamic ->
             startPromise {
-                if (input?.credential?.key != null) json("type" to "api_key", "source" to "stored credential")
-                else if (!missing(configured.apiKey)) {
-                    val env = requestEnv(input, configured)
-                    if (resolveKey(configured.apiKey, env) != null) json("type" to "api_key", "source" to "configured API key")
-                    else undefined
-                } else undefined
+                when {
+                    input?.credential == null && !missing(configured.apiKey) -> {
+                        val env = requestEnv(input, configured, includeHeaders = false)
+                        if (configValues.isConfigValueConfigured(configured.apiKey, env)) {
+                            json("type" to "api_key", "source" to "configured API key")
+                        } else undefined
+                    }
+                    hasFn(inheritedKey, "check") -> resolve(inheritedKey.check.call(inheritedKey, input))
+                    input?.credential?.key != null -> json("type" to "api_key", "source" to "stored credential")
+                    hasFn(inheritedKey, "resolve") -> {
+                        val result = resolve(inheritedKey.resolve.call(inheritedKey, input))
+                        if (missing(result)) undefined else json("type" to "api_key", "source" to result.source)
+                    }
+                    else -> undefined
+                }
             }
         }
         return apiKey
@@ -478,34 +490,37 @@ internal class JsProviderOverlay(
         return oauth
     }
 
-    private suspend fun requestEnv(input: dynamic, configured: dynamic): dynamic {
+    private suspend fun requestEnv(input: dynamic, configured: dynamic, includeHeaders: Boolean = true): dynamic {
         val env: dynamic = js("Object").assign(json(), input?.credential?.env ?: input?.env ?: json())
         val ctx = input?.ctx
-        val values = mutableListOf<dynamic>(configured?.apiKey)
-        if (configured?.headers != null) {
+        val values = mutableListOf<dynamic>()
+        if (input?.credential == null) values.add(configured?.apiKey)
+        if (includeHeaders && configured?.headers != null) {
             val names: Array<String> = js("Object").keys(configured.headers)
             for (name in names) values.add(configured.headers[name])
         }
         if (ctx == null || jsTypeOf(ctx.env) != "function") return env
         for (value in values) {
-            if (!envRef(value)) continue
-            val key = (value as String).drop(1)
-            if (env[key] != null && env[key] != "") continue
-            val found: dynamic = resolve(ctx.env(key))
-            if (found != null && jsTypeOf(found) != "undefined" && found != "") env[key] = found
+            if (value !is String) continue
+            for (key in configValues.getConfigValueEnvVarNames(value)) {
+                if (env[key] != null && env[key] != "") continue
+                val found: dynamic = resolve(ctx.env(key))
+                if (found != null && jsTypeOf(found) != "undefined" && found != "") env[key] = found
+            }
         }
         return env
     }
 
-    private fun decorateAuth(result: dynamic, env: dynamic = undefined): dynamic {
+    private fun decorateAuth(result: dynamic, env: dynamic, useFallbackKey: Boolean = false): dynamic {
         if (missing(result)) return undefined
         val configured = authLayer()
         val auth = js("Object").assign(json(), result.auth ?: json())
-        if (auth.apiKey == null && configured.apiKey != null) {
-            val key = resolveKey(configured.apiKey, env)
-            if (key != null) auth.apiKey = key
+        if (useFallbackKey && auth.apiKey == null && configured.apiKey != null) {
+            auth.apiKey = configValues.resolveConfigValueOrThrow(configured.apiKey, "API key for provider \"$id\"", env)
         }
-        var headers = mergeHeaders(auth.headers, resolveHeaders(configured.headers, env))
+        val headerEnv = js("Object").assign(json(), env ?: json(), result.env ?: json())
+        val resolvedHeaders = configValues.resolveHeadersOrThrow(configured.headers, "provider \"$id\"", headerEnv)
+        var headers = mergeHeaders(auth.headers, resolvedHeaders)
         if (configured.authHeader == true) {
             require(auth.apiKey != null) { "authHeader requires a resolved API key" }
             headers = mergeHeaders(headers, json("Authorization" to ("Bearer ${auth.apiKey}")))

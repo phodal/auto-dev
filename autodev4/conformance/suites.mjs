@@ -210,6 +210,17 @@ export const suites = {
 // These files also assert Pi package metadata, the host extension or catalog fixtures.
 // Report them separately so their mixed coverage does not increase the primary count.
 export const supplementary = {
+  // Pi supplies the OS-specific shell transport and the fixture credential and model stores.
+  configValues: {
+    package: "coding-agent",
+    files: ["resolve-config-value"],
+    modules: ["coding-agent/src/core/resolve-config-value.ts"],
+  },
+  modelRegistry: {
+    package: "coding-agent",
+    files: ["model-registry"],
+    modules: ["coding-agent/src/core/model-runtime.ts", "coding-agent/src/core/model-registry.ts"],
+  },
   // The host supplies TypeBox. Extension discovery and dispatch use the Kotlin SDK.
   extensionRunner: {
     package: "coding-agent",

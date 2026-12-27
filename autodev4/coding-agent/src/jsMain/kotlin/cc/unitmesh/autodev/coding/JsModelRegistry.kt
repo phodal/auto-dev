@@ -18,9 +18,10 @@ private fun errorText(error: dynamic): String {
     return js("String")(error) as String
 }
 
-/** Offline facade has no command or environment API-key cache to clear. */
+/** Request keys bypass the cache. Only an explicitly supplied host owns cached values. */
 @JsExport
-fun jsClearApiKeyCache() {
+fun jsClearApiKeyCache(configValues: JsConfigValues? = null) {
+    configValues?.clearConfigValueCache()
 }
 
 /**

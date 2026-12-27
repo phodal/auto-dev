@@ -47,7 +47,7 @@ class JsModelConfig private constructor(
 
         fun failed(message: String): JsModelConfig = JsModelConfig(emptyMap(), message)
 
-        fun parse(text: String, path: String?): JsModelConfig {
+        fun parse(text: String, path: String?, allowCommands: Boolean = false): JsModelConfig {
             val file = path ?: "models.json"
             val parsed: dynamic = try {
                 js("JSON").parse(stripCatalogText(text))
@@ -56,7 +56,7 @@ class JsModelConfig private constructor(
             } catch (error: dynamic) {
                 return failed("Failed to parse models.json: ${js("String")(error)}\n\nFile: $file")
             }
-            val problem = validateCatalog(parsed)
+            val problem = validateCatalog(parsed, allowCommands)
             if (problem != null) return failed("Invalid models.json schema:\n$problem\n\nFile: $file")
             val next = linkedMapOf<String, dynamic>()
             val table = parsed.providers
@@ -86,7 +86,8 @@ class JsModelConfig private constructor(
 }
 
 @JsExport
-fun jsParseModelConfig(text: String, path: String?): JsModelConfig = JsModelConfig.parse(text, path)
+fun jsParseModelConfig(text: String, path: String?, configValues: JsConfigValues? = null): JsModelConfig =
+    JsModelConfig.parse(text, path, configValues?.allowsCommands == true)
 
 @JsExport
 fun jsEmptyModelConfig(): JsModelConfig = JsModelConfig.empty()
@@ -131,7 +132,7 @@ private fun stripJsonComments(input: String): String {
     return out.toString().replace(Regex(",(\\s*[}\\]])"), "$1")
 }
 
-private fun validateCatalog(value: dynamic): String? {
+private fun validateCatalog(value: dynamic, allowCommands: Boolean): String? {
     if (value == null || jsTypeOf(value) != "object" || js("Array").isArray(value) == true) {
         return "  - root: must be an object"
     }
@@ -147,8 +148,8 @@ private fun validateCatalog(value: dynamic): String? {
             lines.add("  - providers.$id: expected an object")
             continue
         }
-        commandProblem(provider.apiKey, "providers.$id.apiKey")?.let(lines::add)
-        headerProblems(provider.headers, "providers.$id.headers", lines)
+        if (!allowCommands) commandProblem(provider.apiKey, "providers.$id.apiKey")?.let(lines::add)
+        headerProblems(provider.headers, "providers.$id.headers", lines, allowCommands)
         val models = provider.models
         if (models != null && jsTypeOf(models) != "undefined") {
             if (js("Array").isArray(models) != true) lines.add("  - providers.$id.models: expected an array")
@@ -167,33 +168,34 @@ private fun validateCatalog(value: dynamic): String? {
                     if (type != null && type != "chat" && type != "image" && type != "classifier") {
                         lines.add("  - $prefix.type: must be \"chat\", \"image\" or \"classifier\"")
                     }
-                    headerProblems(entry.headers, "$prefix.headers", lines)
+                    headerProblems(entry.headers, "$prefix.headers", lines, allowCommands)
                 }
             }
         }
-        overrideProblems(provider.modelOverrides, "providers.$id.modelOverrides", lines)
-        overrideProblems(provider.imageModelOverrides, "providers.$id.imageModelOverrides", lines)
-        overrideProblems(provider.classifierModelOverrides, "providers.$id.classifierModelOverrides", lines)
+        overrideProblems(provider.modelOverrides, "providers.$id.modelOverrides", lines, allowCommands)
+        overrideProblems(provider.imageModelOverrides, "providers.$id.imageModelOverrides", lines, allowCommands)
+        overrideProblems(provider.classifierModelOverrides, "providers.$id.classifierModelOverrides", lines, allowCommands)
     }
     return if (lines.isEmpty()) null else lines.joinToString("\n")
 }
 
-private fun overrideProblems(table: dynamic, path: String, lines: MutableList<String>) {
+private fun overrideProblems(table: dynamic, path: String, lines: MutableList<String>, allowCommands: Boolean) {
     if (table == null || jsTypeOf(table) == "undefined") return
     if (jsTypeOf(table) != "object" || js("Array").isArray(table) == true) {
         lines.add("  - $path: expected an object")
         return
     }
     val ids: Array<String> = js("Object").keys(table)
-    for (id in ids) headerProblems(table[id]?.headers, "$path.$id.headers", lines)
+    for (id in ids) headerProblems(table[id]?.headers, "$path.$id.headers", lines, allowCommands)
 }
 
-private fun headerProblems(headers: dynamic, path: String, lines: MutableList<String>) {
+private fun headerProblems(headers: dynamic, path: String, lines: MutableList<String>, allowCommands: Boolean) {
     if (headers == null || jsTypeOf(headers) == "undefined") return
     if (jsTypeOf(headers) != "object" || js("Array").isArray(headers) == true) {
         lines.add("  - $path: expected an object")
         return
     }
+    if (allowCommands) return
     val names: Array<String> = js("Object").keys(headers)
     for (name in names) commandProblem(headers[name], "$path.$name")?.let(lines::add)
 }

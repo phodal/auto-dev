@@ -71,6 +71,14 @@ if (["settings", "fileArguments"].includes(process.env.AUTODEV_SUITE)) {
 if (["modelProviders", "sdk", "sdkTools", "hostModes", "codeMode", "extensionUi"].includes(process.env.AUTODEV_SUITE)) {
   mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "conformance/model-providers.mjs"));
 }
+if (process.env.AUTODEV_SUITE === "configValues") {
+  mapped.set("coding-agent/src/core/resolve-config-value.ts", path.resolve(project, "conformance/config-values.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "modelRegistry") {
+  for (const unit of ["model-runtime", "model-registry"]) {
+    mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/model-registry.mjs"));
+  }
+}
 if (process.env.AUTODEV_SUITE === "fileArguments") {
   mapped.set("coding-agent/src/cli/file-processor.ts", path.resolve(project, "conformance/file-arguments.mjs"));
   mapped.set("coding-agent/src/core/tools/read.ts", path.resolve(project, "coding-agent/js/files.mjs"));

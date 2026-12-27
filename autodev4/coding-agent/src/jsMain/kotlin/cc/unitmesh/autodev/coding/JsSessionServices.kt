@@ -139,6 +139,7 @@ class JsSessionServices(private val host: dynamic) {
             "signal" to (signal ?: undefined),
         )
         if (present(options, "credentials")) created.credentials = options.credentials
+        if (present(options, "configValues")) created.configValues = options.configValues
         if (present(options, "modelsStore")) created.modelsStore = options.modelsStore
         if (present(options, "apiProviders")) created.apiProviders = options.apiProviders
         return created

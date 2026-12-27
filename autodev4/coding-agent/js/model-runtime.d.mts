@@ -8,6 +8,7 @@ import type {
 } from "./extensions.mjs";
 import type { ModelRoute, ModelRouteReason, VirtualModelDefinition } from "./virtual-models.mjs";
 import type { AbsoluteModelsJsonPath } from "./model-config.mjs";
+import type { ConfigValues } from "./config-values.mjs";
 
 export type { NativeProvider, ProviderConfig, ProviderModelConfig };
 export type { ModelRoute, ModelRouteReason, VirtualModelDefinition };
@@ -70,6 +71,8 @@ export interface RuntimeApiProviders {
  */
 export interface CreateModelRuntimeOptions {
   modelsPath?: AbsoluteModelsJsonPath | null;
+  /** Optional host capability. No ambient environment or shell is enabled by default. */
+  configValues?: ConfigValues;
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
   modelsStore?: ModelsStore;
@@ -85,6 +88,7 @@ export interface CreateAgentSessionServicesOptions {
   agentDir?: string;
   modelRuntime?: ModelRuntime;
   modelRuntimeSignal?: AbortSignal;
+  configValues?: ConfigValues;
   signal?: AbortSignal;
   modelsPath?: AbsoluteModelsJsonPath | null;
   allowModelNetwork?: false;

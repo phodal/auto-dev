@@ -66,10 +66,10 @@ export interface ModelsJsonProvider {
  */
 export declare class ModelConfig {
   private constructor();
-  static load(modelsJsonPath?: AbsoluteModelsJsonPath | null): Promise<ModelConfig>;
+  static load(modelsJsonPath?: AbsoluteModelsJsonPath | null, configValues?: import("./config-values.mjs").ConfigValues): Promise<ModelConfig>;
   getProvider(providerId: string): ModelsJsonProvider | undefined;
   getProviderIds(): string[];
   getError(): string | undefined;
 }
 
-export declare function loadModelsConfig(modelsPath?: AbsoluteModelsJsonPath | null): Promise<ModelConfig>;
+export declare const loadModelsConfig: typeof ModelConfig.load;

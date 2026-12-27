@@ -3,9 +3,12 @@ import type {
 } from "../../agent/js/index.mjs";
 import type {
   AssistantImages, ClassifierContext, ClassifierModel, ClassifierResult,
-  ImageModel, ImagesContext, ModelType, NativeProvider, ProviderConfig,
+  ImageModel, ImagesContext, ModelType, ProviderConfig,
 } from "./extensions.mjs";
-import type { ModelRuntime, RuntimeAuthResult, RuntimeRefreshOptions, RuntimeRefreshResult } from "./model-runtime.mjs";
+import type {
+  ModelRuntime, NativeRuntimeProvider, RuntimeAuthResult, RuntimeClassifyOptions, RuntimeImagesOptions,
+  RuntimeRefreshOptions, RuntimeRefreshResult,
+} from "./model-runtime.mjs";
 import type { VirtualModelDefinition } from "./virtual-models.mjs";
 
 export type { ProviderConfig as ProviderConfigInput };
@@ -29,8 +32,8 @@ export type AuthStatus = {
 type CatalogModel<T extends ModelType> =
   T extends "chat" ? Model : T extends "image" ? ImageModel : ClassifierModel;
 
-/** No-op on the offline runtime: command and environment API keys are not cached. */
-export declare function clearApiKeyCache(): void;
+/** Clear the specified host cache. API key lookup itself never caches command results. */
+export declare function clearApiKeyCache(configValues?: import("./config-values.mjs").ConfigValues): void;
 
 /**
  * Public compatibility facade. Construction requires a ModelRuntime.
@@ -56,18 +59,18 @@ export declare class ModelRegistry {
     type: T, provider?: string, options?: { signal?: AbortSignal },
   ): Promise<CatalogModel<T>[]>;
   getModelOfType<T extends ModelType>(type: T, provider: string, modelId: string): CatalogModel<T> | undefined;
-  classify(model: ClassifierModel, context: ClassifierContext, options?: { signal?: AbortSignal }): Promise<ClassifierResult>;
-  generateImages(model: ImageModel, context: ImagesContext, options?: { signal?: AbortSignal }): Promise<AssistantImages>;
+  classify(model: ClassifierModel, context: ClassifierContext, options?: RuntimeClassifyOptions): Promise<ClassifierResult>;
+  generateImages(model: ImageModel, context: ImagesContext, options?: RuntimeImagesOptions): Promise<AssistantImages>;
   getProviderDisplayName(provider: string): string;
   getProviderAuth(provider: string): Promise<RuntimeAuthResult | undefined>;
   getApiKeyForProvider(provider: string): Promise<string | undefined>;
   isUsingOAuth(model: Model): boolean;
-  registerProvider(provider: NativeProvider): void;
+  registerProvider(provider: NativeRuntimeProvider): void;
   registerProvider(providerName: string, config: ProviderConfig): void;
   unregisterProvider(providerName: string): void;
   registerVirtualModel(definition: VirtualModelDefinition): void;
   unregisterVirtualModel(providerName: string, id: string): void;
   getRegisteredProviderConfig(providerName: string): ProviderConfig | undefined;
-  getRegisteredNativeProvider(providerName: string): NativeProvider | undefined;
+  getRegisteredNativeProvider(providerName: string): NativeRuntimeProvider | undefined;
   getRegisteredProviderIds(): string[];
 }
