@@ -59,6 +59,8 @@ private class Resolved(
  */
 internal class JsLocalPackagePaths(private val options: dynamic, private val host: dynamic) {
     private val discovery = JsExtensionDiscovery(host)
+    // Explicit homeDir only. Never read HOME, os.homedir, or host.homeDir.
+    private val homeDir = text(options?.homeDir)?.let { locate(it) }
     private val cwd = absolute(text(options?.cwd) ?: error("cwd is required"))
     private val agentDir = absolute(text(options?.agentDir) ?: error("agentDir is required"))
     private val settings = options?.settingsManager
@@ -325,6 +327,13 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         for (file in files) add(found, type, file, source, scope, "top-level", file in enabled, null, null, null)
     }
 
+    private fun sameLocation(left: String, right: String): Boolean =
+        discovery.comparison(discovery.resolve("", left)) == discovery.comparison(discovery.resolve("", right)) ||
+            discovery.pathKey(left) == discovery.pathKey(right)
+
+    private fun userAgentsSkillsDir(): String? =
+        homeDir?.let { discovery.join(discovery.join(it, ".agents"), "skills") }
+
     private fun autoDiscover(
         found: MutableMap<String, MutableList<Resolved>>,
         global: dynamic,
@@ -340,10 +349,12 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
                 )
             }
         }
+        val userAgentsDir = userAgentsSkillsDir()
         if (trusted) {
             addAuto("extensions", autoExtensions(discovery.join(projectBase, "extensions")), "project", strings(project?.extensions), projectBase)
             addAuto("skills", skillEntries(discovery.join(projectBase, "skills"), "pi"), "project", strings(project?.skills), projectBase)
             for (dir in ancestorAgentSkillDirs()) {
+                if (userAgentsDir != null && sameLocation(dir, userAgentsDir)) continue
                 val agentsBase = discovery.dirname(dir)
                 addAuto("skills", skillEntries(dir, "agents"), "project", strings(project?.skills), agentsBase)
             }
@@ -352,6 +363,10 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         }
         addAuto("extensions", autoExtensions(discovery.join(agentDir, "extensions")), "user", strings(global?.extensions), agentDir)
         addAuto("skills", skillEntries(discovery.join(agentDir, "skills"), "pi"), "user", strings(global?.skills), agentDir)
+        if (userAgentsDir != null) {
+            val userAgentsBase = discovery.dirname(userAgentsDir)
+            addAuto("skills", skillEntries(userAgentsDir, "agents"), "user", strings(global?.skills), userAgentsBase)
+        }
         addAuto("prompts", autoPrompts(discovery.join(agentDir, "prompts")), "user", strings(global?.prompts), agentDir)
         addAuto("themes", autoThemes(discovery.join(agentDir, "themes")), "user", strings(global?.themes), agentDir)
     }
@@ -579,17 +594,27 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         )
     }
 
+    private fun expandedPatterns(patterns: List<String>): List<String> =
+        if (homeDir == null) patterns else patterns.map { pattern ->
+            if (pattern.isEmpty()) pattern
+            else {
+                val mark = pattern[0]
+                if (mark == '!' || mark == '+' || mark == '-') mark + expandHome(pattern.substring(1))
+                else expandHome(pattern)
+            }
+        }
+
     private fun applyPatterns(all: List<String>, patterns: List<String>, baseDir: String): Set<String> =
-        applyResourcePatterns(all, patterns, discovery.separator()) { matchPath(it, baseDir) }
+        applyResourcePatterns(all, expandedPatterns(patterns), discovery.separator()) { matchPath(it, baseDir) }
 
     private fun enabledByOverrides(path: String, patterns: List<String>, baseDir: String): Boolean =
-        resourceEnabledByOverrides(matchPath(path, baseDir), patterns, discovery.separator())
+        resourceEnabledByOverrides(matchPath(path, baseDir), expandedPatterns(patterns), discovery.separator())
 
     private fun autoloadState(path: String, patterns: List<String>, baseDir: String): Boolean? =
-        resourceAutoloadState(matchPath(path, baseDir), patterns, discovery.separator())
+        resourceAutoloadState(matchPath(path, baseDir), expandedPatterns(patterns), discovery.separator())
 
     private fun autoloadMap(files: List<String>, patterns: List<String>, baseDir: String): Map<String, Boolean> =
-        autoloadResourceMap(files, patterns, discovery.separator()) { matchPath(it, baseDir) }
+        autoloadResourceMap(files, expandedPatterns(patterns), discovery.separator()) { matchPath(it, baseDir) }
 
     private fun changelogPath(root: String, manifestPath: String): String? {
         val declared = if (discovery.exists(manifestPath)) discovery.manifestChangelog(manifestPath) else null
@@ -744,15 +769,31 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     }
 
     private fun resolveFrom(base: String, input: String): String {
-        val normalized = normalize(input)
-        return if (jsTypeOf(host.resolvePath) == "function") host.resolvePath(normalized, base) as String
-        else discovery.resolve(base, normalized)
+        val normalized = expandHome(normalize(input))
+        return if (jsTypeOf(host.resolvePath) == "function") {
+            host.resolvePath(normalized, base, pathOptions()) as String
+        } else discovery.resolve(base, normalized)
     }
 
-    private fun absolute(input: String): String {
-        val normalized = normalize(input)
-        return if (jsTypeOf(host.resolvePath) == "function") host.resolvePath(normalized) as String
-        else discovery.resolve("", normalized)
+    private fun absolute(input: String): String = locate(expandHome(normalize(input)), normalized = true)
+
+    private fun locate(input: String, normalized: Boolean = false): String {
+        val value = if (normalized) input else normalize(input)
+        if (jsTypeOf(host.resolvePath) != "function") return discovery.resolve("", value)
+        val base = if (jsTypeOf(host.path?.resolve) == "function") host.path.resolve(".") as String else value
+        return host.resolvePath(value, base, pathOptions()) as String
+    }
+
+    // Host resolvePath must not fill in a process home when homeDir was omitted.
+    private fun pathOptions(): dynamic = json("trim" to true, "expandTilde" to false)
+
+    private fun expandHome(path: String): String {
+        val home = homeDir ?: return path
+        if (path == "~") return home
+        if (path.startsWith("~/") || (host.platform == "win32" && path.startsWith("~\\"))) {
+            return discovery.join(home, path.substring(2))
+        }
+        return path
     }
 
     private fun normalize(input: String): String {

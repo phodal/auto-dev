@@ -1,31 +1,118 @@
 import type {
-  InlineExtension, LoadExtensionsResult, ResourceAgentsFiles, ResourcePrompts, ResourceSkills, SourceInfo,
+  EventBus, ExtensionFactory, InlineExtension, LoadExtensionsResult,
 } from "./extensions.mjs";
+
+type Awaitable<T> = T | Promise<T>;
+
+export type ResourceScope = "user" | "project" | "temporary";
+export type ResourceOrigin = "package" | "top-level";
+
+export interface ResourceSourceInfo {
+  path: string;
+  source: string;
+  scope: ResourceScope;
+  origin: ResourceOrigin;
+  baseDir?: string;
+  changelogPath?: string;
+}
+
+/** Package-manager metadata copied onto loaded extension sourceInfo. */
+export interface ResourcePathMetadata {
+  source: string;
+  scope: ResourceScope;
+  origin: ResourceOrigin;
+  baseDir?: string;
+  changelogPath?: string;
+  packageRoot?: string;
+}
 
 export interface ProjectContextFile {
   path: string;
   content: string;
 }
 
+export interface ResourceCollision {
+  resourceType: "extension" | "skill" | "prompt" | "theme";
+  name: string;
+  winnerPath: string;
+  loserPath: string;
+}
+
 export interface ResourceDiagnostic {
-  type: "warning" | "error" | "collision" | "info";
+  type: "warning" | "error" | "collision";
   message: string;
   path?: string;
-  collision?: { resourceType: string; name: string; winnerPath: string; loserPath: string };
+  collision?: ResourceCollision;
+}
+
+export interface ResourceSkill {
+  name: string;
+  description: string;
+  filePath: string;
+  baseDir: string;
+  sourceInfo: ResourceSourceInfo;
+  disableModelInvocation: boolean;
+}
+
+export interface ResourcePrompt {
+  name: string;
+  description: string;
+  argumentHint?: string;
+  content: string;
+  sourceInfo: ResourceSourceInfo;
+  filePath: string;
 }
 
 export interface ResourceTheme {
   name?: string;
   sourcePath?: string;
-  sourceInfo?: SourceInfo;
+  sourceInfo?: ResourceSourceInfo;
   colors: Record<string, string | number>;
   appearance?: string;
+}
+
+export interface ResourceSkills {
+  skills: ResourceSkill[];
+  diagnostics: ResourceDiagnostic[];
+}
+
+export interface ResourcePrompts {
+  prompts: ResourcePrompt[];
+  diagnostics: ResourceDiagnostic[];
 }
 
 export interface ResourceThemes {
   themes: ResourceTheme[];
   diagnostics: ResourceDiagnostic[];
 }
+
+export interface ResourceAgentsFiles {
+  agentsFiles: ProjectContextFile[];
+}
+
+export interface TrustedResourceExtensionsResult extends LoadExtensionsResult {
+  warnings: Array<{ path: string; warning: string }>;
+}
+
+/** Built-in factories supply `builtin:<name>` and must include a name. */
+export type TrustedInlineExtension =
+  | ExtensionFactory
+  | {
+    factory: ExtensionFactory;
+    name?: string;
+    path?: string;
+    hidden?: boolean;
+    replaceable?: boolean;
+    builtin?: false;
+  }
+  | {
+    factory: ExtensionFactory;
+    name: string;
+    builtin: true;
+    hidden?: boolean;
+    replaceable?: boolean;
+    path?: string;
+  };
 
 export interface ResourceSettingsManager {
   reload(): Promise<void> | void;
@@ -36,24 +123,88 @@ export interface ResourceSettingsManager {
 }
 
 export interface ResourceLoaderReloadOptions {
-  resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Promise<boolean> | boolean;
+  resolveProjectTrust?: (input: { extensionsResult: LoadExtensionsResult }) => Awaitable<boolean>;
 }
 
 export interface ResourceExtensionPath {
   path: string;
-  metadata: {
-    source: string;
-    scope: "user" | "project" | "temporary";
-    origin: "package" | "top-level";
-    baseDir?: string;
-    changelogPath?: string;
-  };
+  metadata: ResourcePathMetadata;
 }
 
 export interface ResourceExtensionPaths {
   skillPaths?: ResourceExtensionPath[];
   promptPaths?: ResourceExtensionPath[];
   themePaths?: ResourceExtensionPath[];
+}
+
+export interface ResourcePackageInstallRequest {
+  source: string;
+  scope: ResourceScope;
+}
+
+export interface ResourcePackageInstallFailure {
+  source: string;
+  scope: ResourceScope;
+  message: string;
+}
+
+export interface ResolvedResource {
+  path: string;
+  enabled: boolean;
+  metadata: ResourcePathMetadata;
+}
+
+export interface ResolvedResourcePaths {
+  extensions: ResolvedResource[];
+  skills: ResolvedResource[];
+  prompts: ResolvedResource[];
+  themes: ResolvedResource[];
+  installFailures?: ResourcePackageInstallFailure[];
+}
+
+export interface ResourceExtensionSourceFlags {
+  temporary?: boolean;
+  local?: boolean;
+}
+
+export interface ResourcePackageProgressEvent {
+  type: "start" | "progress" | "complete" | "error" | "result";
+  action: "install" | "remove" | "update" | "clone" | "pull";
+  source: string;
+  message?: string;
+}
+
+export type ResourcePackageProgressCallback = (event: ResourcePackageProgressEvent) => void;
+
+/**
+ * Default local resolver only. The host must return an absolute installed directory.
+ * Ignored when createPackageManager is supplied.
+ */
+export type ResourcePackageInstaller = (
+  request: ResourcePackageInstallRequest,
+) => Awaitable<string>;
+
+/** Resolver used by the loader: resolve, CLI sources, optional progress. */
+export interface ResourcePackageManager {
+  resolve(): Awaitable<ResolvedResourcePaths>;
+  resolveExtensionSources(
+    sources: readonly string[],
+    flags?: ResourceExtensionSourceFlags,
+  ): Awaitable<ResolvedResourcePaths>;
+  setProgressCallback?(callback: ResourcePackageProgressCallback | undefined): void;
+}
+
+/** Loader options after cwd/agentDir resolution, plus discovered builtin names. */
+export interface ResourcePackageManagerRequest extends TrustedResourceLoaderOptions {
+  cwd: string;
+  agentDir: string;
+  settingsManager: ResourceSettingsManager;
+  builtinExtensions: readonly string[];
+}
+
+export interface TrustedResourceLoaderCapabilities {
+  installPackage?: ResourcePackageInstaller;
+  createPackageManager?: (request: ResourcePackageManagerRequest) => ResourcePackageManager;
 }
 
 /** Explicit trusted Node resource loading. cwd and agentDir are required. */
@@ -68,12 +219,12 @@ export interface TrustedResourceLoaderOptions {
    * SYSTEM and cwd/.pi resources still require projectTrusted.
    */
   readProjectContext?: boolean;
-  eventBus?: { on(channel: string, handler: (data: unknown) => void): () => void; emit(channel: string, data: unknown): void };
+  eventBus?: EventBus;
   additionalExtensionPaths?: string[];
   additionalSkillPaths?: string[];
   additionalPromptTemplatePaths?: string[];
   additionalThemePaths?: string[];
-  extensionFactories?: InlineExtension[];
+  extensionFactories?: TrustedInlineExtension[];
   noExtensions?: boolean;
   disabledBuiltinExtensions?: string[];
   noSkills?: boolean;
@@ -92,7 +243,7 @@ export interface TrustedResourceLoaderOptions {
   agentsFilesOverride?: (base: ResourceAgentsFiles) => ResourceAgentsFiles;
   systemPromptOverride?: (base: string | undefined) => string | undefined;
   appendSystemPromptOverride?: (base: string[]) => string[];
-  onPackageProgress?: (event: unknown) => void;
+  onPackageProgress?: ResourcePackageProgressCallback;
 }
 
 export declare function loadProjectContextFiles(options: {
@@ -101,8 +252,8 @@ export declare function loadProjectContextFiles(options: {
 }): ProjectContextFile[];
 
 export declare class DefaultResourceLoader {
-  constructor(options: TrustedResourceLoaderOptions);
-  getExtensions(): LoadExtensionsResult;
+  constructor(options: TrustedResourceLoaderOptions, capabilities?: TrustedResourceLoaderCapabilities);
+  getExtensions(): TrustedResourceExtensionsResult;
   getSkills(): ResourceSkills;
   getPrompts(): ResourcePrompts;
   getThemes(): ResourceThemes;

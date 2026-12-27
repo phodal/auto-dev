@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@agentclientprotocol/sdk": "2.16.1"
+    "@agentclientprotocol/sdk": "2.16.1",
+    "@silvia-odwyer/photon-node": "0.3.4"
   }
 }

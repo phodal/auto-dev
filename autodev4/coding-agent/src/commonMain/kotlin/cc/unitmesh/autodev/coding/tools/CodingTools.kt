@@ -88,7 +88,7 @@ private fun readImageResult(shown: String, mimeType: String, processed: Processe
     put("structuredContent", if (processed.ok) imageStructured(processed.data, processed.mimeType, note) else JsonPrimitive(note))
 })
 
-fun createReadTool(files: FileOperations) = tool(
+fun createReadTool(files: FileOperations, imageCodec: ImagePixelCodec? = null) = tool(
     "read", READ_DESCRIPTION, readParameters()
 ) { args, _ ->
     val path = args.text("path")
@@ -98,7 +98,7 @@ fun createReadTool(files: FileOperations) = tool(
     val bytes = files.readBytes(path, this)
     checkActive()
     val mime = detectSupportedImageMimeType(sniffBytes(bytes))
-    if (mime != null) return@tool readImageResult(path, mime, processReadImage(bytes, mime))
+    if (mime != null) return@tool readImageResult(path, mime, processReadImage(bytes, mime, codec = imageCodec))
     require(0.toByte() !in bytes) { "Unsupported binary file" }
     val raw = bytes.decodeToString(throwOnInvalidSequence = true)
     val starts = lineStarts(raw)

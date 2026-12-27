@@ -125,7 +125,7 @@ class JsSessionServices(private val host: dynamic) {
 
     private fun rejectUnsupportedRuntimeOptions(options: dynamic) {
         require(!present(options, "authPath")) { "Disk credential storage is not supported" }
-        require(!present(options, "modelsStorePath")) { "Disk model store is not supported" }
+        requireModelsStoreRoute(options)
         require(!present(options, "catalogBaseUrl")) { "Remote catalog lookup is not supported" }
         require(options.allowModelNetwork != true) { "Network model discovery is not supported" }
     }
@@ -141,8 +141,15 @@ class JsSessionServices(private val host: dynamic) {
         if (present(options, "credentials")) created.credentials = options.credentials
         if (present(options, "configValues")) created.configValues = options.configValues
         if (present(options, "modelsStore")) created.modelsStore = options.modelsStore
+        if (present(options, "modelsStorePath")) created.modelsStorePath = options.modelsStorePath
+        if (jsTypeOf(options.openModelsStore) == "function") created.openModelsStore = options.openModelsStore
         if (present(options, "apiProviders")) created.apiProviders = options.apiProviders
         return created
+    }
+
+    private fun requireModelsStoreRoute(options: dynamic) {
+        if (!present(options, "modelsStorePath") || present(options, "modelsStore")) return
+        require(jsTypeOf(options.openModelsStore) == "function") { "Disk model store is not supported" }
     }
 
     private fun present(options: dynamic, name: String): Boolean = !missing(options[name])

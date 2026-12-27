@@ -16,6 +16,8 @@ export * from "./messages.mjs";
 export * from "./prompt.mjs";
 export * from "./usage.mjs";
 export * from "./json-events.mjs";
+export * from "./image-normalization.mjs";
+import { processImage, normalizeToolResultImages } from "./image-normalization.mjs";
 export * from "./model-resolver.mjs";
 
 // Resolve at request time so a model switch also changes the wire protocol.
@@ -48,7 +50,7 @@ export async function createAgentSession(options = {}) {
     beforeToolCall: options.beforeToolCall,
     afterToolCall: options.afterToolCall,
   });
-  const session = new AgentSession({ ...options, cwd, sessionManager, agent,
+  const session = new AgentSession({ processImage, normalizeToolResultImages, ...options, cwd, sessionManager, agent,
     // Install the host loadout when binding the session. Constructor tools are a pre-existing
     // Agent baseline and are not included in the first journal delta.
     hostTools: options.hostTools ?? (options.agent ? undefined : options.tools),

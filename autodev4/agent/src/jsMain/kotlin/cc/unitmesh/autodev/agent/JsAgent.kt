@@ -200,7 +200,7 @@ class JsAgent(val options: dynamic) {
     fun standaloneStream(params: dynamic, provider: dynamic): ModelStream = values.stream(params, provider, standalone = true)
 
     @JsExport.Ignore
-    fun sessionConfig(): LoopConfig {
+    fun sessionConfig(managedSession: Boolean = true): LoopConfig {
         // Never forward constructor-only fields (especially unprojected history) to the provider.
         val snapshot: dynamic = json()
         for (field in loopOptions) snapshot[field] = options[field]
@@ -214,7 +214,7 @@ class JsAgent(val options: dynamic) {
                 }
             }
         }
-        return values.config(snapshot, values.model(state.model), state.thinkingLevel, options.streamFunction, stateful = true)
+        return values.config(snapshot, values.model(state.model), state.thinkingLevel, options.streamFunction, stateful = true, managedSession = managedSession)
     }
 
     @JsExport.Ignore
@@ -237,7 +237,7 @@ class JsAgent(val options: dynamic) {
 
     private suspend fun run(prompts: List<Message>?) = withRun(false) { abort ->
         val context = AgentContext(values.messages(state.messages), values.tools(state.tools))
-        core.configure(sessionConfig())
+        core.configure(sessionConfig(managedSession = false))
         core.run(prompts, abort, context) { values.model(state.model) }
     }
 

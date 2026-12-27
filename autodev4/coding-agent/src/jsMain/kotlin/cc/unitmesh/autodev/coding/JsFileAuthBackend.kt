@@ -20,6 +20,7 @@ private const val MAX_EPERM_RETRIES = 5
 private const val SYNC_LOCK_ATTEMPTS = 10
 private const val SYNC_LOCK_DELAY_MS = 20
 
+internal class AuthPathChanged : IllegalStateException("authPath identity changed")
 private class RawAuthFailure(val value: dynamic) : Exception()
 
 private fun missing(value: dynamic): Boolean = value == null || jsTypeOf(value) == "undefined"
@@ -72,6 +73,8 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
     private val lockfile: dynamic
     private val requestedPath: String
     private val authPath: String
+    private var boundDirectory: String
+    private var directoryKey: String
 
     init {
         require(present(host)) { "Host is required" }
@@ -94,18 +97,25 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
         requestedPath = checkedPath(authPath)
         require(jsTypeOf(paths.join) == "function") { "Host.path.join is required" }
         this.authPath = resolvePath(allowMissing = true)
+        boundDirectory = paths.dirname(this.authPath) as String
+        while (fs.existsSync(boundDirectory) != true) {
+            val next = paths.dirname(boundDirectory) as String
+            require(next != boundDirectory) { "authPath has no existing parent" }
+            boundDirectory = next
+        }
+        directoryKey = identity(boundDirectory)
     }
 
     fun withLock(fn: dynamic): dynamic {
         require(jsTypeOf(fn) == "function") { "withLock callback is required" }
         var release: dynamic = undefined
         try {
-            prepareBoundFile()
+            val expected = prepareBoundFile()
             release = acquireLockSyncWithRetry()
-            confirmBoundPath()
+            confirmBoundPath(expected)
             val current = readCurrent()
             val outcome = fn(current)
-            confirmBoundPath()
+            confirmBoundPath(expected)
             commit(current, outcome)
             return outcome.result
         } catch (failure: RawAuthFailure) {
@@ -138,7 +148,7 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
         require(jsTypeOf(fn) == "function") { "withLockAsync callback is required" }
         val signal = if (missing(options)) undefined else options.signal
         abortIfNeeded(signal)
-        prepareBoundFile()
+        val expected = prepareBoundFile()
         var release: dynamic = undefined
         val compromised: dynamic = json("flag" to false, "error" to undefined)
         try {
@@ -148,12 +158,12 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
             }
             throwIfCompromised(compromised)
             abortIfNeeded(signal)
-            confirmBoundPath()
+            confirmBoundPath(expected)
             val current = readCurrent()
             val outcome = awaitRaw(fn(current))
             throwIfCompromised(compromised)
             abortIfNeeded(signal)
-            confirmBoundPath()
+            confirmBoundPath(expected)
             commit(current, outcome)
             throwIfCompromised(compromised)
             return outcome.result
@@ -212,15 +222,35 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
         return resolved
     }
 
-    private fun confirmBoundPath(allowMissing: Boolean = false) {
-        require(resolvePath(allowMissing) == authPath) { "authPath identity changed" }
+    private fun identity(path: String): String {
+        val stat = fs.statSync(path, json("bigint" to true))
+        return "${stat.dev}:${stat.ino}"
     }
 
-    private fun prepareBoundFile() {
-        confirmBoundPath(allowMissing = true)
-        ensureParentDir()
-        ensureFileExists()
+    // Bind the nearest existing parent lazily. Atomic key rotation between complete
+    // operations is allowed. One in-flight lock must only ever act on its original file.
+    private fun confirmBoundPath(expected: String? = null) {
+        try {
+            if (resolvePath(allowMissing = expected == null) != authPath ||
+                identity(boundDirectory) != directoryKey ||
+                (expected != null && identity(authPath) != expected)
+            ) throw AuthPathChanged()
+        } catch (_: dynamic) {
+            throw AuthPathChanged()
+        }
+    }
+
+    private fun prepareBoundFile(): String {
         confirmBoundPath()
+        ensureParentDir()
+        confirmBoundPath()
+        val parent = paths.dirname(authPath) as String
+        if (boundDirectory != parent) {
+            directoryKey = identity(parent)
+            boundDirectory = parent
+        }
+        ensureFileExists()
+        return identity(authPath).also { confirmBoundPath(it) }
     }
 
     private fun ensureParentDir() {
@@ -246,8 +276,8 @@ class JsFileAuthBackend(authPath: String, private val host: dynamic) {
         confirmBoundPath()
         val stat = fs.statSync(authPath, json("bigint" to true))
         "${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}"
-    } catch (_: Throwable) {
-        null
+    } catch (changed: AuthPathChanged) {
+        throw changed
     } catch (_: dynamic) {
         null
     }

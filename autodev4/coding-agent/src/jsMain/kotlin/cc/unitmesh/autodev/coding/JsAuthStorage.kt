@@ -22,13 +22,17 @@ private fun emptyAuthData(): dynamic = js("Object").create(null)
 private fun stripAuthBom(text: String): String =
     if (text.isNotEmpty() && text[0] == '\uFEFF') text.substring(1) else text
 
+private class AuthFormatFailure : IllegalArgumentException("Credential storage must contain a JSON object")
+
 private fun parseStorageData(content: dynamic): dynamic {
     if (credMissing(content) || content == "") return emptyAuthData()
     val text = content as? String ?: js("String")(content) as String
-    val parsed = js("JSON").parse(stripAuthBom(text))
-    require(parsed != null && jsTypeOf(parsed) == "object" && js("Array").isArray(parsed) != true) {
-        "Credential storage must contain a JSON object"
+    val parsed = try {
+        js("JSON").parse(stripAuthBom(text))
+    } catch (_: dynamic) {
+        throw AuthFormatFailure()
     }
+    if (parsed == null || jsTypeOf(parsed) != "object" || js("Array").isArray(parsed) == true) throw AuthFormatFailure()
     return js("Object").assign(emptyAuthData(), parsed)
 }
 
@@ -175,6 +179,8 @@ class JsAuthStorage(
             }
             storage.withLock(reader)
             updateReadState(parseStorageData(content), file?.readRevision)
+        } catch (changed: AuthPathChanged) {
+            throw changed
         } catch (_: Throwable) {
         } catch (_: dynamic) {
         }
@@ -277,10 +283,10 @@ class JsAuthStorage(
             return try {
                 reloadFromStorageAsync(options)
             } catch (error: Throwable) {
-                if (credPresent(signal)) throw error
+                if (credPresent(signal) || (file != null && error !is AuthFormatFailure)) throw error
                 readState.data
             } catch (error: dynamic) {
-                if (credPresent(signal)) credThrow(error)
+                if (credPresent(signal) || file != null) credThrow(error)
                 readState.data
             }
         }
@@ -305,10 +311,10 @@ class JsAuthStorage(
         try {
             return raceAuthAbort(reload.promise, signal)
         } catch (error: Throwable) {
-            if (credPresent(signal)) throw error
+            if (credPresent(signal) || (file != null && error !is AuthFormatFailure)) throw error
             return readState.data
         } catch (error: dynamic) {
-            if (credPresent(signal)) credThrow(error)
+            if (credPresent(signal) || file != null) credThrow(error)
             return readState.data
         } finally {
             reload.readers--

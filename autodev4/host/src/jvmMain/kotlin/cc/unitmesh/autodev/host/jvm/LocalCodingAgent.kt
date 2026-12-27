@@ -61,7 +61,7 @@ fun toolsFrom(env: ExecutionEnv, effects: Set<Effect>): List<Registration> {
     val search = env.search
     return buildList {
         if (Effect.READ in effects) {
-            add(Registration(createReadTool(files), Effect.READ, "1"))
+            add(Registration(createReadTool(files, JvmImagePixelCodec()), Effect.READ, "1"))
             add(Registration(createLsTool(search), Effect.READ, "1"))
             add(Registration(createFindTool(search), Effect.READ, "1"))
             add(Registration(createGrepTool(search), Effect.READ, "1"))

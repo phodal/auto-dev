@@ -115,7 +115,7 @@ internal suspend fun ProcessBuilder.runLocal(
     }
 }
 
-private fun Process.stopTree() {
+internal fun Process.stopTree() {
     // Snapshot before killing the parent, otherwise its children can be reparented.
     try {
         descendants().use { children ->

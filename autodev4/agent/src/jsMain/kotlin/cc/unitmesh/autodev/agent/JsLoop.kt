@@ -192,11 +192,14 @@ internal fun JsValues.config(
     level: String,
     provider: dynamic,
     stateful: Boolean,
+    managedSession: Boolean = false,
     history: JsLoopHistory? = null
 ) = LoopConfig(
     model = model,
     stream = stream(options, provider),
-    forwardInitialAbort = !stateful,
+    // Direct Pi agents let an injected stream observe the abort and settle its own result.
+    // A managed host must stop before credential or permission resolution.
+    forwardInitialAbort = !managedSession,
     thinkingLevel = level,
     sessionId = options.sessionId as? String,
     toolExecution = executionMode(options.toolExecution),

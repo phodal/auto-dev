@@ -55,6 +55,22 @@ if (path.basename(process.cwd()) === "ai") {
   mapped.set("ai/src/utils/transcript.ts", path.resolve(project, "ai/js/transcript.mjs"));
   mapped.set("ai/src/utils/text.ts", path.resolve(project, "ai/js/transcript.mjs"));
 }
+if (process.env.AUTODEV_SUITE === "exec") {
+  mapped.set("coding-agent/src/core/exec.ts", path.resolve(project, "coding-agent/js/exec.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "trust") {
+  mapped.set("coding-agent/src/core/trust-manager.ts", path.resolve(project, "conformance/trust-manager.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "modelsStore") {
+  mapped.set("coding-agent/src/core/models-store.ts", path.resolve(project, "conformance/models-store.mjs"));
+}
+if (sdk || process.env.AUTODEV_SUITE === "images") {
+  for (const name of ["image-process", "image-convert", "image-resize", "image-resize-core", "tool-result-images", "mime"]) {
+    if (sdk && name !== "image-process" && name !== "tool-result-images") continue;
+    const bridge = name === "tool-result-images" ? name : "image-processing";
+    mapped.set("coding-agent/src/utils/" + name + ".ts", path.resolve(project, "conformance/" + bridge + ".mjs"));
+  }
+}
 mapped.set("coding-agent/src/modes/json-event.ts", path.resolve(project, "coding-agent/js/json-events.mjs"));
 mapped.set("coding-agent/src/core/usage-totals.ts", path.resolve(project, "coding-agent/js/usage.mjs"));
 mapped.set("coding-agent/src/core/messages.ts", path.resolve(project, "coding-agent/js/messages.mjs"));
