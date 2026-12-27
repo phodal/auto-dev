@@ -17,6 +17,28 @@ function stream(message = reply()) {
 }
 
 export function registerAgentState(test, Agent) {
+  for (const boundary of ["agent_start", "turn_start", "message_end"]) {
+    test("an injected provider settles an abort at " + boundary, async () => {
+      const calls = [];
+      const agent = new Agent({
+        initialState: { model },
+        transformContext: (messages, signal) => { calls.push(["transform", signal.aborted]); return messages; },
+        convertToLlm: messages => { calls.push(["convert"]); return messages; },
+        getApiKey: () => { calls.push(["key"]); return undefined; },
+        streamFn: (_, __, options) => {
+          calls.push(["stream", options.signal.aborted]);
+          return stream({ ...reply([], "aborted"), errorMessage: "cancelled by provider" });
+        },
+      });
+      agent.subscribe(event => {
+        if (event.type === boundary && (event.type !== "message_end" || event.message.role === "user")) agent.abort();
+      });
+      await agent.prompt("go");
+      assert.deepEqual(calls, [["transform", true], ["convert"], ["key"], ["stream", true]]);
+      assert.equal(agent.state.messages.at(-1).errorMessage, "cancelled by provider");
+    });
+  }
+
   test("streaming state points to the current frame, including equal consecutive partials", async () => {
     const draft = reply();
     const agent = new Agent({ streamFn: () => ({
