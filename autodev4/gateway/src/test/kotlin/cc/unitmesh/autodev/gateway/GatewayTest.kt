@@ -16,17 +16,23 @@ import cc.unitmesh.autodev.host.ExecutionHost
 import cc.unitmesh.autodev.host.Permission
 import io.ktor.client.request.get
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.readUTF8Line
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -231,4 +237,129 @@ class GatewayTest {
         host.close()
         store.close()
     }
+
+    @Test fun lateJoinWatchSendsSnapshotThenDeltaAndReconnectsFromAfterSeq() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess1", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess1")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess1", "writer")
+        store.bind(lease, binding, header)
+        store.commit(lease) {
+            appendEntry(buildJsonObject {
+                put("type", "custom")
+                put("id", "root")
+                put("parentId", JsonNull)
+                put("customType", "note")
+            })
+            select("root")
+        }
+        application { gateway(store) }
+        val snapshotSeq = StoreConversationView(store, "sess1").snapshot().seq
+        client.prepareGet("/sessions/sess1/watch").execute { response ->
+            val channel = response.bodyAsChannel()
+            val snapshot = nextSseData(channel)
+            assertTrue(snapshot.contains("root"), snapshot)
+            assertTrue(snapshot.contains("\"seq\""), snapshot)
+            store.commit(lease) {
+                appendEntry(buildJsonObject {
+                    put("type", "custom")
+                    put("id", "next")
+                    put("parentId", "root")
+                    put("customType", "note")
+                })
+                select("next")
+            }
+            val delta = nextSseData(channel)
+            assertTrue(delta.contains("next"), delta)
+        }
+        client.prepareGet("/sessions/sess1/watch?afterSeq=$snapshotSeq").execute { response ->
+            val delta = nextSseData(response.bodyAsChannel())
+            assertTrue(delta.contains("next"), delta)
+            assertFalse(delta.contains("\"entries\""), delta)
+        }
+        store.close()
+    }
+
+    @Test fun steerAndFollowUpRejectAMismatchedAttempt() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess1", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess1")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess1", "writer")
+        store.bind(lease, binding, header)
+        val release = CompletableDeferred<Unit>()
+        val model = Model("fixture", "local", "test")
+        val manager = SessionManager.inMemory("/workspace", "sess1")
+        manager.attachJournal(
+            select = { leaf -> kotlinx.coroutines.runBlocking { store.commit(lease) { select(leaf) } } },
+            write = { entry ->
+                kotlinx.coroutines.runBlocking {
+                    store.commit(lease) {
+                        appendEntry(entry)
+                        select(entry["id"].toString().trim('"'))
+                    }
+                }
+            },
+        )
+        val host = ExecutionHost(
+            ExecutionBinding("owner", "sess1", "local", "/workspace"),
+            manager, model, ModelStream { _, _ ->
+                release.await()
+                Message.assistant(model, listOf(textBlock("done")))
+            },
+            emptyList(), Authorizer { Permission.Allow },
+            durable = DurableRuntime(store, lease),
+        )
+        val sessions = GatewaySessions()
+        sessions.register(host)
+        application { gateway(store, sessions) }
+        coroutineScope {
+            val run = async { host.prompt("hello") }
+            val attemptId = withTimeout(5_000) {
+                while (true) {
+                    val current = client.get("/sessions/sess1/attempt").bodyAsText()
+                    val id = Regex("\"attemptId\"\\s*:\\s*\"([^\"]+)\"").find(current)?.groupValues?.get(1)
+                    if (!id.isNullOrBlank()) return@withTimeout id
+                    delay(20)
+                }
+                error("unreachable")
+            }
+            val mismatch = client.post("/sessions/sess1/steer") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"attemptId":"stale","text":"nope"}""")
+            }
+            assertEquals(HttpStatusCode.Conflict, mismatch.status, mismatch.bodyAsText())
+            val steered = client.post("/sessions/sess1/steer") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"attemptId":"$attemptId","text":"steer"}""")
+            }
+            assertEquals(HttpStatusCode.OK, steered.status, steered.bodyAsText())
+            val followed = client.post("/sessions/sess1/followUp") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"attemptId":"$attemptId","text":"later"}""")
+            }
+            assertEquals(HttpStatusCode.OK, followed.status, followed.bodyAsText())
+            release.complete(Unit)
+            run.await()
+        }
+        host.close()
+        store.close()
+    }
+}
+
+private suspend fun nextSseData(channel: io.ktor.utils.io.ByteReadChannel): String = withTimeout(5_000) {
+    while (true) {
+        val line = channel.readUTF8Line() ?: error("watch stream closed")
+        if (line.startsWith("data:")) return@withTimeout line.removePrefix("data:").trim()
+    }
+    error("unreachable")
 }
