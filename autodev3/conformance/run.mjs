@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { build, command, log, prepare, reference, revision, root, types, checkReference } from "./reference.mjs";
+import { suites } from "./suites.mjs";
+
+const flags = new Set(process.argv.slice(2));
+for (const flag of flags) assert(["--offline", "--no-build", "--prepare"].includes(flag), "Unknown option " + flag);
+const library = path.join(root, "autodev3");
+const bridge = name => path.join(library, "conformance", name);
+const text = file => readFileSync(file, "utf8");
+const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
+const packages = path.join(reference, "packages");
+const typeTest = "agent-tool-typebox.test.ts";
+
+prepare(flags.has("--offline"));
+if (flags.has("--prepare")) process.exit(0);
+if (!flags.has("--no-build")) build(flags.has("--offline"));
+const runDirectory = mkdtempSync(path.join(log, "run-"));
+
+function validateInventory(folder, names) {
+  const tests = readdirSync(folder).filter(file => file.endsWith(".test.ts"));
+  assert.deepEqual(tests.sort(), names.sort(), "Review upstream coverage for " + folder);
+}
+validateInventory(path.join(packages, "agent/test"), [
+  ...suites.agent.files.map(name => name + ".test.ts"), typeTest,
+]);
+validateInventory(path.join(packages, "coding-agent/test/session-manager"),
+  suites.sessions.files.filter(name => name.startsWith("session-manager/")).map(name => path.basename(name) + ".test.ts"));
+
+// Type-only expectTypeOf tests need a real type checker. Use an unchanged copy with the public adapter's declarations.
+function typeCheck() {
+  const cwd = path.join(runDirectory, "typecheck");
+  for (const subdir of ["src", "test"]) mkdirSync(path.join(cwd, subdir), {recursive: true});
+  symlinkSync(path.join(reference, "node_modules"), path.join(cwd, "node_modules"), "dir");
+  const original = path.join(packages, "agent/test", typeTest);
+  copyFileSync(original, path.join(cwd, "test", typeTest));
+  copyFileSync(path.join(library, "agent/js/types.d.ts"), path.join(cwd, "src/types.ts"));
+  assert.equal(sha(original), sha(path.join(cwd, "test", typeTest)));
+  command(cwd, path.join(types, "node_modules/.bin/tsc"), [
+    "--noEmit", "--strict", "--module", "preserve", "--customConditions", "source",
+    "--target", "esnext", "--allowImportingTsExtensions", "--skipLibCheck", "test/" + typeTest,
+  ]);
+  return { file: typeTest, sha256: sha(original), passed: true };
+}
+
+function run(name, suite, upstream) {
+  const dir = path.join(packages, suite.package);
+  const label = name + (upstream ? "-reference" : "-kotlin");
+  const json = path.join(runDirectory, label + ".json");
+  const trace = path.join(runDirectory, label + ".ndjson");
+  const home = path.join(runDirectory, label + "-home");
+  mkdirSync(home);
+  // No credentials, developer extensions, real home directory or ambient model configuration.
+  const env = {
+    PATH: process.env.PATH, HOME: home, PI_OFFLINE: "1", TZ: "UTC", LANG: "en_US.UTF-8",
+    AUTODEV_REFERENCE: upstream ? "1" : "0", AUTODEV_SUITE: name, AUTODEV_TRACE: trace,
+  };
+  if (suite.children && !upstream) env.NODE_OPTIONS = "--import=" + pathToFileURL(bridge("node-resolver.mjs")).href;
+  const files = suite.files.map(name => "test/" + name + ".test.ts");
+  const invocation = spawnSync(path.join(reference, "node_modules/.bin/vitest"), [
+    "run", ...files, "--config", bridge("vitest.config.mjs"), "--reporter=json", "--outputFile=" + json,
+  ], {cwd: dir, encoding: "utf8", env, timeout: 300_000});
+  const output = (invocation.stdout ?? "") + (invocation.stderr ?? "");
+  writeFileSync(path.join(runDirectory, label + ".log"), output);
+  if (invocation.error) throw invocation.error;
+  if (!existsSync(json)) throw new Error(label + " produced no report\n" + output);
+  const report = JSON.parse(text(json));
+  for (const result of report.testResults) {
+    if (result.status === "failed") console.error(result.name, result.message);
+    for (const test of result.assertionResults) {
+      if (test.status === "failed") console.error(test.fullName, test.failureMessages[0]?.slice(0, 600));
+    }
+  }
+  assert.equal(invocation.status, 0, "Vitest failed. See " + json);
+  assert.equal(report.numFailedTests, 0);
+  assert.equal(report.numFailedTestSuites, 0);
+  assert.deepEqual(report.testResults.map(result => path.relative(dir, result.name)).sort(), files.sort());
+  const results = [];
+  for (const file of report.testResults) {
+    assert(file.assertionResults.length, "No cases in " + file.name);
+    for (const test of file.assertionResults) {
+      assert(["passed", "skipped"].includes(test.status));
+      results.push([path.relative(dir, file.name), test.fullName, test.status]);
+    }
+  }
+  assert.equal(results.length, report.numTotalTests);
+  if (!upstream) {
+    const events = text(trace).trim().split("\n").map(line => JSON.parse(line));
+    for (const target of suite.modules) {
+      assert(events.some(event => event.module === target), "Missing KMP redirection for " + target);
+    }
+    const compiled = "autodev3-" + suite.package + ".mjs";
+    assert(events.some(event => event.kotlin === compiled), "No compiled library loaded for " + compiled);
+    for (const file of suite.children ?? []) {
+      assert(events.some(event => event.id?.endsWith("/" + file) && event.url?.includes("/autodev3/")),
+        "Child process missed Kotlin implementation for " + file);
+    }
+  }
+  return results.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+
+const summary = {revision, typeCheck: typeCheck(), suites: {}, passed: 0, skipped: []};
+for (const [name, suite] of Object.entries(suites)) {
+  const expected = run(name, suite, true);
+  const results = run(name, suite, false);
+  assert.deepEqual(results, expected, "Changed case list, outcome or skip status for " + name);
+  const hashes = Object.fromEntries(suite.files.map(file => {
+    const test = path.join(suite.package, "test", file + ".test.ts");
+    return [test, sha(path.join(packages, test))];
+  }));
+  const passed = results.filter(([, , status]) => status === "passed").length;
+  summary.suites[name] = { passed, skipped: results.length - passed, hashes };
+  summary.passed += passed;
+  for (const [file, title, status] of results) {
+    if (status === "skipped") summary.skipped.push({ file, title });
+  }
+  console.log(name, passed + " passed,", results.length - passed + " skipped");
+}
+checkReference();
+const output = path.join(runDirectory, "summary.json");
+writeFileSync(output, JSON.stringify(summary, null, 2) + "\n");
+console.log(summary.passed + " runtime cases passed, " + summary.skipped.length + " skipped, 1 type check passed");
+console.log(output);
