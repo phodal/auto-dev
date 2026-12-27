@@ -17,7 +17,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 
 class JvmSearchOperations(root: Path) : SearchOperations {
-    private val paths = JvmWorkspace(root)
+    private val paths = JvmWorkspace(root, JvmWorkspace.Access.SEARCH)
     private val workspace = paths.real
 
     override suspend fun list(path: String, context: OperationContext): List<DirectoryEntry> = withContext(Dispatchers.IO) {
@@ -30,26 +30,46 @@ class JvmSearchOperations(root: Path) : SearchOperations {
 
     override suspend fun find(
         path: String, pattern: String, maxResults: Int, context: OperationContext
-    ): List<String> = withContext(Dispatchers.IO) {
-        val target = resolve(path, context)
+    ): List<String> {
         val result = mutableListOf<String>()
+        visitFind(path, pattern, maxResults, context) { result.add(it); true }
+        return result
+    }
+
+    override suspend fun visitFind(
+        path: String, pattern: String, maxResults: Int, context: OperationContext,
+        visit: suspend (String) -> Boolean
+    ) = withContext(Dispatchers.IO) {
+        val target = resolve(path, context)
         val windows = target.fileSystem.separator == "\\"
         val filter = FindGlob(pattern, target.toString(), windows)
+        var matched = 0
         if (maxResults > 0) walk(target, context) { file, _ ->
             val name = if (windows) file.toString().replace('\\', '/') else file.toString()
-            if (filter.matches(name)) result.add(name)
-            result.size < maxResults
+            if (filter.matches(name)) {
+                matched++
+                if (!visit(name)) return@walk false
+            }
+            matched < maxResults
         }
-        result
     }
 
     override suspend fun grep(
         path: String, query: GrepQuery, maxResults: Int, context: OperationContext
-    ): List<GrepLine> = withContext(Dispatchers.IO) {
+    ): List<GrepLine> {
+        val lines = mutableListOf<GrepLine>()
+        visitGrep(path, query, maxResults, context) { lines.add(it); true }
+        return lines
+    }
+
+    override suspend fun visitGrep(
+        path: String, query: GrepQuery, maxResults: Int, context: OperationContext,
+        visit: suspend (GrepLine) -> Boolean
+    ) = withContext(Dispatchers.IO) {
         val target = resolve(path, context)
         require(query.contextLines >= 0)
-        val output = GrepOutput(maxResults, query.contextLines)
-        if (maxResults <= 0) return@withContext output.lines
+        if (maxResults <= 0) return@withContext
+        val output = GrepOutput(maxResults, query.contextLines, visit)
         val rg = System.getenv("PATH").orEmpty().split(':').map { Path.of(it).resolve("rg") }
             .firstOrNull { it.isAbsolute && Files.isRegularFile(it) && Files.isExecutable(it) }
             ?: throw UnsupportedOperationException("grep requires ripgrep (rg) on PATH")
@@ -93,12 +113,11 @@ class JvmSearchOperations(root: Path) : SearchOperations {
             (size < 65536 && files.size < 512) || flush()
         }
         flush()
-        output.lines
     }
 
     private suspend fun resolve(path: String, context: OperationContext): Path {
         context.checkActive()
-        return paths.resolve(path, search = true).toRealPath().also {
+        return paths.resolve(path).toRealPath().also {
             require(it.startsWith(workspace)) { "Path outside workspace" }
         }
     }
@@ -130,7 +149,8 @@ class JvmSearchOperations(root: Path) : SearchOperations {
             Files.newDirectoryStream(dir).use { entries ->
                 for (entry in entries) {
                     context.checkActive()
-                    if (entry.fileName.toString().equals(".git", ignoreCase = true)) continue
+                    val name = entry.fileName
+                    if (name.toString().equals(".git", ignoreCase = true) || paths.isPrivateConfig(name)) continue
                     val attr = Files.readAttributes(entry, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
                     if (!attr.isDirectory && !attr.isRegularFile) continue
                     if (active.ignored(entry, attr.isDirectory)) continue
@@ -169,21 +189,24 @@ class JvmSearchOperations(root: Path) : SearchOperations {
     }
 }
 
-private class GrepOutput(private val limit: Int, private val context: Int) {
-    val lines = mutableListOf<GrepLine>()
+private const val MAX_RG_RECORD = 8 * 1024 * 1024
+
+private class GrepOutput(
+    private val limit: Int,
+    private val context: Int,
+    private val emit: suspend (GrepLine) -> Boolean
+) {
     private val pending = StringBuilder()
     private var matches = 0
     private var end = 0L
 
-    fun accept(chunk: String): Boolean {
+    suspend fun accept(chunk: String): Boolean {
         var start = 0
         while (true) {
             val index = chunk.indexOf('\n', start)
-            if (index < 0) {
-                pending.append(chunk, start, chunk.length)
-                return true
-            }
-            pending.append(chunk, start, index)
+            pending.append(chunk, start, if (index < 0) chunk.length else index)
+            check(pending.length <= MAX_RG_RECORD) { "ripgrep record exceeds 8 MiB" }
+            if (index < 0) return true
             val event = Json.parseToJsonElement(pending.toString()).jsonObject
             pending.clear()
             start = index + 1
@@ -199,7 +222,7 @@ private class GrepOutput(private val limit: Int, private val context: Int) {
                 if (matches == limit) end = number.toLong() + context
             }
             val text = data.text("lines").removeSuffix("\n").removeSuffix("\r")
-            lines.add(GrepLine(data.text("path").removePrefix("./"), number, text, hit))
+            if (!emit(GrepLine(data.text("path").removePrefix("./"), number, text, hit))) return false
             if (matches >= limit && number >= end) return false
         }
     }

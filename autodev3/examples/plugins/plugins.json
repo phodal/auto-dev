@@ -1,0 +1,9 @@
+{
+  "plugins": [
+    {
+      "id": "workspace",
+      "jar": "workspace.jar",
+      "tools": { "workspace_name": "read" }
+    }
+  ]
+}

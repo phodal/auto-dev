@@ -1,0 +1,9 @@
+{
+  "plugins": [
+    {
+      "id": "commands",
+      "jar": "java-command.jar",
+      "commands": ["echo"]
+    }
+  ]
+}

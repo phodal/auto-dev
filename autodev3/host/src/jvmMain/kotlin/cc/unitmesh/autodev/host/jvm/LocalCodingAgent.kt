@@ -3,7 +3,7 @@
 package cc.unitmesh.autodev.host.jvm
 
 import cc.unitmesh.autodev.ai.*
-import cc.unitmesh.autodev.ai.provider.OpenAIChatCompletions
+import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
@@ -101,7 +101,7 @@ class LocalCodingAgent private constructor(
             workspace: Path,
             sessionHome: Path,
             model: Model,
-            stream: ModelStream = OpenAIChatCompletions(),
+            stream: ModelStream = ModelStreams.builtIn().boundTo(model),
             sessionId: String = Uuid.generateV7().toString(),
             principal: String = System.getProperty("user.name"),
             target: String = "local-jvm",
