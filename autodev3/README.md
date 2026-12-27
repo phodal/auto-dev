@@ -1,9 +1,11 @@
-# AutoDev 3
+# AutoDev 4.0
 
 > **WIP (Work in Progress)**  
-> AutoDev 3 is under active development. Commands, module boundaries, and acceptance coverage will keep changing. Treat the [Acceptance](#acceptance) section as the current record of what has been verified.
+> AutoDev 4.0 is under active rewrite. Commands, module boundaries, and acceptance coverage will keep changing. Treat the [Acceptance](#acceptance) section as the current record of what has been verified.
 
-AutoDev 3 is a Kotlin Multiplatform coding agent you can run without an IDE. It rewrites the [Pi](https://github.com/earendil-works/pi) execution model as an independent build in this directory. The JVM CLI can complete a coding task on a machine with no JetBrains product installed. Editors connect as ACP clients over stdio: they send prompts, show progress, cancel work, and approve one operation at a time.
+AutoDev 4.0 is a Kotlin Multiplatform coding agent you can run without an IDE. It rewrites the [Pi](https://github.com/earendil-works/pi) execution model as an independent build in this directory. The JVM CLI can complete a coding task on a machine with no JetBrains product installed. Editors connect as ACP clients over stdio: they send prompts, show progress, cancel work, and approve one operation at a time.
+
+The source tree, CLI binary, and environment variables still use the `autodev3` name.
 
 This build uses its own Gradle Wrapper (9.8.1). It does not import the older `mpp-core`, Koog, DevIns, UI, or test modules. Compatibility is checked against [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008). See [NOTICE.md](NOTICE.md) for the Pi license.
 
@@ -49,7 +51,7 @@ export AUTODEV3_API_KEY=...   # if the endpoint requires a key
 | `--json` | Write the full event stream as JSONL |
 | `-` | Read the prompt from stdin |
 
-By default the CLI can only read and search (`read`, `ls`, `find`, `grep`). Writes stay off until you pass `--allow-write`. Shell stays off until you pass `--allow-shell`.
+By default the CLI can only read and search (`read`, `ls`, `find`, `grep`). File tools stay inside the workspace. `--allow-write` enables `edit` and `write`. `--allow-shell` enables local Bash with the current user's OS permissions. `--workspace` is Bash's working directory, not a sandbox: an approved shell command can read or write outside that directory, including when `--allow-write` is off.
 
 To let an editor drive the same runtime:
 
@@ -87,7 +89,7 @@ IDEA MCP, PSI, Jewel, and the IntelliJ SDK stay off this classpath. Dependency r
 
 | Surface | Status |
 |---|---|
-| JVM CLI and ACP stdio | Available. ACP stays inside the `--workspace` directory chosen at launch |
+| JVM CLI and ACP stdio | Available. File tools stay inside the `--workspace` directory. `--allow-shell` runs Bash as the current user and is not sandboxed to that directory |
 | Node SDK | `coding-agent/js` can create a session, call local tools, and persist a journal without Pi installed. This path uses the JS exports, not the JVM `LocalCodingAgent` |
 | Android / iOS / Wasm | Declared as KMP targets. `ai` already has Android and iOS HTTP transports. These platforms do not yet have a local workspace host or a standalone CLI |
 | Plugins | `HostPlugin` library API and tests exist. CLI and ACP do not load plugins |
@@ -189,7 +191,7 @@ The table below records a Linux x86_64 run on 2026-12-27 with OpenJDK 21, Androi
 - [GRADLE-PARALLEL.md](GRADLE-PARALLEL.md) — parallel builds, caches, and CI sharding notes
 - [NOTICE.md](NOTICE.md) — third-party notices for Pi
 
-The repository root [README.md](../README.md) still describes the Xiuper / legacy entry points. AutoDev 2.0 remains on the [`autodev2` branch](https://github.com/phodal/auto-dev/tree/autodev2).
+The repository root [README.md](../README.md) introduces AutoDev 4.0. Earlier products are linked there. AutoDev 2.0 remains on the [`autodev2` branch](https://github.com/phodal/auto-dev/tree/autodev2).
 
 ## License
 
