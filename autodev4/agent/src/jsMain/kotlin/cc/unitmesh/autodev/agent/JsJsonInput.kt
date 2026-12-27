@@ -1,10 +1,12 @@
 package cc.unitmesh.autodev.agent
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.math.floor
 
 // Convert a JS value with JSON.stringify semantics, without building a JSON string.
 fun asJson(value: dynamic): JsonElement {
@@ -21,6 +23,7 @@ private fun omittedRoot(): Nothing {
 private fun jsonProperty(holder: dynamic, key: String, stack: dynamic): JsonElement? {
     var value = holder[key]
     value = applyToJson(value, key)
+    rawJsonElement(value)?.let { return it }
     value = unbox(value)
     return jsonValue(value, stack)
 }
@@ -37,18 +40,71 @@ private fun isObjectOrBigInt(value: dynamic): Boolean {
     return type == "object" || type == "function" || type == "bigint"
 }
 
-private fun unbox(value: dynamic): dynamic {
-    if (value === null || jsTypeOf(value) != "object") return value
-    return unboxWith(value, js("String")) ?: unboxWith(value, js("Number"))
-        ?: unboxWith(value, js("Boolean")) ?: unboxWith(value, js("BigInt")) ?: value
+private fun rawJsonElement(value: dynamic): JsonElement? {
+    if (value === null || jsTypeOf(value) != "object") return null
+    val check = js("JSON").isRawJSON
+    if (jsTypeOf(check) != "function") return null
+    if (check.call(js("JSON"), value) != true) return null
+    return Json.parseToJsonElement(value.rawJSON.unsafeCast<String>())
 }
 
-private fun unboxWith(value: dynamic, ctor: dynamic): dynamic {
-    if (!js("(function(v,c){return v instanceof c})")(value, ctor).unsafeCast<Boolean>()) return null
+private fun unbox(value: dynamic): dynamic {
+    if (value === null || jsTypeOf(value) != "object") return value
+    val kind = boxedKind(value) ?: return value
+    val slot = primitiveSlot(value, kind)
+    // Proxies and prototype clones can look boxed but lack the internal slot.
+    if (slot === undefined) return value
+    return when (kind) {
+        "String" -> js("String")(value)
+        "Number" -> toNumber(value)
+        else -> slot
+    }
+}
+
+private fun boxedKind(value: dynamic): String? {
+    val kind = boxedKindFn(value)
+    return if (kind == null) null else kind.unsafeCast<String>()
+}
+
+// Unary plus uses ToNumber, which rejects BigInt instead of silently narrowing it.
+private val toNumber: dynamic = js("(function(x) { return +x; })")
+
+// Same-realm instanceof, then a prototype walk for VM boxed values.
+private val boxedKindFn: dynamic = js(
+    """
+    (function(v) {
+      if (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype) return null;
+      if (v instanceof String) return "String";
+      if (v instanceof Number) return "Number";
+      if (v instanceof Boolean) return "Boolean";
+      if (typeof BigInt === "function" && v instanceof BigInt) return "BigInt";
+      var proto = Object.getPrototypeOf(v);
+      for (var depth = 0; proto !== null && depth < 8; depth++) {
+        var desc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        var ctor = desc && desc.value;
+        if (typeof ctor === "function" && proto === ctor.prototype) {
+          var name = ctor.name;
+          if (name === "String" || name === "Number" || name === "Boolean" || name === "BigInt") return name;
+        }
+        proto = Object.getPrototypeOf(proto);
+      }
+      return null;
+    })
+    """
+)
+
+private fun primitiveSlot(value: dynamic, kind: String): dynamic {
+    val reader = when (kind) {
+        "String" -> js("String.prototype.valueOf")
+        "Number" -> js("Number.prototype.valueOf")
+        "Boolean" -> js("Boolean.prototype.valueOf")
+        else -> js("typeof BigInt === 'function' ? BigInt.prototype.valueOf : null")
+    }
+    if (reader == null) return undefined
     return try {
-        ctor.prototype.valueOf.call(value)
+        reader.call(value)
     } catch (_: Throwable) {
-        null
+        undefined
     }
 }
 
@@ -84,8 +140,20 @@ private fun jsonContainer(value: dynamic, stack: dynamic): JsonElement {
 }
 
 private fun jsonArray(value: dynamic, stack: dynamic): JsonArray {
-    val length = value.length as Int
+    val length = toLength(value.length)
     return JsonArray(List(length) { index -> jsonProperty(value, index.toString(), stack) ?: JsonNull })
+}
+
+private fun toLength(raw: dynamic): Int {
+    val number = toNumber(raw).unsafeCast<Double>()
+    // ToLength: NaN and non-positive values become 0; fractions truncate toward zero.
+    if (!(number > 0.0)) return 0
+    val length = floor(number)
+    if (length > Int.MAX_VALUE) {
+        js("throw new RangeError('Invalid array length')")
+        error("Invalid array length")
+    }
+    return length.toInt()
 }
 
 private fun jsonObject(value: dynamic, stack: dynamic): JsonObject {

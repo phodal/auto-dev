@@ -186,4 +186,82 @@ class JsJsonInputTest {
         assertEquals("0", converted.getValue("n").jsonPrimitive.content)
         assertEquals(JsonNull, asJson(js("NaN")))
     }
+
+    @Test
+    fun boxedToPrimitiveProxyLengthAndRawJsonMatchStringify() {
+        val customString: dynamic = js("Object('ab')")
+        customString.toString = js("(function() { return 'xy'; })")
+        assertSameJson(customString)
+        assertSameJson(js("({ role: (function() { var s = Object('admin'); s.toString = function() { return 'user'; }; return s; })() })"))
+
+        val primitiveString: dynamic = js("Object('ab')")
+        primitiveString[js("Symbol").toPrimitive] = js("(function() { return 'zz'; })")
+        assertSameJson(primitiveString)
+
+        val customNumber: dynamic = js("Object(3)")
+        customNumber.valueOf = js("(function() { return 7; })")
+        assertSameJson(customNumber)
+        assertSameJson(js("({ n: (function() { var n = Object(3); n.toString = function() { return '9'; }; return n; })() })"))
+
+        val primitiveNumber: dynamic = js("Object(3)")
+        primitiveNumber[js("Symbol").toPrimitive] = js("(function() { return 11; })")
+        assertSameJson(primitiveNumber)
+
+        val boxedFalse: dynamic = js("Object(false)")
+        boxedFalse.valueOf = js("(function() { return true; })")
+        boxedFalse.toString = js("(function() { return 'true'; })")
+        assertSameJson(boxedFalse)
+
+        assertSameJson(js("new Proxy(Object('ab'), {})"))
+        assertSameJson(js("({ s: Object.create(String.prototype) })"))
+
+        assertSameJson(js("new Proxy([1, 2, 3], { get: function(t, k, r) { return k === 'length' ? 2.9 : Reflect.get(t, k, r); } })"))
+        assertSameJson(js("new Proxy([1, 2, 3], { get: function(t, k, r) { return k === 'length' ? '2' : Reflect.get(t, k, r); } })"))
+        assertSameJson(js("new Proxy([1, 2, 3], { get: function(t, k, r) { return k === 'length' ? -1 : Reflect.get(t, k, r); } })"))
+        assertSameJson(js("new Proxy([1, 2, 3], { get: function(t, k, r) { return k === 'length' ? NaN : Reflect.get(t, k, r); } })"))
+
+        if (jsTypeOf(js("JSON").rawJSON) == "function") {
+            assertSameJson(js("JSON.rawJSON('1e2')"))
+            assertSameJson(js("({ role: JSON.rawJSON('\"user\"'), n: JSON.rawJSON('1e2') })"))
+            assertSameJson(js("({ toJSON: function() { return JSON.rawJSON('3'); } })"))
+        }
+
+        val throwingString: dynamic = js("Object('ab')")
+        throwingString.toString = js("(function() { throw new Error('st'); })")
+        assertBothFail(throwingString)
+        val throwingNumber: dynamic = js("Object(1)")
+        throwingNumber.valueOf = js("(function() { throw new Error('nv'); })")
+        assertBothFail(throwingNumber)
+
+        val payload = "A".repeat(65536)
+        val holder: dynamic = js("({ data: '' })")
+        holder.data = payload
+        assertEquals(payload, asJson(payload).jsonPrimitive.content)
+        assertEquals(payload, asJson(holder).jsonObject.getValue("data").jsonPrimitive.content)
+    }
+
+    @Test
+    fun crossRealmBoxedPrimitivesMatchStringify() {
+        val pack: dynamic = js(
+            """
+            (function() {
+              var proc = typeof process !== "undefined" ? process : null;
+              if (!proc || typeof proc.getBuiltinModule !== "function") return null;
+              var vm = proc.getBuiltinModule("node:vm");
+              return vm.runInNewContext("({ s: Object('user'), n: Object(3), b: Object(false), i: Object(1n), role: Object('user') })");
+            })()
+            """
+        )
+        if (pack == null) return
+        assertSameJson(pack.s)
+        assertSameJson(pack.n)
+        assertSameJson(pack.b)
+        val roleHolder: dynamic = js("({ role: '' })")
+        roleHolder.role = pack.role
+        assertSameJson(roleHolder)
+        val bigintHolder: dynamic = js("({ n: 0 })")
+        bigintHolder.n = pack.i
+        assertBothFail(bigintHolder)
+        assertEquals("user", asJson(roleHolder).jsonObject.getValue("role").jsonPrimitive.content)
+    }
 }
