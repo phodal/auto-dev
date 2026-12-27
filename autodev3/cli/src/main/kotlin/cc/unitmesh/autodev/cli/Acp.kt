@@ -3,7 +3,6 @@
 package cc.unitmesh.autodev.cli
 
 import cc.unitmesh.autodev.ai.Model
-import cc.unitmesh.autodev.ai.RetryPolicy
 import cc.unitmesh.autodev.ai.StopReason as ModelStop
 import cc.unitmesh.autodev.host.jvm.LocalCodingAgent
 import com.agentclientprotocol.agent.*
@@ -133,7 +132,7 @@ private class AcpHost(
     override suspend fun loadSession(sessionId: SessionId, sessionParameters: SessionCreationParameters): AgentSession =
         open(sessionId, sessionParameters, create = false)
 
-    private fun open(id: SessionId, params: SessionCreationParameters, create: Boolean): AgentSession {
+    private suspend fun open(id: SessionId, params: SessionCreationParameters, create: Boolean): AgentSession {
         if (!initialized.get()) acpFail(label("acpInitialize"))
         if (params.mcpServers.isNotEmpty() || !params.additionalDirectories.isNullOrEmpty() ||
             params.configOptions.isNotEmpty()) jsonRpcInvalidParams(label("acpUnsupported"))
@@ -142,11 +141,9 @@ private class AcpHost(
         if (sessions.containsKey(id)) acpFail(label("acpBusy"))
         val updates = AcpUpdates()
         val local = try {
-            LocalCodingAgent.open(
-                root, cli.home, model, sessionId = id.value, effects = cli.effects, modelOptions = options,
-                loadProjectResources = cli.resources, authorizer = updates, createIfMissing = create,
-                retryPolicy = RetryPolicy()
-            )
+            cli.openAgent(root, id.value, model, options, authorizer = updates, create = create)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             acpFail(label("acpSession"))
         }

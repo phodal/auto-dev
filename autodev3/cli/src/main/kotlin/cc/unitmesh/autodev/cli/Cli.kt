@@ -6,13 +6,10 @@ import cc.unitmesh.autodev.agent.AgentEvent
 import cc.unitmesh.autodev.agent.toJson
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.host.Effect
-import cc.unitmesh.autodev.host.jvm.LocalCodingAgent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.*
 import java.io.InputStream
 import java.io.PrintStream
-import java.net.URI
 import java.nio.file.Path
 import java.util.ResourceBundle
 import kotlin.system.exitProcess
@@ -26,8 +23,14 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val acp = args.firstOrNull() == "acp"
     private val flags = mutableSetOf<String>()
     private val values = mutableMapOf<String, String>()
+    val configFile: Path? get() = values["--env-file"]?.let { Path.of(it) }
+    val plugins: PluginConfig?
     val prompt: String
     val json get() = "--json" in flags
+    val listCommands get() = "--list-commands" in flags
+    val command: String? get() = values["--command"]
+    val commandArgs: String
+    val commandMode get() = listCommands || command != null
     val resources get() = "--no-resources" !in flags
     val root: Path get() = Path.of(values["--workspace"] ?: ".")
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
@@ -41,22 +44,36 @@ internal class Arguments(args: List<String>, input: InputStream) {
 
     init {
         var index = if (acp) 1 else 0
+        var literals = false
         while (index < args.size && args[index].startsWith("--")) {
             val key = args[index++]
             when (key) {
-                "--" -> break
-                "--session", "--workspace", "--state-dir" -> {
+                "--" -> {
+                    literals = true
+                    break
+                }
+                "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command" -> {
                     val value = args.getOrNull(index++)
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
                 }
-                "--allow-write", "--allow-shell", "--json", "--no-resources" ->
+                "--allow-write", "--allow-shell", "--json", "--no-resources", "--list-commands" ->
                     require(flags.add(key)) { label("invalidOption") }
                 else -> throw IllegalArgumentException(label("invalidOption"))
             }
         }
         val rest = args.drop(index)
-        if (acp) {
+        plugins = values["--plugins"]?.let { readPlugins(Path.of(it), effects) }
+        commandArgs = rest.joinToString(" ")
+        if (commandMode) {
+            require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
+            require("--env-file" !in values && "--session" !in values && "--state-dir" !in values) {
+                label("offlineSession")
+            }
+            require(!(listCommands && command != null)) { label("commandUsage") }
+            require(if (listCommands) rest.isEmpty() else rest.isEmpty() || literals) { label("commandUsage") }
+            prompt = ""
+        } else if (acp) {
             require(rest.isEmpty() && !json && "--session" !in values) { label("invalidOption") }
             prompt = ""
         } else {
@@ -64,22 +81,6 @@ internal class Arguments(args: List<String>, input: InputStream) {
             require(prompt.isNotBlank()) { label("missingPrompt") }
         }
     }
-}
-
-private fun model(env: Map<String, String>): Model {
-    val id = env["AUTODEV3_MODEL"]?.trim()
-    val url = env["AUTODEV3_BASE_URL"]?.trim()
-    require(!id.isNullOrBlank() && !url.isNullOrBlank()) { label("missingModel") }
-    val uri = runCatching { URI(url) }.getOrNull()
-    require(uri != null && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null && uri.rawQuery == null &&
-        uri.rawFragment == null && (uri.scheme == "https" || (uri.scheme == "http" &&
-        uri.host in setOf("127.0.0.1", "localhost", "[::1]")))) { label("endpoint") }
-    return Model(buildJsonObject {
-        put("id", id)
-        put("provider", "openai-compatible")
-        put("api", "openai-completions")
-        put("baseUrl", url)
-    })
 }
 
 private class CliOutput(private val json: Boolean, private val out: PrintStream, private val err: PrintStream) {
@@ -121,18 +122,18 @@ internal suspend fun runCli(
         out.println(label("help"))
         return 0
     }
-    val options = buildJsonObject { env["AUTODEV3_API_KEY"]?.let { put("apiKey", it) } }
     return try {
         val cli = Arguments(args, input)
+        if (cli.commandMode) return runPluginCommands(cli, out, err)
+        val config = modelConfig(env, cli.configFile)
+        val selected = config.model
+        val options = config.options
         if (cli.acp) {
-            serveAcp(cli, model(env), options, input, out)
+            serveAcp(cli, selected, options, input, out)
             return 0
         }
         val renderer = CliOutput(cli.json, out, err)
-        LocalCodingAgent.open(
-            cli.root, cli.home, model(env), sessionId = cli.session, effects = cli.effects,
-            modelOptions = options, loadProjectResources = cli.resources, retryPolicy = RetryPolicy()
-        ).use { agent ->
+        cli.openAgent(cli.root, cli.session, selected, options).use { agent ->
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))
             agent.runtime.subscribe { event, _ -> renderer.event(event) }
