@@ -50,6 +50,7 @@ internal class JvmTrustDirectoryLock(
     private val retryMs: Long = TRUST_LOCK_RETRY_MS,
     private val beforeSetTimes: (() -> Unit)? = null,
     private val duringReclaim: (() -> Unit)? = null,
+    private val duringTransfer: (() -> Unit)? = null,
 ) {
     init {
         require(staleMs > 0L && updateMs > 0L && updateMs <= staleMs / 2 && waitMs > 0L && retryMs > 0L)
@@ -147,9 +148,7 @@ internal class JvmTrustDirectoryLock(
             // all succeed on the same stale pathname on some filesystems.
             val revoked = lockPath.resolve(ProjectTrustStage.createName())
             val current = Files.readAttributes(previous.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-            if (!current.isRegularFile || current.fileKey() != previous.fileKey ||
-                current.creationTime() != previous.created || current.size() != previous.size
-            ) return null
+            if (!previous.matches(current)) return null
             try {
                 Files.move(previous.path, revoked, ATOMIC_MOVE)
             } catch (failure: IOException) {
@@ -157,10 +156,25 @@ internal class JvmTrustDirectoryLock(
                 if (snapshot() != first || Files.notExists(previous.path, NOFOLLOW_LINKS)) return null
                 throw failure
             }
+            val moved = Files.readAttributes(revoked, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            if (snapshot()?.sameLock(first) != true || !moved.isRegularFile) return null
+            if (!previous.matches(moved)) {
+                // A concurrent takeover can replace an old claim just before the move.
+                if (previous.path.fileName.toString() != ProjectTrustStage.RESERVATION || moved.size() != 0L) return null
+            }
             Files.delete(revoked)
         }
-        if (snapshot()?.sameLock(first) != true) return null
+        repeat(ProjectTrustStage.RESERVATION_ATTEMPTS) {
+            if (snapshot()?.sameLock(first) != true) return null
+            reserveGeneration(first)?.let { return it }
+            // A delayed loser may be the last participant after the holder
+            // committed. Adopt the same empty directory without a stale rmdir.
+            if (snapshot()?.sameLock(first) != true || Files.newDirectoryStream(lockPath).use { it.any() }) return null
+        }
+        return null
+    }
 
+    private fun reserveGeneration(first: LockSnapshot): Held? {
         // An exclusive reservation serializes contenders. It is empty and is
         // renamed to a unique generation before any decision is read or written.
         val reservation = lockPath.resolve(ProjectTrustStage.RESERVATION)
@@ -177,19 +191,31 @@ internal class JvmTrustDirectoryLock(
         val stage = lockPath.resolve(ProjectTrustStage.createName())
         var transferred = false
         try {
-            if (snapshot()?.sameLock(first) != true || !onlyEntry(reservation)) return null
+            val alone = onlyEntry(reservation)
+            duringTransfer?.invoke()
+            if (snapshot()?.sameLock(first) != true || !alone) return null
             Files.move(reservation, stage, ATOMIC_MOVE)
             transferred = true
         } catch (failure: IOException) {
             if (snapshot()?.sameLock(first) != true || Files.notExists(reservation, NOFOLLOW_LINKS)) return null
             throw failure
         } finally {
-            if (!transferred) abandonReservation(reservation, created)
+            if (!transferred) discardEmpty(reservation, created)
+        }
+        val moved = Files.readAttributes(stage, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        if (snapshot()?.sameLock(first) != true) return null
+        if (!moved.isRegularFile || moved.size() != 0L) return null
+        if (!sameFile(created, moved)) {
+            discardEmpty(stage, moved)
+            return null
         }
         return claimed(first, stage)
     }
 
-    private fun abandonReservation(reservation: Path, created: BasicFileAttributes) {
+    private fun sameFile(first: BasicFileAttributes, second: BasicFileAttributes): Boolean =
+        first.fileKey() == second.fileKey() && first.creationTime() == second.creationTime()
+
+    private fun discardEmpty(reservation: Path, created: BasicFileAttributes) {
         // A delayed CREATE_NEW may have landed in a replacement directory.
         // Unlink only the zero-byte file we just created, never that directory.
         if (!isLockDirectory()) return
@@ -198,15 +224,16 @@ internal class JvmTrustDirectoryLock(
         } catch (_: NoSuchFileException) {
             return
         }
-        if (current.fileKey() == created.fileKey() && current.creationTime() == created.creationTime() &&
-            current.isRegularFile && current.size() == 0L
-        ) Files.deleteIfExists(reservation)
+        if (sameFile(created, current) && current.isRegularFile && current.size() == 0L) Files.deleteIfExists(reservation)
     }
 
     private fun onlyEntry(expected: Path): Boolean =
         Files.newDirectoryStream(lockPath).use { it.singleOrNull() == expected }
 
-    private data class Residue(val path: Path, val fileKey: Any?, val created: FileTime, val size: Long)
+    private data class Residue(val path: Path, val fileKey: Any?, val created: FileTime, val size: Long) {
+        fun matches(current: BasicFileAttributes): Boolean = current.isRegularFile && current.fileKey() == fileKey &&
+            current.creationTime() == created && current.size() == size
+    }
 
     /** Only a single ordinary stage or empty reservation is reclaimable. */
     private fun residue(): Residue? {

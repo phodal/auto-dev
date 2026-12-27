@@ -98,6 +98,60 @@ test("proper-lockfile stores decisions and leaves no lock directory", t => {
   assert.equal(store.get(cwd), false);
 });
 
+for (const residue of [null, ".autodev-trust-claim", ".autodev-trust-00000000-0000-4000-8000-000000000000.part"]) {
+  test("a strict lstatSync host supports " + (residue ?? "fresh acquisition"), t => {
+    const { agentDir, cwd, lockPath } = setup(t);
+    if (residue) {
+      mkdirSync(lockPath);
+      writeFileSync(join(lockPath, residue), "");
+      ageLock(lockPath);
+    }
+    const seen = new Set();
+    const strict = {
+      ...fs,
+      lstatSync(target, options) {
+        assert.equal(options.throwIfNoEntry, false);
+        seen.add(target);
+        return fs.lstatSync(target, options);
+      },
+    };
+    const store = storeOf(agentDir, { host: { fs: strict, path, platform: process.platform } });
+    store.set(cwd, false);
+    assert.equal(store.get(cwd), false);
+    assert.ok(seen.has(lockPath));
+    if (residue) assert.ok(seen.has(join(lockPath, residue)));
+    assert.equal(existsSync(lockPath), false);
+  });
+}
+
+for (const check of ["directory", "residue"]) {
+  test("a strict host retries when the " + check + " vanishes during lock inspection", t => {
+    const { agentDir, cwd, lockPath } = setup(t);
+    const marker = join(lockPath, ".autodev-trust-claim");
+    mkdirSync(lockPath);
+    if (check === "residue") writeFileSync(marker, "");
+    ageLock(lockPath);
+    let removed = false;
+    const strict = {
+      ...fs,
+      lstatSync(target, options) {
+        assert.equal(options.throwIfNoEntry, false);
+        if (!removed && target === (check === "directory" ? lockPath : marker)) {
+          if (check === "residue") fs.unlinkSync(marker);
+          fs.rmdirSync(lockPath);
+          removed = true;
+        }
+        return fs.lstatSync(target, options);
+      },
+    };
+    const store = storeOf(agentDir, { host: { fs: strict, path, platform: process.platform } });
+    store.set(cwd, true);
+    assert.ok(removed);
+    assert.equal(store.get(cwd), true);
+    assert.equal(existsSync(lockPath), false);
+  });
+}
+
 test("a writer occupies the real lock directory before reading the previous store", t => {
   const { agentDir, cwd, trustPath, lockPath } = setup(t);
   writeFileSync(trustPath, `${JSON.stringify({ [cwd]: false }, null, 2)}\n`);
@@ -452,6 +506,89 @@ test("a delayed heartbeat cannot touch a replacement directory", t => {
   assert.equal(lstatSync(lockPath).mtimeMs, 123_000);
   assert.deepEqual(lockEntries(lockPath), []);
   assert.equal(existsSync(trustPath), false);
+});
+
+test("a delayed loser can take over after a committed writer gives up releasing the directory", t => {
+  const { agentDir, cwd, lockPath, trustPath } = setup(t);
+  const other = join(agentDir, "other");
+  const winner = join(lockPath, ".autodev-trust-10000000-0000-4000-8000-000000000001.part");
+  const marker = join(lockPath, ".autodev-trust-claim");
+  mkdirSync(lockPath);
+  ageLock(lockPath);
+  const directory = lstatSync(lockPath);
+  let installed = false, committed = false;
+  const store = storeOf(agentDir, {
+    host: {
+      fs: {
+        ...fs,
+        openSync(target, flags, mode) {
+          if (target === marker && !installed) {
+            writeFileSync(winner, JSON.stringify({ [other]: false }), { flag: "wx" });
+            installed = true;
+          }
+          return fs.openSync(target, flags, mode);
+        },
+        unlinkSync(target) {
+          if (target === marker && installed && !committed) {
+            // The winner commits while the losing reservation is still present.
+            fs.renameSync(winner, trustPath);
+            assert.throws(() => fs.rmdirSync(lockPath), /ENOTEMPTY|EEXIST|not empty/i);
+            committed = true;
+          }
+          return fs.unlinkSync(target);
+        },
+        renameSync(from, to) {
+          if (to === trustPath) assert.equal(lstatSync(lockPath).ino, directory.ino);
+          return fs.renameSync(from, to);
+        },
+      },
+      path,
+      platform: process.platform,
+    },
+  });
+  store.set(cwd, true);
+  assert.ok(installed && committed);
+  assert.deepEqual(JSON.parse(readFileSync(trustPath, "utf8")), { [other]: false, [cwd]: true });
+  assert.equal(existsSync(lockPath), false);
+});
+
+test("a replaced reservation is retried before the trust store is read", t => {
+  const { agentDir, cwd, lockPath, trustPath } = setup(t);
+  const marker = join(lockPath, ".autodev-trust-claim");
+  const retired = join(agentDir, "retired");
+  mkdirSync(lockPath);
+  ageLock(lockPath);
+  writeFileSync(trustPath, JSON.stringify({ [cwd]: false }));
+  let swaps = 0, reads = 0;
+  const store = storeOf(agentDir, {
+    host: {
+      fs: {
+        ...fs,
+        renameSync(from, to) {
+          if (from === marker && swaps++ === 0) {
+            fs.renameSync(marker, retired);
+            writeFileSync(marker, "", { flag: "wx" });
+          }
+          return fs.renameSync(from, to);
+        },
+        openSync(target, flags, mode) {
+          if (target === trustPath) {
+            reads++;
+            assert.ok(swaps >= 2, "a different reservation must not enter the critical section");
+          }
+          return fs.openSync(target, flags, mode);
+        },
+      },
+      path,
+      platform: process.platform,
+    },
+  });
+  store.set(cwd, true);
+  assert.equal(reads, 1);
+  assert.equal(swaps, 2);
+  assert.equal(JSON.parse(readFileSync(trustPath, "utf8"))[cwd], true);
+  assert.equal(existsSync(retired), true);
+  assert.equal(existsSync(lockPath), false);
 });
 
 test("a stale zero-byte crash reservation can be cleaned and reclaimed", t => {

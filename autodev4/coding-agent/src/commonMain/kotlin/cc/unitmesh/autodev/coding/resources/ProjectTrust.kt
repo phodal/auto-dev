@@ -11,6 +11,7 @@ import kotlinx.serialization.json.booleanOrNull
 /** The two hosts share the staging names and takeover protocol inside trust.json.lock. */
 object ProjectTrustStage {
     const val RESERVATION = ".autodev-trust-claim"
+    const val RESERVATION_ATTEMPTS = 8
     const val RELEASE_ATTEMPTS = 8
     const val RELEASE_DELAY_MS = 3
     private val name = Regex("""\.autodev-trust-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\.part""")

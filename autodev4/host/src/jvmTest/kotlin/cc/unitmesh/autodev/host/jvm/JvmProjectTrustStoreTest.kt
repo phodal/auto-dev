@@ -592,6 +592,91 @@ class JvmProjectTrustStoreTest {
     }
 
     @Test
+    fun swappedReservationIsRetriedBeforeTheStoreIsRead() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val claim = path.resolve(ProjectTrustStage.RESERVATION)
+        val retired = agentDir.resolve("retired")
+        val key = lockKey(path)
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        var attempts = 0
+        val lock = JvmTrustDirectoryLock(path, duringTransfer = {
+            if (++attempts == 1) {
+                Files.move(claim, retired)
+                Files.createFile(claim)
+            }
+        })
+        lock.withLock(writing = true) { held ->
+            assertEquals(2, attempts)
+            assertEquals(key, lockKey(path))
+            held.ensureHeld()
+        }
+        assertTrue(Files.exists(retired))
+        assertFalse(Files.exists(path))
+    }
+
+    @Test
+    fun lastContenderReusesTheEmptyLockAfterTheWinnerCommits() = fixture { _, agentDir, cwd ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val winner = path.resolve(ProjectTrustStage.createName())
+        val trust = agentDir.resolve("trust.json")
+        val key = lockKey(path)
+        val past = FileTime.fromMillis(System.currentTimeMillis() - 11_000)
+        Files.setLastModifiedTime(path, past)
+        var attempts = 0
+        val lock = JvmTrustDirectoryLock(path, duringReclaim = {
+            // A competitor placed its stage after we observed an empty stale lock.
+            Files.writeString(winner, encodeProjectTrustStore(mapOf(cwd.toString() to false)))
+            Files.setLastModifiedTime(path, past)
+        }, duringTransfer = {
+            if (++attempts == 1) {
+                Files.move(winner, trust, ATOMIC_MOVE)
+                assertFailsWith<java.nio.file.DirectoryNotEmptyException> { Files.delete(path) }
+            }
+        })
+        lock.withLock(writing = true) { held ->
+            assertEquals(2, attempts)
+            assertEquals(key, lockKey(path))
+            assertEquals(false, decodeProjectTrustStore(Files.readString(trust))[cwd.toString()])
+            held.ensureHeld()
+        }
+        assertFalse(Files.exists(path))
+    }
+
+    @Test
+    fun abandoningAClaimNeverAdoptsAReplacementDirectory() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val claim = path.resolve(ProjectTrustStage.RESERVATION)
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        var replacement: Any? = null
+        val lock = JvmTrustDirectoryLock(path, waitMs = 100, duringTransfer = {
+            Files.move(path, agentDir.resolve("retired"))
+            Files.createDirectory(path)
+            Files.createFile(claim)
+            replacement = lockKey(path)
+        })
+        assertFailsWith<java.nio.file.FileAlreadyExistsException> {
+            lock.withLock { error("A fresh successor still owns this lock") }
+        }
+        assertTrue(Files.exists(claim, NOFOLLOW_LINKS))
+        assertEquals(replacement, lockKey(path))
+    }
+
+    @Test
+    fun aTransferredNonEmptyClaimIsNeverUsedOrUnlinked() = fixture { _, agentDir, _ ->
+        val path = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val claim = path.resolve(ProjectTrustStage.RESERVATION)
+        Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        val lock = JvmTrustDirectoryLock(path, waitMs = 100, duringTransfer = {
+            Files.writeString(claim, "foreign")
+        })
+        assertFailsWith<java.nio.file.FileAlreadyExistsException> {
+            lock.withLock { error("A non-empty reservation cannot be used") }
+        }
+        val remaining = Files.newDirectoryStream(path).use { it.single() }
+        assertEquals("foreign", Files.readString(remaining))
+    }
+
+    @Test
     fun readsDoNotLeaveStageFilesInsideTheLock() = fixture { _, agentDir, cwd ->
         val store = JvmProjectTrustStore(agentDir)
         store.set(cwd, true)

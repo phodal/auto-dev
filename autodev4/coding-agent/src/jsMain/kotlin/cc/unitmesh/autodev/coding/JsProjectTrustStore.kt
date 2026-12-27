@@ -267,7 +267,13 @@ class JsProjectTrustStore(agentDir: String, private val host: dynamic) {
             }
         }
         wrapped.statSync = { target: String ->
-            val info = fs.lstatSync(target)
+            val info = fs.lstatSync(target, json("throwIfNoEntry" to false))
+            if (info == null) {
+                // proper-lockfile retries mkdir when the previous owner has just released.
+                val gone = js("new Error('Trust store lock disappeared')")
+                gone.code = "ENOENT"
+                throw gone
+            }
             check(info.isDirectory() == true) { "Trust store lock must be a directory" }
             if (lease.owner == null) lease.observed = info
             info
@@ -304,7 +310,7 @@ class JsProjectTrustStore(agentDir: String, private val host: dynamic) {
                 // Elect one revoker even when concurrent unlinks can all succeed.
                 val revoked = paths.join(lockPath, ProjectTrustStage.createName()) as String
                 val path = paths.join(lockPath, previous.name)
-                val current = fs.lstatSync(path)
+                val current = fs.lstatSync(path, json("throwIfNoEntry" to false))
                 if (!sameFile(previous.identity, current) || current.size != previous.identity.size) busyLock()
                 try {
                     fs.renameSync(path, revoked)
@@ -312,17 +318,29 @@ class JsProjectTrustStore(agentDir: String, private val host: dynamic) {
                     if (!sameGeneration(before)) busyLock()
                     throw failure
                 }
+                val moved = fs.lstatSync(revoked, json("throwIfNoEntry" to false))
+                if (!sameDirectory(before) || moved == null || moved.isFile() != true) busyLock()
+                if (!sameFile(previous.identity, moved) || moved.size != previous.identity.size) {
+                    // A contender can replace a stale claim between lstat and rename.
+                    if (previous.name != ProjectTrustStage.RESERVATION || moved.size != 0) busyLock()
+                }
                 fs.unlinkSync(revoked)
             }
-            if (!sameDirectory(before)) busyLock()
-            reserveGeneration(lease, before)
+            repeat(ProjectTrustStage.RESERVATION_ATTEMPTS) {
+                if (!sameDirectory(before)) busyLock()
+                if (reserveGeneration(lease, before)) return
+                // The winner may have committed and stopped retrying rmdir while
+                // our claim was present. Reuse only the same, now empty directory.
+                if (!sameDirectory(before) || fs.readdirSync(lockPath).length != 0) busyLock()
+            }
+            busyLock()
         } catch (failure: dynamic) {
             if (failure?.code == "ENOENT") busyLock()
             throw failure
         }
     }
 
-    private fun reserveGeneration(lease: TrustLease, before: dynamic) {
+    private fun reserveGeneration(lease: TrustLease, before: dynamic): Boolean {
         val claim = paths.join(lockPath, ProjectTrustStage.RESERVATION) as String
         val fd = fs.openSync(claim, "wx", 384)
         val created = try {
@@ -331,26 +349,43 @@ class JsProjectTrustStore(agentDir: String, private val host: dynamic) {
             fs.closeSync(fd)
         }
         val stage = ProjectTrustStage.createName()
+        val stagePath = paths.join(lockPath, stage) as String
+        var transferred = false
         try {
             val entries = fs.readdirSync(lockPath)
-            if (!sameDirectory(before) || entries.length != 1 || entries[0] != ProjectTrustStage.RESERVATION) busyLock()
-            val current = fs.lstatSync(claim)
-            if (!sameFile(created, current) || current.size != 0) busyLock()
-            fs.renameSync(claim, paths.join(lockPath, stage))
+            if (!sameDirectory(before) || entries.length != 1 || entries[0] != ProjectTrustStage.RESERVATION) return false
+            val current = fs.lstatSync(claim, json("throwIfNoEntry" to false))
+            if (!sameFile(created, current) || current.size != 0) return false
+            fs.renameSync(claim, stagePath)
+            transferred = true
         } catch (failure: dynamic) {
-            val info = fs.lstatSync(claim, json("throwIfNoEntry" to false))
-            if (info == null && failure?.code == "EINVAL") busyLock()
-            if (sameFile(created, info) && info.size == 0 && lockStat()?.isDirectory() == true) {
-                unlinkOwned(claim)
-            }
+            if (failure?.code == "ENOENT" || failure?.code == "EINVAL" &&
+                fs.lstatSync(claim, json("throwIfNoEntry" to false)) == null) return false
             throw failure
+        } finally {
+            if (!transferred) discardEmpty(claim, created)
+        }
+        val moved = fs.lstatSync(stagePath, json("throwIfNoEntry" to false))
+        if (!sameDirectory(before)) return false
+        if (!sameFile(created, moved) || moved.size != 0) {
+            // Only the empty inode actually transferred to our unique name can be discarded.
+            if (moved != null && moved.isFile() == true && moved.size == 0) discardEmpty(stagePath, moved)
+            return false
         }
         // A losing contender can briefly place another reservation next to
         // our unique stage. Only the stage proves ownership after this rename.
         lease.owner = before
         lease.stage = stage
-        lease.stageIdentity = created
+        lease.stageIdentity = moved
         lease.adopting = false
+        return true
+    }
+
+    private fun discardEmpty(path: String, expected: dynamic) {
+        val current = fs.lstatSync(path, json("throwIfNoEntry" to false))
+        if (sameFile(expected, current) && current.size == 0 && lockStat()?.isDirectory() == true) {
+            unlinkOwned(path)
+        }
     }
 
     // Empty, one regular UUID stage, or one zero-byte crash reservation.
@@ -362,7 +397,8 @@ class JsProjectTrustStore(agentDir: String, private val host: dynamic) {
         if (count == 0) return null
         check(count == 1) { "Unrecognized trust store lock contents" }
         val item = entries[0] as String
-        val info = fs.lstatSync(paths.join(lockPath, item) as String)
+        val info = fs.lstatSync(paths.join(lockPath, item) as String, json("throwIfNoEntry" to false))
+        if (info == null) busyLock()
         check(info.isFile() == true) { "Invalid trust store staging file" }
         check(ProjectTrustStage.canReclaim(item, (info.size as Number).toLong())) {
             "Unrecognized trust store lock contents"
