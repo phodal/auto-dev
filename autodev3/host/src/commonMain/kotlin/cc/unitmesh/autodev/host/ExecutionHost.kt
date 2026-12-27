@@ -1,0 +1,156 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
+package cc.unitmesh.autodev.host
+
+import cc.unitmesh.autodev.agent.*
+import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.AgentSession
+import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.CompactionEvent
+import cc.unitmesh.autodev.coding.session.SessionManager
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlin.uuid.Uuid
+
+data class Attempt(val sessionId: String, val id: String)
+data class RunResult(val attempt: Attempt, val messages: List<Message>, val aborted: Boolean)
+
+/** A host session has a fixed principal, target, model adapter, and set of registered capabilities. */
+class ExecutionHost(
+    val binding: ExecutionBinding,
+    manager: SessionManager,
+    model: Model,
+    stream: ModelStream,
+    registrations: List<Registration>,
+    authorizer: Authorizer,
+    val receipts: ReceiptStore = MemoryReceiptStore(),
+    systemPrompt: String? = null,
+    options: JsonObject = JsonObject(emptyMap()),
+    thinkingLevel: String = "off",
+    compaction: CompactionPolicy? = null,
+    hooks: ToolHooks = ToolHooks(),
+    systemSections: ((AgentState) -> JsonObject)? = null,
+    retryPolicy: RetryPolicy? = null
+) {
+    private class Active(sessionId: String) {
+        val attempt = Attempt(sessionId, Uuid.generateV7().toString())
+        val signal = AbortSignal()
+        val done = CompletableDeferred<Unit>()
+    }
+
+    private val control = Mutex()
+    private var closed = false
+    private var active: Active? = null
+    private var replacement: Active? = null
+    private val observed = MutableStateFlow<Attempt?>(null)
+    val attempts = observed.asStateFlow()
+
+    init {
+        require(binding.sessionId == manager.sessionId && binding.workspace == manager.cwd) {
+            "Session does not belong to the bound execution target"
+        }
+    }
+
+    private val session = AgentSession(
+        manager,
+        LoopConfig(
+            model, stream, thinkingLevel, options = options, hooks = hooks,
+            finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
+        ),
+        tools = registrations.map { registration ->
+            registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
+        },
+        systemPrompt = systemPrompt,
+        compaction = compaction,
+        systemSections = systemSections,
+        retryPolicy = retryPolicy
+    )
+
+    val state: AgentState get() = session.state
+    val states get() = session.states
+    fun stats() = session.stats()
+    fun subscribe(listener: AgentListener) = session.subscribe(listener)
+    fun subscribeRetry(listener: suspend (RetryEvent) -> Unit) = session.subscribeRetry(listener)
+    fun subscribeCompaction(listener: suspend (CompactionEvent) -> Unit) = session.subscribeCompaction(listener)
+
+    fun close() {
+        check(control.tryLock()) { "Wait for the active operation before closing" }
+        try {
+            check(active == null && replacement == null) { "Stop the active attempt before closing" }
+            closed = true
+            session.dispose()
+        } finally {
+            control.unlock()
+        }
+    }
+
+    suspend fun prompt(text: String): RunResult = execute(Active(binding.sessionId), text)
+    suspend fun resume(): RunResult = execute(Active(binding.sessionId), null)
+
+    suspend fun stop(expected: Attempt): Boolean = control.withLock {
+        val run = active ?: return@withLock false
+        if (run.attempt != expected) return@withLock false
+        run.signal.abort()
+        true
+    }
+
+    suspend fun steer(expected: Attempt, text: String) = enqueue(expected, text, steer = true)
+    suspend fun followUp(expected: Attempt, text: String) = enqueue(expected, text, steer = false)
+    fun peekQueuedMessages() = session.peekQueuedMessages()
+
+    private suspend fun enqueue(expected: Attempt, text: String, steer: Boolean): Boolean = control.withLock {
+        val run = active ?: return@withLock false
+        if (expected != run.attempt || run.signal.aborted) return@withLock false
+        if (steer) session.steer(Message.user(text)) else session.followUp(Message.user(text))
+        true
+    }
+
+    /** Reserve the next slot before stopping the observed attempt. No intervening prompt may overtake it. */
+    suspend fun sendNow(expected: Attempt, text: String, confirmed: Boolean): RunResult {
+        require(confirmed) { "Replacing an active prompt requires confirmation" }
+        val next = Active(binding.sessionId)
+        val before = control.withLock {
+            val current = checkNotNull(active) { "The observed attempt has already finished" }
+            check(current.attempt == expected && replacement == null) { "Attempt changed" }
+            replacement = next
+            current.signal.abort()
+            current
+        }
+        try {
+            before.done.await()
+            return execute(next, text)
+        } finally {
+            withContext(NonCancellable) {
+                control.withLock { if (replacement === next) replacement = null }
+            }
+        }
+    }
+
+    private suspend fun execute(run: Active, text: String?): RunResult {
+        control.withLock {
+            check(!closed) { "Session is closed" }
+            check(active == null && (replacement == null || replacement === run)) { "A prompt is already active" }
+            replacement = null
+            active = run
+            observed.value = run.attempt
+        }
+        try {
+            val messages = if (text == null) session.resume(run.signal) else session.prompt(text, run.signal)
+            return RunResult(run.attempt, messages, run.signal.aborted)
+        } finally {
+            withContext(NonCancellable) {
+                control.withLock {
+                    active = null
+                    observed.value = null
+                    run.done.complete(Unit)
+                }
+            }
+        }
+    }
+}

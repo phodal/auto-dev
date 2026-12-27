@@ -1,0 +1,149 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
+package cc.unitmesh.autodev.host.jvm
+
+import cc.unitmesh.autodev.agent.AgentEvent
+import cc.unitmesh.autodev.agent.toJson
+import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.host.Effect
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
+import java.io.InputStream
+import java.io.PrintStream
+import java.net.URI
+import java.nio.file.Path
+import java.util.ResourceBundle
+import kotlin.system.exitProcess
+import kotlin.uuid.Uuid
+
+private val strings = ResourceBundle.getBundle("autodev3-cli")
+private fun label(key: String) = strings.getString(key)
+private fun terminal(text: String) = text.filter { it == '\n' || it == '\t' || !it.isISOControl() }
+
+private class Arguments(args: List<String>, input: InputStream) {
+    private val flags = mutableSetOf<String>()
+    private val values = mutableMapOf<String, String>()
+    val prompt: String
+    val json get() = "--json" in flags
+    val resources get() = "--no-resources" !in flags
+    val root: Path get() = Path.of(values["--workspace"] ?: ".")
+    val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
+        ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
+    val session: String by lazy { values["--session"] ?: Uuid.generateV7().toString() }
+    val effects get() = buildSet {
+        add(Effect.READ)
+        if ("--allow-write" in flags) add(Effect.WRITE)
+        if ("--allow-shell" in flags) add(Effect.PROCESS)
+    }
+
+    init {
+        var index = 0
+        while (index < args.size && args[index].startsWith("--")) {
+            val key = args[index++]
+            when (key) {
+                "--" -> break
+                "--session", "--workspace", "--state-dir" -> {
+                    val value = args.getOrNull(index++)
+                    require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
+                    values[key] = value
+                }
+                "--allow-write", "--allow-shell", "--json", "--no-resources" ->
+                    require(flags.add(key)) { label("invalidOption") }
+                else -> throw IllegalArgumentException(label("invalidOption"))
+            }
+        }
+        val rest = args.drop(index)
+        prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
+        require(prompt.isNotBlank()) { label("missingPrompt") }
+    }
+}
+
+private fun model(env: Map<String, String>): Model {
+    val id = env["AUTODEV3_MODEL"]?.trim()
+    val url = env["AUTODEV3_BASE_URL"]?.trim()
+    require(!id.isNullOrBlank() && !url.isNullOrBlank()) { label("missingModel") }
+    val uri = runCatching { URI(url) }.getOrNull()
+    require(uri != null && !uri.host.isNullOrEmpty() && uri.rawUserInfo == null && uri.rawQuery == null &&
+        uri.rawFragment == null && (uri.scheme == "https" || (uri.scheme == "http" &&
+        uri.host in setOf("127.0.0.1", "localhost", "[::1]")))) { label("endpoint") }
+    return Model(buildJsonObject {
+        put("id", id)
+        put("provider", "openai-compatible")
+        put("api", "openai-completions")
+        put("baseUrl", url)
+    })
+}
+
+private class CliOutput(private val json: Boolean, private val out: PrintStream, private val err: PrintStream) {
+    private var streamingText = false
+
+    fun event(event: AgentEvent) {
+        if (json) {
+            out.println(event.toJson())
+            return
+        }
+        when (event) {
+            is AgentEvent.MessageUpdate -> if (event.frame.type == "text_delta") {
+                val delta = event.frame.fields.string("delta").orEmpty()
+                if (delta.isNotEmpty()) {
+                    out.print(terminal(delta))
+                    out.flush()
+                    streamingText = true
+                }
+            }
+            is AgentEvent.MessageEnd -> if (event.message.role == "assistant") {
+                if (streamingText) out.println()
+                else if (event.message.text.isNotEmpty()) out.println(terminal(event.message.text))
+                streamingText = false
+            }
+            is AgentEvent.ToolStart -> err.println(label("tool") + " " + terminal(event.call.name))
+            else -> Unit
+        }
+    }
+}
+
+internal suspend fun runCli(
+    args: List<String>,
+    env: Map<String, String>,
+    input: InputStream,
+    out: PrintStream,
+    err: PrintStream
+): Int {
+    if (args == listOf("--help") || args == listOf("-h")) {
+        out.println(label("help"))
+        return 0
+    }
+    val options = buildJsonObject { env["AUTODEV3_API_KEY"]?.let { put("apiKey", it) } }
+    return try {
+        val cli = Arguments(args, input)
+        val renderer = CliOutput(cli.json, out, err)
+        LocalCodingAgent.open(
+            cli.root, cli.home, model(env), sessionId = cli.session, effects = cli.effects,
+            modelOptions = options, loadProjectResources = cli.resources
+        ).use { agent ->
+            err.println(label("session") + " " + agent.sessionId)
+            for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))
+            agent.runtime.subscribe { event, _ -> renderer.event(event) }
+            val run = agent.prompt(cli.prompt)
+            val answer = run.messages.lastOrNull { it.role == "assistant" }
+            when {
+                run.aborted || answer?.stopReason == StopReason.ABORTED -> 130
+                answer?.stopReason == StopReason.STOP -> 0
+                else -> {
+                    err.println(label("incomplete") + " " + terminal(answer?.fields?.string("errorMessage").orEmpty()))
+                    1
+                }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        err.println(label("failed") + " " + terminal(failure.message ?: failure.javaClass.simpleName))
+        if (failure is IllegalArgumentException) 2 else 1
+    }
+}
+
+fun main(args: Array<String>) {
+    exitProcess(runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err) })
+}

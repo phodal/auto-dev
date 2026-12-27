@@ -1,0 +1,127 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
+package cc.unitmesh.autodev.host.jvm
+
+import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.provider.OpenAIChatCompletions
+import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
+import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
+import cc.unitmesh.autodev.coding.resources.*
+import cc.unitmesh.autodev.coding.tools.*
+import cc.unitmesh.autodev.host.*
+import kotlinx.serialization.json.JsonObject
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.text.Normalizer
+import kotlin.uuid.Uuid
+
+private class LocalResources(root: Path) : ResourceSource {
+    private val workspace = JvmWorkspace(root)
+    private fun checked(path: String) = workspace.resolve(path)
+
+    override val separator: Char get() = java.io.File.separatorChar
+    override fun resolve(base: String, path: String): String = Path.of(base).resolve(path).normalize().toString()
+    override fun kind(path: String): ResourceSource.Kind? {
+        val target = checked(path)
+        return when {
+            Files.isRegularFile(target, NOFOLLOW_LINKS) -> ResourceSource.Kind.FILE
+            Files.isDirectory(target, NOFOLLOW_LINKS) -> ResourceSource.Kind.DIRECTORY
+            Files.notExists(target, NOFOLLOW_LINKS) -> null
+            else -> ResourceSource.Kind.OTHER
+        }
+    }
+    override fun list(directory: String): List<String> = Files.newDirectoryStream(checked(directory)).use { paths ->
+        paths.map { it.fileName.toString() }.sorted()
+    }
+    override fun read(path: String): String {
+        require(kind(path) == ResourceSource.Kind.FILE) { "Not a regular resource file" }
+        return Files.readString(checked(path))
+    }
+}
+
+/** This host registration is explicit. Enabling local process execution grants a trusted shell. */
+fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
+    val files = JvmFileOperations(root)
+    val search = JvmSearchOperations(root)
+    return buildList {
+        if (Effect.READ in effects) {
+            add(Registration(createReadTool(files), Effect.READ, "1"))
+            add(Registration(createLsTool(search), Effect.READ, "1"))
+            add(Registration(createFindTool(search), Effect.READ, "1"))
+            add(Registration(createGrepTool(search), Effect.READ, "1"))
+        }
+        if (Effect.WRITE in effects) {
+            add(Registration(createEditTool(files) { Normalizer.normalize(it, Normalizer.Form.NFKC) }, Effect.WRITE, "1"))
+            add(Registration(createWriteTool(files), Effect.WRITE, "1"))
+        }
+        if (Effect.PROCESS in effects) {
+            add(Registration(createBashTool(JvmProcessOperations(root)), Effect.PROCESS, "1"))
+        }
+    }
+}
+
+class LocalCodingAgent private constructor(
+    val runtime: ExecutionHost,
+    private val directory: SessionDirectory,
+    private val templates: List<PromptTemplate>,
+    val diagnostics: List<ResourceDiagnostic>
+) : AutoCloseable {
+    val sessionId get() = runtime.binding.sessionId
+
+    suspend fun prompt(text: String) = runtime.prompt(expandPromptTemplate(text, templates))
+
+    override fun close() {
+        runtime.close()
+        directory.close()
+    }
+
+    companion object {
+        fun open(
+            workspace: Path,
+            sessionHome: Path,
+            model: Model,
+            stream: ModelStream = OpenAIChatCompletions(),
+            sessionId: String = Uuid.generateV7().toString(),
+            principal: String = System.getProperty("user.name"),
+            target: String = "local-jvm",
+            effects: Set<Effect> = setOf(Effect.READ),
+            authorizer: Authorizer = Authorizer { Permission.Allow },
+            modelOptions: JsonObject = JsonObject(emptyMap()),
+            systemPrompt: String? = null,
+            compaction: CompactionPolicy? = null,
+            loadProjectResources: Boolean = true,
+            retryPolicy: RetryPolicy? = null
+        ): LocalCodingAgent {
+            val root = workspace.toRealPath()
+            require(Files.isDirectory(root))
+            val binding = ExecutionBinding(principal, sessionId, target, root.toString())
+            val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
+            val readResources = loadProjectResources && Effect.READ in effects
+            val skills = resources.loadSkills(includeDefaults = readResources)
+            val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
+            val directory = SessionDirectory.open(sessionHome, binding)
+            try {
+                val host = ExecutionHost(
+                    binding, directory.manager, model, stream, localTools(root, effects), authorizer,
+                    directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
+                    systemSections = { state ->
+                        buildSystemPromptSections(BuildSystemPromptOptions(
+                            cwd = binding.workspace,
+                            selectedTools = state.tools.map { it.name },
+                            toolSnippets = state.tools.associate { it.name to it.declaration.description },
+                            skills = skills.skills,
+                            model = state.model,
+                            customPrompt = systemPrompt
+                        ))
+                    }
+                )
+                return LocalCodingAgent(host, directory, prompts.templates, skills.diagnostics + prompts.diagnostics)
+            } catch (e: Throwable) {
+                directory.close()
+                throw e
+            }
+        }
+    }
+}

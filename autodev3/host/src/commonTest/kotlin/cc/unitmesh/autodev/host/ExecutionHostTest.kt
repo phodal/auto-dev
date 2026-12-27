@@ -1,0 +1,133 @@
+package cc.unitmesh.autodev.host
+
+import cc.unitmesh.autodev.agent.*
+import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.session.SessionManager
+import kotlinx.coroutines.*
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.*
+import kotlin.test.*
+
+class ExecutionHostTest {
+    private val model = Model("fixture", "local", "test")
+    private val binding = ExecutionBinding("owner", "session", "laptop", "/workspace")
+    private val session = SessionManager.inMemory(binding.workspace, binding.sessionId)
+    private val allow = Authorizer { Permission.Allow }
+
+    private fun answer(text: String) = Message.assistant(model, listOf(textBlock(text)))
+    private fun op(target: String) = ToolCall("call-1", "change", buildJsonObject { put("target", target) })
+    private fun change(execute: suspend (JsonObject) -> ToolResult) = AgentTool(
+        ToolDeclaration("change", "write", Json.parseToJsonElement(
+            """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+        ).jsonObject),
+        ExecutionMode.SEQUENTIAL
+    ) { _, args, _, _ -> execute(args) }
+
+    @Test fun authorizationSeesFinalArgumentsAndDenialDoesNotCreateAnIntent() = runTest {
+        var executed = false
+        val seen = mutableListOf<Operation>()
+        val script = ArrayDeque(listOf(
+            Message.assistant(model, listOf(op("safe").fields), StopReason.TOOL_USE), answer("done")
+        ))
+        val host = ExecutionHost(
+            binding, session, model, ModelStream { _, _ -> script.removeFirst() },
+            listOf(Registration(change { executed = true; ToolResult.text("bad") }, Effect.WRITE, "1")),
+            Authorizer { seen.add(it); Permission.Deny("denied by host") },
+            hooks = ToolHooks(before = { BeforeTool(arguments = op("changed").arguments) })
+        )
+        val run = host.prompt("please change")
+        val operation = seen.single()
+        assertEquals("changed", operation.arguments.string("target"))
+        assertEquals(binding, operation.binding)
+        assertEquals(run.attempt.id, operation.key.attemptId)
+        assertFalse(executed)
+        assertEquals(Receipt.Missing, host.receipts.lookup(operation))
+        val result = run.messages.single { it.role == "toolResult" }
+        assertEquals("denied by host", result.text)
+        assertEquals(JsonPrimitive(true), result.fields["isError"])
+    }
+
+    @Test fun repeatedIntentReturnsResultAndRebindingFailsClosed() = runTest {
+        var executions = 0
+        val registration = Registration(change { executions++; ToolResult.text("ok") }, Effect.WRITE, "v1")
+        val store = MemoryReceiptStore()
+        val first = registration.bind(binding, allow, store) { "same-attempt" }
+        val call = op("same-path")
+        suspend fun invoke(tool: AgentTool, input: ToolCall = call) = runToolCall(
+            input, Message.assistant(model, listOf(input.fields)), AgentContext(tools = listOf(tool))
+        )
+        assertEquals("ok", invoke(first).message().text)
+        assertEquals("ok", invoke(first).message().text)
+        assertTrue(invoke(first, op("other-path")).isError)
+        val other = registration.bind(binding.copy(target = "different"), allow, store) { "same-attempt" }
+        assertTrue(invoke(other).isError)
+        val differentUser = registration.bind(binding.copy(principal = "someone"), allow, store) { "same-attempt" }
+        assertTrue(invoke(differentUser).isError)
+        assertEquals(1, executions)
+    }
+
+    @Test fun lostWriteAcknowledgementRequiresReconciliation() = runTest {
+        var runs = 0
+        val effect = change { runs++; error("Lost connection") }
+        val tool = Registration(effect, Effect.WRITE, "1").bind(binding, allow, MemoryReceiptStore()) { "attempt" }
+        val call = op("a")
+        val assistant = Message.assistant(model, listOf(call.fields))
+        val ctx = AgentContext(tools = listOf(tool))
+        assertContains(runToolCall(call, assistant, ctx).message().text, "Lost connection")
+        assertContains(runToolCall(call, assistant, ctx).message().text, "outcome unknown")
+        assertEquals(1, runs)
+    }
+
+    @Test fun sendNowWaitsForTheObservedRunAndRejectsStaleControls() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val exiting = CompletableDeferred<Unit>()
+        val canExit = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val accepted = CompletableDeferred<Unit>()
+        var requests = 0
+        val host = ExecutionHost(binding, session, model, ModelStream { request, _ ->
+            if (++requests == 1) {
+                started.complete(Unit)
+                request.signal.awaitAbort()
+                Message.assistant(model, emptyList(), StopReason.ABORTED)
+            } else {
+                secondStarted.complete(Unit)
+                accepted.await()
+                answer("second run")
+            }
+        }, emptyList(), allow)
+        host.subscribe { event, signal ->
+            if (event is AgentEvent.AgentEnd && signal.aborted) {
+                exiting.complete(Unit)
+                canExit.await()
+            }
+        }
+        val first = async { host.prompt("first") }
+        started.await()
+        val observed = assertNotNull(host.attempts.value)
+        assertFailsWith<IllegalArgumentException> { host.sendNow(observed, "unconfirmed", false) }
+        assertFalse(host.stop(observed.copy(id = "stale")))
+        assertFalse(host.steer(observed.copy(id = "stale"), "wrong run"))
+        val next = async { host.sendNow(observed, "next", true) }
+        exiting.await()
+        assertFalse(secondStarted.isCompleted)
+        assertFailsWith<IllegalStateException> { host.prompt("overtake") }
+        canExit.complete(Unit)
+        secondStarted.await()
+        assertTrue(first.await().aborted)
+        assertNotEquals(observed, host.attempts.value)
+        assertFalse(host.stop(observed))
+        assertFalse(host.followUp(observed, "stale follow-up"))
+        accepted.complete(Unit)
+        assertEquals("second run", next.await().messages.last().text)
+        assertNull(host.attempts.value)
+        assertEquals(2, requests)
+    }
+
+    @Test fun cannotOpenASessionWithADifferentWorkspace() {
+        assertFailsWith<IllegalArgumentException> {
+            ExecutionHost(binding.copy(workspace = "/other"), session, model,
+                ModelStream { _, _ -> error("Unexpected request") }, emptyList(), allow)
+        }
+    }
+}

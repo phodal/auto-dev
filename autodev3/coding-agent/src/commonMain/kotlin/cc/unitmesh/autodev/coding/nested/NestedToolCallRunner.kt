@@ -1,0 +1,99 @@
+package cc.unitmesh.autodev.coding.nested
+
+import cc.unitmesh.autodev.agent.*
+import cc.unitmesh.autodev.agent.runToolCall as runAgentToolCall
+import cc.unitmesh.autodev.ai.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.*
+
+interface NestedToolCallHost {
+    fun isSequential(name: String): Boolean
+    suspend fun runToolCall(call: ToolCall, parentToolCallId: String, signal: AbortSignal, update: ToolUpdate): ToolOutcome
+    suspend fun emit(parentToolCallId: String, event: AgentEvent)
+}
+
+/** Callable tools may differ from those exposed to the model in the current context. */
+class AgentNestedToolCallHost(
+    private val context: () -> AgentContext,
+    private val getTools: (() -> List<AgentTool>)? = null,
+    private val sequential: () -> Boolean = { false },
+    private val hooks: (parentToolCallId: String) -> ToolHooks = { ToolHooks() },
+    private val onEvent: suspend (parentToolCallId: String, event: AgentEvent) -> Unit = { _, _ -> }
+) : NestedToolCallHost {
+    override fun isSequential(name: String) = sequential() ||
+        (getTools?.invoke() ?: context().tools).firstOrNull { it.name == name }?.executionMode == ExecutionMode.SEQUENTIAL
+
+    override suspend fun runToolCall(
+        call: ToolCall, parentToolCallId: String, signal: AbortSignal, update: ToolUpdate
+    ): ToolOutcome {
+        val current = context()
+        val assistant = current.messages.lastOrNull { it.role == "assistant" }
+            ?: return ToolOutcome(call, ToolResult.text("No assistant message issued this call"), isError = true)
+        val tools = getTools?.invoke() ?: current.tools
+        return runAgentToolCall(call, assistant, current, tools, hooks(parentToolCallId), signal, update)
+    }
+
+    override suspend fun emit(parentToolCallId: String, event: AgentEvent) = onEvent(parentToolCallId, event)
+}
+
+class NestedToolCallRunner(private val host: NestedToolCallHost) {
+    private class Scope(val recorder: NestedCallRecorder = NestedCallRecorder(), val holdsQueue: Boolean = false) {
+        val nextId = MutableStateFlow(1)
+    }
+
+    private val scopes = MutableStateFlow(emptyMap<String, Scope>())
+    private val queue = Mutex()
+
+    suspend fun execute(
+        callerId: String,
+        name: String,
+        args: JsonElement = JsonObject(emptyMap()),
+        signal: AbortSignal = AbortSignal(),
+        onUpdate: ToolUpdate = {}
+    ): ToolOutcome {
+        val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope()) }.getValue(callerId)
+        val id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
+        val call = ToolCall(buildJsonObject {
+            put("type", "toolCall")
+            put("id", id)
+            put("name", name)
+            put("arguments", if (args == JsonNull) JsonObject(emptyMap()) else args)
+        })
+        val record = scope.recorder.start(call)
+        host.emit(callerId, AgentEvent.ToolStart(call))
+
+        // A descendant of a sequential call already runs inside the parent's queue slot.
+        val exclusive = !scope.holdsQueue && host.isSequential(name)
+        if (exclusive) queue.lock()
+        val outcome = try {
+            scopes.update { it + (id to Scope(scope.recorder, scope.holdsQueue || exclusive)) }
+            host.runToolCall(call, callerId, signal) { partial ->
+                onUpdate(partial)
+                host.emit(callerId, AgentEvent.ToolUpdate(call, partial))
+            }
+        } finally {
+            scopes.update { it - id }
+            if (exclusive) queue.unlock()
+        }
+
+        val error = if (!outcome.isError) "" else outcome.result.fields.objects("content")
+            .filter { it.string("type") == "text" }.joinToString("\n") { it.string("text").orEmpty() }
+        scope.recorder.finish(record, outcome.isError, error)
+        (outcome.result.fields["usage"] as? JsonObject)?.let(scope.recorder::addUsage)
+        host.emit(callerId, AgentEvent.ToolEnd(outcome))
+        return outcome
+    }
+
+    fun takeRecord(toolCallId: String): NestedCallSummary? {
+        val recorder = scopes.getAndUpdate { it - toolCallId }[toolCallId]?.recorder ?: return null
+        return NestedCallSummary(recorder.snapshot(), recorder.totalUsage)
+    }
+
+    fun clear() {
+        scopes.value = emptyMap()
+    }
+}
