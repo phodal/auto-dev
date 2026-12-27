@@ -53,4 +53,8 @@ subprojects {
             }
         }
     }
+    // KGP stages both modes in the same package. Copy development output before staging production.
+    tasks.matching { it.name == "jsProductionLibraryCompileSync" }.configureEach {
+        mustRunAfter("jsNodeDevelopmentLibraryDistribution", "jsBrowserDevelopmentLibraryDistribution")
+    }
 }
