@@ -43,13 +43,16 @@ private fun ContextUsageEstimate.export(): dynamic = json(
 @JsExport fun jsEstimateContextTokens(messages: dynamic): dynamic = estimateContextTokens(records(messages)).export()
 
 @JsExport
-fun jsEstimateProjectedContextTokens(projection: dynamic, branchEntries: dynamic): dynamic {
+fun jsEstimateProjectedContextTokens(projection: dynamic, branchEntries: dynamic): dynamic =
+    estimateProjectedContextTokens(readProjection(projection), records(branchEntries)).export()
+
+internal fun readProjection(projection: dynamic): SessionProjection {
     val sources = List(projection.entries.length as Int) {
         val entry = projection.entries[it]
         ProjectedSessionEntry(decode(entry.sourceEntry), records(entry.messages))
     }
     val context = SessionContext(records(projection.messages), projection.thinkingLevel as? String ?: "off", null)
-    return estimateProjectedContextTokens(SessionProjection(sources, context), records(branchEntries)).export()
+    return SessionProjection(sources, context)
 }
 
 @JsExport fun jsShouldCompact(tokens: Int, window: Int, options: dynamic = undefined) =

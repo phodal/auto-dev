@@ -17,8 +17,21 @@ internal fun checkAbort(signal: dynamic) {
     check(signal?.aborted != true) { "Operation aborted" }
 }
 
+internal suspend fun awaitSignal(signal: dynamic, value: dynamic): dynamic {
+    checkAbort(signal)
+    val result = awaitNode(value)
+    checkAbort(signal)
+    return result
+}
+
+internal fun incomingLength(buffer: dynamic): Int {
+    val size = buffer?.byteLength ?: buffer?.length
+    check(size is Number) { "Expected a byte buffer" }
+    return size.toInt()
+}
+
 // Register reservations synchronously, before the first asynchronous filesystem probe.
-private fun request(block: suspend () -> dynamic): Promise<dynamic> =
+internal fun request(block: suspend () -> dynamic): Promise<dynamic> =
     CoroutineScope(Dispatchers.Unconfined).promise(start = CoroutineStart.UNDISPATCHED) {
         try {
             block()
@@ -45,6 +58,7 @@ private fun NodeFiles.queued(names: Array<String>, action: dynamic) = request {
 private fun NodeFiles.factory(name: String, description: String, schema: JsonObject): (String, dynamic) -> dynamic =
     { cwd, options ->
         val ops = options?.operations
+        val autoResize = options?.autoResizeImages != false
         val workspace = Workspace(this, cwd, ops, remoteRead = name == "read" && ops != null)
         val execute = { _: dynamic, input: dynamic, signal: dynamic, _: dynamic, context: dynamic ->
             request {
@@ -60,7 +74,7 @@ private fun NodeFiles.factory(name: String, description: String, schema: JsonObj
                 }
                 val path = requireNotNull(args?.path as? String) { "Expected string 'path'" }
                 val files = workspace.candidates(path, context, write = name == "write")
-                if (name == "read") workspace.read(files, args, signal)
+                if (name == "read") workspace.read(files, args, signal, context, autoResize)
                 else queue.withPaths(files.map { key(it.bound) }) {
                     checkAbort(signal)
                     if (name == "edit") workspace.edit(files, args, signal) else workspace.write(files, args, signal)
@@ -76,7 +90,7 @@ private fun NodeFiles.factory(name: String, description: String, schema: JsonObj
             "execute" to execute
         )
         if (name == "edit") tool.prepareArguments = { input: dynamic -> jsPrepareEditArguments(input) }
-        if (name == "read") tool.outputSchema = json("type" to "string")
+        if (name == "read") tool.outputSchema = JSON.parse<dynamic>(readOutputSchema().toString())
         tool
     }
 

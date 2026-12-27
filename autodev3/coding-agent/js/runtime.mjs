@@ -1,9 +1,16 @@
 import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, parse, resolve } from "node:path";
-import { JsAgentSessionRuntime, jsInitializeSelection } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import {
+  JsAgentSessionRuntime, JsModelRuntime, jsApplyProviderRegistrations, jsInitializeSelection,
+} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 import { createAgentSession, SessionManager } from "./index.mjs";
 import { findInitialModel } from "./model-resolver.mjs";
+import { getBranchSelection } from "./virtual-models.mjs";
 import { pathsEqual, resolvePath } from "./paths.mjs";
+export {
+  JsCacheWarmer as CacheWarmer, jsFormatCacheWarmingStatus as formatCacheWarmingStatus,
+  jsFormatCacheWarmingUsage as formatCacheWarmingUsage,
+} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 
 export class SessionImportFileNotFoundError extends Error {
   constructor(filePath) {
@@ -75,22 +82,56 @@ export async function createAgentSessionRuntime(factory, options) {
   return new AgentSessionRuntime(session, services, factory, diagnostics, modelFallbackMessage);
 }
 
-// The default Node host uses explicit capabilities only. The caller owns provider and loader creation.
-export async function createAgentSessionServices({ cwd, agentDir, modelRuntime, settingsManager, resourceLoader }) {
-  return { cwd: resolvePath(cwd), agentDir: agentDir && resolvePath(agentDir), modelRuntime, settingsManager,
-    resourceLoader, diagnostics: [] };
+// Thin host adapter. Kotlin owns injection, diagnostics, cwd binding and cleanup.
+export async function createAgentSessionServices(options = {}) {
+  const compiled = await import("../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
+  if (typeof compiled.jsCreateAgentSessionServices !== "function") {
+    throw new Error("Compiled Kotlin jsCreateAgentSessionServices is required");
+  }
+  if (typeof compiled.JsSessionResourceLoader !== "function") {
+    throw new Error("Compiled Kotlin JsSessionResourceLoader is required");
+  }
+  if (typeof compiled.jsLoadSkills !== "function" || typeof compiled.jsLoadPromptTemplates !== "function") {
+    throw new Error("Compiled Kotlin resource loaders are required");
+  }
+  const [{ ModelRuntime }, settings, extensions, resources] = await Promise.all([
+    import("./model-runtime.mjs"),
+    import("./settings.mjs"),
+    import("./extensions.mjs"),
+    import("./resources.mjs"),
+  ]);
+  return compiled.jsCreateAgentSessionServices(options, {
+    resolvePath,
+    createModelRuntime: createOptions => ModelRuntime.create(createOptions),
+    createSettingsManager: (cwd, agentDir) =>
+      settings.SettingsManager.create(cwd, agentDir, { projectDirName: ".pi" }),
+    createMemorySettings: initial => settings.SettingsManager.inMemory(initial ?? {}),
+    loadSkills: request => resources.loadSkills({ ...request, homeDir: request.agentDir }),
+    loadPromptTemplates: request => resources.loadPromptTemplates({ ...request, homeDir: request.agentDir }),
+    createResourceLoader: loaderOptions => extensions.createExtensionResourceLoader(loaderOptions),
+  });
 }
 
 export async function sessionModelOptions(options, manager) {
-  const { modelRuntime: runtime, settingsManager: settings } = options;
-  if (options.agent || (!options.model && !runtime)) return options;
+  if (options.agent) return options;
+  const { modelRuntime, settingsManager: settings } = options;
+  const pending = !options.model && options.resourceLoader?.getExtensions?.()?.runtime;
+  const localModels = !modelRuntime && (pending?.pendingProviderRegistrations?.length ||
+    pending?.pendingNativeProviderRegistrations?.length || pending?.pendingVirtualModelRegistrations?.length)
+    ? new JsModelRuntime({ streamFn: options.streamFn }) : undefined;
+  const runtime = modelRuntime ?? localModels;
+  if (!options.model && !runtime) return options;
+  if (pending && typeof jsApplyProviderRegistrations !== "function") {
+    throw new Error("Compiled Kotlin jsApplyProviderRegistrations is required");
+  }
+  const registrationErrors = pending ? jsApplyProviderRegistrations(runtime, pending) : [];
   let { model, modelFallbackMessage } = options;
   if (!model && runtime) {
     const history = manager.buildSessionContext();
     const isContinuing = history.messages.length > 0;
     const selected = await findInitialModel({
       modelRuntime: runtime, scopedModels: [], isContinuing,
-      sessionModel: isContinuing ? history.model : undefined,
+      sessionModel: isContinuing ? getBranchSelection(manager.getBranch(), (p, id) => runtime.getModel(p, id)) : undefined,
       defaultProvider: settings?.getDefaultProvider?.(), defaultModelId: settings?.getDefaultModel?.(),
     });
     model = selected.model;
@@ -98,12 +139,11 @@ export async function sessionModelOptions(options, manager) {
   }
   const thinkingLevel = jsInitializeSelection(manager, model, options.thinkingLevel,
     model && settings?.getModelThinkingLevel?.(model.provider, model.id), settings?.getDefaultThinkingLevel?.());
-  return { ...options, model, thinkingLevel, modelFallbackMessage,
-    streamFn: options.streamFn ?? runtime?.streamSimple?.bind(runtime) };
+  return { ...options, model, thinkingLevel, modelFallbackMessage, localModels, registrationErrors,
+    customStream: options.streamFn != null, streamFn: options.streamFn ?? modelRuntime?.streamSimple?.bind(modelRuntime) };
 }
 
 export async function createAgentSessionFromServices({ services, ...options }) {
   const sessionManager = options.sessionManager ?? SessionManager.inMemory(services.cwd);
-  const config = await sessionModelOptions({ ...options, ...services, sessionManager }, sessionManager);
-  return { ...await createAgentSession(config), modelFallbackMessage: config.modelFallbackMessage };
+  return createAgentSession({ ...options, ...services, sessionManager });
 }

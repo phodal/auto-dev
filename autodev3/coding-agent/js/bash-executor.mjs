@@ -1,7 +1,7 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, constants } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JsManualBash } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
@@ -44,7 +44,7 @@ async function exec(operations, command, cwd, signal, emit) {
 
 // Only the trusted-local session host should construct this capability.
 export function createSessionBash(cwd, onEvent, record) {
-  const host = { fs, path, spawn, homedir, fileURLToPath, process, exec, openLog, trustedShell: true };
+  const host = { fs, path, spawn, spawnSync, signals: constants.signals, homedir, fileURLToPath, process, exec, openLog, trustedShell: true };
   return new JsManualBash(host, cwd, onEvent, record);
 }
 

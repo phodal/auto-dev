@@ -13,7 +13,6 @@ internal class NodeBash(private val call: NodeCall) : ProcessOperations {
     ): Int? {
         suspend fun execute(): Int? {
             val options = call.options
-            val shell = options?.shellPath as? String ?: "/bin/bash"
             val local = call.ops == null
             require(!local || options?.trustedShell == true) { "Local bash requires trustedShell: true" }
             val workspace = call.workspace
@@ -28,11 +27,21 @@ internal class NodeBash(private val call: NodeCall) : ProcessOperations {
             }
             if (!local) return custom(spec, timeoutSeconds, emit)
 
-            val args = arrayOf("--noprofile", "--norc", "-c", "trap 'wait' EXIT\n" + spec.command)
-            return call.runChild(context, shell, args, spec.cwd, spec.env) { text, _ ->
+            val resolver = options?.getShellConfig
+            val launch = readShellConfig(if (jsTypeOf(resolver) == "function") {
+                resolver(options?.shellPath ?: undefined)
+            } else lookupShellConfig(call.host, options?.shellPath as? String))
+            val transport = launch.transport
+            val commandText = spec.command as String
+            val args = if (transport == "argv") launch.args + commandText else launch.args
+            val env = if (transport == "env") copyEnv(spec.env) else spec.env
+            if (transport == "env") env[SHELL_COMMAND_ENV_VAR] = commandText
+            val stdin = if (transport == "stdin") commandText else null
+            val code = call.runChild(context, launch.shell, args, spec.cwd, env, stdin, idleAfterExit = true) { text, _ ->
                 emit(text)
                 true
             }
+            return code ?: 1
         }
         if (timeoutSeconds == null) return execute()
         val result = withTimeoutOrNull(ceil(timeoutSeconds * 1000).toLong()) {
