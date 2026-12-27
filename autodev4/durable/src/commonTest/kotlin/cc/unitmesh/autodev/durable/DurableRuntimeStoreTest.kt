@@ -41,4 +41,44 @@ class DurableRuntimeStoreTest {
             assertNull(store.findSubmission("sess1", "missing"))
         }
     }
+
+    @Test fun cancelTreeLeavesBackgroundTasksRunning() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = store.acquire("sess1", "writer")
+            store.bind(
+                lease,
+                DurableBinding("owner", "sess1", "local", "/workspace"),
+                buildJsonObject {
+                    put("type", "session")
+                    put("id", "sess1")
+                },
+            )
+            store.commit(lease) {
+                putTask(
+                    TaskRecord(
+                        "turn-1", "sess1", TaskKind.EXTENSION, replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("attempt", "turn-1") }, status = TaskStatus.RUNNING,
+                    )
+                )
+                putTask(
+                    TaskRecord(
+                        "tool-1", "sess1", TaskKind.TOOL_CALL, ownerTaskId = "turn-1",
+                        replay = ReplayPolicy.AT_MOST_ONCE,
+                        checkpoint = buildJsonObject { put("call", "c1") }, status = TaskStatus.RUNNING,
+                    )
+                )
+                putTask(
+                    TaskRecord(
+                        "compact-sess1", "sess1", TaskKind.COMPACTION, background = true,
+                        replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("background", true) }, status = TaskStatus.RUNNING,
+                    )
+                )
+            }
+            StoreTaskRunner(store).cancelTree(lease, "turn-1")
+            val remaining = store.unfinishedTasks("sess1")
+            assertEquals(listOf("compact-sess1"), remaining.map { it.id })
+            assertEquals(TaskStatus.RUNNING, remaining.single().status)
+        }
+    }
 }

@@ -66,6 +66,34 @@ class DurableRecoveryTest {
         store.close()
     }
 
+    @Test fun resumeReplaysAReadToolAfterAMidToolCrash() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("read").fields)
+        val call = cc.unitmesh.autodev.ai.ToolCall("call-1", "lookup", buildJsonObject { put("target", "note") })
+        manager.appendMessage(
+            Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields
+        )
+        var reads = 0
+        val tool = AgentTool(
+            ToolDeclaration("lookup", "read", Json.parseToJsonElement(
+                """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            ) as kotlinx.serialization.json.JsonObject)
+        ) { _, _, _, _ -> reads++; ToolResult.text("found") }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+            listOf(Registration(tool, Effect.READ, "1")), allow,
+            durable = DurableRuntime(store, lease),
+        )
+        val run = host.resume()
+        assertEquals(1, reads)
+        assertEquals("recovered", run.messages.last().text)
+        host.close()
+        store.close()
+    }
+
     @Test fun resumeContinuesATruncatedAssistantTurn() = runTest {
         val store = MemoryDurableStore { 1_000 }
         val lease = store.acquire(binding.sessionId, "writer")
@@ -129,6 +157,40 @@ class DurableRecoveryTest {
             entry["type"].toString().contains("message") && entry.toString().contains("assistant")
         }["id"].toString().trim('"')
         assertTrue(store.getMemo(binding.sessionId, MemoKey(assistantId, "turn_end")) != null)
+        host.close()
+        store.close()
+    }
+
+    @Test fun authorizationMemoIsReusedWhenAReadToolIsReplayed() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("read").fields)
+        val call = cc.unitmesh.autodev.ai.ToolCall("call-1", "lookup", buildJsonObject { put("target", "note") })
+        manager.appendMessage(
+            Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields
+        )
+        store.commit(lease) {
+            putMemo(MemoKey("call-1", "authorize"), buildJsonObject { put("allow", true) })
+        }
+        var reads = 0
+        var authorizations = 0
+        val tool = AgentTool(
+            ToolDeclaration("lookup", "read", Json.parseToJsonElement(
+                """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            ) as kotlinx.serialization.json.JsonObject)
+        ) { _, _, _, _ -> reads++; ToolResult.text("found") }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+            listOf(Registration(tool, Effect.READ, "1")),
+            Authorizer { authorizations++; Permission.Deny("should reuse memo") },
+            durable = DurableRuntime(store, lease),
+        )
+        val run = host.resume()
+        assertEquals(1, reads)
+        assertEquals(0, authorizations)
+        assertEquals("recovered", run.messages.last().text)
         host.close()
         store.close()
     }

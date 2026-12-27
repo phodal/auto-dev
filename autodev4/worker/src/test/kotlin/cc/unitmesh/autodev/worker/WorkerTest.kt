@@ -3,8 +3,11 @@ package cc.unitmesh.autodev.worker
 import cc.unitmesh.autodev.agent.AgentTool
 import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.ai.AbortSignal
+import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.ToolCall
 import cc.unitmesh.autodev.ai.ToolDeclaration
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.coding.session.SessionManager
@@ -48,17 +51,29 @@ class WorkerTest {
         assertEquals("from-worker", text)
 
         var authorized = 0
+        val model = Model("fixture", "local", "test")
         val host = ExecutionHost(
             ExecutionBinding("owner", "session", "remote-sandbox", root.toString()),
             SessionManager.inMemory(root.toString(), "session"),
-            Model("fixture", "local", "test"),
-            ModelStream { _, _ -> cc.unitmesh.autodev.ai.Message.assistant(Model("fixture", "local", "test"), listOf(textBlock("ok"))) },
+            model,
+            ModelStream { request, _ ->
+                if (request.messages.last().role == "toolResult") {
+                    Message.assistant(model, listOf(textBlock("from-worker")))
+                } else {
+                    Message.assistant(
+                        model,
+                        listOf(ToolCall("call-1", "read", buildJsonObject { put("path", "note.txt") }).fields),
+                        StopReason.TOOL_USE,
+                    )
+                }
+            },
             toolsFrom(env, setOf(Effect.READ)),
             Authorizer { authorized++; Permission.Allow },
         )
-        host.prompt("read")
+        val run = host.prompt("read")
         host.close()
-        assertTrue(authorized >= 0)
+        assertTrue(authorized > 0)
+        assertEquals("from-worker", run.messages.last().text)
     }
 
     @Test fun offlineWorkerFailsExplicitly() = runTest {

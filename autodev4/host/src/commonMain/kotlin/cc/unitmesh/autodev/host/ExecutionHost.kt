@@ -114,7 +114,7 @@ class ExecutionHost(
     private val fixedTools = registrations.map { registration ->
         persistTool(
             registration,
-            registration.bind(binding, authorizer, receipts) {
+            registration.bind(binding, this.authorizer, receipts) {
                 if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
             },
         )
@@ -252,7 +252,7 @@ class ExecutionHost(
         session.setTools(fixedTools + next.tools.map { registration ->
             persistTool(
                 registration,
-                registration.bind(binding, authorizer, receipts) {
+                registration.bind(binding, this.authorizer, receipts) {
                     check(installed.value.token === token) { "Plugin no longer active" }
                     if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
                 },
@@ -338,11 +338,12 @@ class ExecutionHost(
             if (call.id in answered) continue
             val stored = receipts.lastOrNull { it.callId == call.id }
             val registration = registrations.firstOrNull { it.tool.name == call.name }
+            val bound = fixedTools.firstOrNull { it.name == call.name }
             val result = when {
                 stored?.result != null -> ToolResult(stored.result!!)
                 stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
                 registration?.effect == Effect.READ -> try {
-                    registration.tool.execute(call.id, call.arguments, AbortSignal()) { }
+                    (bound ?: registration.tool).execute(call.id, call.arguments, AbortSignal()) { }
                 } catch (failure: Exception) {
                     ToolResult.text(failure.message ?: "Read tool replay failed")
                 }

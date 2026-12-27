@@ -170,7 +170,7 @@ node autodev4/conformance/run.mjs --no-build
 
 These suites use fixtures or local fakes. Passing them does not mean a live model, a physical device, or a JetBrains client has been accepted.
 
-Existing GitHub workflows still target the older `mpp-*` project. The `autodev4/` build runs independently.
+The AutoDev 4 GitHub workflow runs this directory's Gradle tests, including the durable, gateway, and worker modules. Older `mpp-*` workflows remain separate.
 
 ## Acceptance
 
