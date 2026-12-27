@@ -138,7 +138,8 @@ function clipUtf8Bytes(text, maxBytes) {
   let end = 0;
   for (let index = 0; index < text.length; ) {
     const code = text.charCodeAt(index);
-    const width = code >= 0xd800 && code <= 0xdbff && index + 1 < text.length ? 2 : 1;
+    const nextCode = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+    const width = code >= 0xd800 && code <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff ? 2 : 1;
     const next = text.slice(index, index + width);
     const size = utf8ByteLength(next);
     if (used + size > maxBytes) break;
@@ -149,9 +150,11 @@ function clipUtf8Bytes(text, maxBytes) {
   return text.slice(0, end);
 }
 
-function physicalLineCount(text) {
-  if (!text) return 0;
-  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+function streamedLineCount(text) {
+  // Empty messages still occupy one joined output line. A trailing newline
+  // also consumes a line so later messages cannot exceed the budget.
+  if (!text) return 1;
+  return text.split("\n").length;
 }
 
 function takeLinePrefix(text, maxLines) {
@@ -326,7 +329,7 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
       let clipped = text;
       let truncatedBy = null;
       const remainingLines = MAX_OUTPUT_LINES - emittedLines;
-      if (physicalLineCount(clipped) > remainingLines) {
+      if (streamedLineCount(clipped) > remainingLines) {
         clipped = takeLinePrefix(clipped, remainingLines);
         truncatedBy = "lines";
       }
@@ -341,7 +344,7 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
         break;
       }
       emittedBytes += utf8ByteLength(clipped) + 1;
-      emittedLines += physicalLineCount(clipped);
+      emittedLines += streamedLineCount(clipped);
       post({ type: "output", text: clipped });
       if (truncatedBy || clipped.length < text.length) markOutputTruncated(truncatedBy || "bytes");
       break;

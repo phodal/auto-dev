@@ -55,6 +55,7 @@ class QuickJsCodeModeEngine(
         val writes = Mutex()
         val output = BoundedOutput()
         val timedOut = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
         try {
             coroutineScope {
                 val abortWatch = launch {
@@ -77,21 +78,21 @@ class QuickJsCodeModeEngine(
                 }
                 try {
                     val finished = try {
-                        pump(reader, writer, writes, request, host, signal, output, timedOut)
+                        pump(reader, writer, writes, request, host, signal, output, timedOut, completed)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
                         classifiedStop(signal, timedOut, output, pid) ?: throw failure
                     }
                     when {
-                        signal.aborted -> CodeModeResult(
+                        signal.aborted && !completed.get() -> CodeModeResult(
                             false, output.snapshot(),
                             error = CodeModeError("aborted", "Code Mode execution aborted"),
                             pid = pid,
                             truncated = output.truncated || finished.truncated,
                             truncatedBy = output.truncatedBy ?: finished.truncatedBy
                         )
-                        timedOut.get() -> CodeModeResult(
+                        timedOut.get() && !completed.get() -> CodeModeResult(
                             false, output.snapshot(),
                             error = CodeModeError("timeout", "Code Mode execution timed out"),
                             pid = pid,
@@ -124,7 +125,8 @@ class QuickJsCodeModeEngine(
         host: CodeModeGuestHost,
         signal: AbortSignal,
         output: BoundedOutput,
-        timedOut: AtomicBoolean
+        timedOut: AtomicBoolean,
+        completed: AtomicBoolean
     ): CodeModeResult = coroutineScope {
         val calls = mutableListOf<Job>()
         try {
@@ -234,6 +236,7 @@ class QuickJsCodeModeEngine(
                         val payload = message.string("payload").orEmpty()
                         val truncated = output.truncated || message["truncated"] == JsonPrimitive(true)
                         val truncatedBy = output.truncatedBy ?: message.string("truncatedBy")
+                        completed.set(true)
                         return@coroutineScope if (ok) {
                             val value = payload.takeIf { it.isNotEmpty() }?.let { text ->
                                 runCatching { Json.parseToJsonElement(text) }.getOrElse { JsonPrimitive(text) }
@@ -300,7 +303,7 @@ internal class BoundedOutput(
             return
         }
         var candidate = text
-        if (physicalLineCount(candidate) > remainingLines) {
+        if (streamedLineCount(candidate) > remainingLines) {
             candidate = takeLinePrefix(candidate, remainingLines)
             markTruncated("lines")
         }
@@ -314,7 +317,7 @@ internal class BoundedOutput(
             if (candidate.isNotEmpty() || text.isEmpty()) {
                 items.add(candidate)
                 bytes += size + 1
-                lines += physicalLineCount(candidate)
+                lines += streamedLineCount(candidate)
             }
             return
         }
@@ -322,7 +325,7 @@ internal class BoundedOutput(
         if (prefix.isNotEmpty()) {
             items.add(prefix)
             bytes += prefix.encodeToByteArray().size
-            lines += physicalLineCount(prefix)
+            lines += streamedLineCount(prefix)
         }
         markTruncated("bytes")
     }
@@ -335,9 +338,11 @@ internal class BoundedOutput(
     fun snapshot(): List<String> = items.toList()
 }
 
-internal fun physicalLineCount(text: String): Int {
-    if (text.isEmpty()) return 0
-    return text.count { it == '\n' } + if (text.endsWith('\n')) 0 else 1
+internal fun streamedLineCount(text: String): Int {
+    // Empty messages still occupy one joined output line. A trailing newline
+    // also consumes a line so later messages cannot exceed the budget.
+    if (text.isEmpty()) return 1
+    return text.count { it == '\n' } + 1
 }
 
 internal fun takeLinePrefix(text: String, maxLines: Int): String {

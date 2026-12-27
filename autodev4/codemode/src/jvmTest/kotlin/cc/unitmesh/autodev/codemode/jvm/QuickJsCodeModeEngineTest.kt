@@ -183,7 +183,7 @@ class QuickJsCodeModeEngineTest {
             host,
             AbortSignal()
         )
-        val lines = result.output.sumOf { physicalLineCount(it) }
+        val lines = result.output.sumOf { streamedLineCount(it) }
         assertTrue(lines <= 2000, "accumulated $lines lines")
         assertTrue(result.ok, result.error?.message)
         assertTrue(result.truncated)
@@ -377,6 +377,38 @@ class QuickJsCodeModeEngineTest {
         assertTrue(output.truncated)
         assertEquals("lines", output.truncatedBy)
         assertEquals(listOf("a\nb"), output.snapshot())
+    }
+
+    @Test fun boundedOutputCountsEmptyMessagesTowardTheLineLimit() {
+        val output = BoundedOutput(maxLines = 2, maxBytes = 1024)
+        output.add("")
+        output.add("")
+        output.add("end")
+        assertTrue(output.truncated)
+        assertEquals("lines", output.truncatedBy)
+        assertEquals(listOf("", ""), output.snapshot())
+    }
+
+    @Test fun streamingOutputCountsEmptyMessagesTowardTheLineLimit() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(
+                GuestLanguage.JAVASCRIPT,
+                "for (let i = 0; i < 3000; i++) text(''); text('end'); return 'done';",
+                emptyList()
+            ),
+            host,
+            AbortSignal()
+        )
+        val lines = result.output.sumOf { streamedLineCount(it) }
+        assertTrue(lines <= 2000, "accumulated $lines lines")
+        assertFalse(result.output.contains("end"))
+        assertTrue(result.ok, result.error?.message)
+        assertTrue(result.truncated)
+        assertEquals("lines", result.truncatedBy)
     }
 
     @Test fun recursiveCodemodeAndUnknownToolsAreRejectedThroughTheBroker() = runBlocking {
