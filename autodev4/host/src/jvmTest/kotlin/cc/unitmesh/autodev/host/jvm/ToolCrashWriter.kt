@@ -24,11 +24,15 @@ object ToolCrashWriter {
         val model = Model("fixture", "local", "test")
         val (store, session) = openSqliteSession(home, binding, createIfMissing = true, ttlMillis = 2_000)
         session.manager.appendMessage(Message.user("go").fields)
-        val tool = if (effect == "READ") "lookup" else "change"
+        val tool = when (effect) {
+            "READ" -> "lookup"
+            "PROCESS" -> "run"
+            else -> "change"
+        }
         val arguments = buildJsonObject { put("target", "note") }
         val call = ToolCall("call-1", tool, arguments)
         session.manager.appendMessage(Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields)
-        if (effect == "WRITE") {
+        if (effect == "WRITE" || effect == "PROCESS") {
             runBlocking {
                 store.commit(session.lease) {
                     putUnknownReceipt(

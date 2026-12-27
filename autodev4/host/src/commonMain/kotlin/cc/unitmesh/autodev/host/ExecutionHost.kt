@@ -124,6 +124,8 @@ class ExecutionHost(
     private var backgroundCompactJob: Deferred<CompactionResult?>? = null
     private val authorizer: Authorizer = memoizingAuthorizer(authorizer, durable)
     private val memoizedHooks: SessionHooks? = memoizingHooks(sessionHooks, durable)
+    private val activeReceipts: ReceiptStore =
+        if (durable != null && receipts is MemoryReceiptStore) StoreReceipts(durable, binding) else receipts
     private val approvedTargets = freezeModelTargets(model, modelTargets)
     private val virtualKey = approvedTargets.takeIf { it.isNotEmpty() }?.let { ModelKey(model.provider, model.id) }
     private val targetKeys = approvedTargets.map { ModelKey(it.model.provider, it.model.id) }
@@ -135,7 +137,7 @@ class ExecutionHost(
     private val fixedTools = registrations.map { registration ->
         persistTool(
             registration,
-            registration.bind(binding, this.authorizer, receipts) {
+            registration.bind(binding, this.authorizer, activeReceipts) {
                 if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
             },
         )
@@ -273,7 +275,7 @@ class ExecutionHost(
         session.setTools(fixedTools + next.tools.map { registration ->
             persistTool(
                 registration,
-                registration.bind(binding, this.authorizer, receipts) {
+                registration.bind(binding, this.authorizer, activeReceipts) {
                     check(installed.value.token === token) { "Plugin no longer active" }
                     if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
                 },

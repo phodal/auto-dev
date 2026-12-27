@@ -135,7 +135,7 @@ class SqliteSessionTest {
         }
     }
 
-    @Test fun killedProcessReplaysReadAndDoesNotRepeatWrite() = fixture { home, binding ->
+    @Test fun killedProcessReplaysReadAndDoesNotRepeatWriteOrProcess() = fixture { home, binding ->
         crashDuringTool(home, binding, "READ")
         var reads = 0
         resumeCrashedSession(home, binding, "lookup", Effect.READ) { reads++; ToolResult.text("found") }.also { (readsAfter, entries, text) ->
@@ -150,6 +150,15 @@ class SqliteSessionTest {
         var writes = 0
         resumeCrashedSession(home, writeBinding, "change", Effect.WRITE) { writes++; ToolResult.text("wrote") }.also { (_, entries, text) ->
             assertEquals(0, writes)
+            assertEquals("recovered", text)
+            assertTrue(entries.contains("interrupted") || entries.contains("unknown"))
+        }
+
+        val processBinding = binding.copy(sessionId = "125")
+        crashDuringTool(home, processBinding, "PROCESS")
+        var processes = 0
+        resumeCrashedSession(home, processBinding, "run", Effect.PROCESS) { processes++; ToolResult.text("ran") }.also { (_, entries, text) ->
+            assertEquals(0, processes)
             assertEquals("recovered", text)
             assertTrue(entries.contains("interrupted") || entries.contains("unknown"))
         }

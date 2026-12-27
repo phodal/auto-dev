@@ -12,12 +12,16 @@ import cc.unitmesh.autodev.ai.ToolDeclaration
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.tools.OperationContext
+import cc.unitmesh.autodev.durable.DurableBinding
+import cc.unitmesh.autodev.durable.MemoryDurableStore
 import cc.unitmesh.autodev.host.Authorizer
+import cc.unitmesh.autodev.host.DurableRuntime
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionHost
 import cc.unitmesh.autodev.host.Permission
 import cc.unitmesh.autodev.host.Registration
+import cc.unitmesh.autodev.host.STABLE_OPERATION_ATTEMPT
 import cc.unitmesh.autodev.host.jvm.toolsFrom
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.post
@@ -101,6 +105,71 @@ class WorkerTest {
         denied.close()
         assertEquals(1, deniedReads)
         assertTrue(deniedRun.messages.any { it.text.contains("no reads") || it.role == "toolResult" })
+    }
+
+    @Test fun remoteWriteGoesThroughHostReceipts() = testApplication {
+        val root = Files.createTempDirectory("worker-write")
+        application { worker(root) }
+        val env = RemoteExecutionEnv("remote-sandbox", "", client.config {
+            install(ContentNegotiation) {
+                json(Json { ignoreUnknownKeys = true })
+            }
+        })
+        val store = MemoryDurableStore { 1_000 }
+        val binding = ExecutionBinding("owner", "session", "remote-sandbox", root.toString())
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(root.toString(), binding.sessionId)
+        store.bind(
+            lease,
+            DurableBinding(binding.principal, binding.sessionId, binding.target, binding.workspace),
+            manager.header,
+        )
+        manager.attachJournal(
+            select = { leaf -> kotlinx.coroutines.runBlocking { store.commit(lease) { select(leaf) } } },
+            write = { entry ->
+                kotlinx.coroutines.runBlocking {
+                    store.commit(lease) {
+                        appendEntry(entry)
+                        select(entry["id"].toString().trim('"'))
+                    }
+                }
+            },
+        )
+        var authorized = 0
+        val model = Model("fixture", "local", "test")
+        val host = ExecutionHost(
+            binding, manager, model,
+            ModelStream { request, _ ->
+                if (request.messages.last().role == "toolResult") {
+                    Message.assistant(model, listOf(textBlock("wrote")))
+                } else {
+                    Message.assistant(
+                        model,
+                        listOf(
+                            ToolCall(
+                                "call-1", "write",
+                                buildJsonObject {
+                                    put("path", "note.txt")
+                                    put("content", "from-host")
+                                },
+                            ).fields,
+                        ),
+                        StopReason.TOOL_USE,
+                    )
+                }
+            },
+            toolsFrom(env, setOf(Effect.WRITE)),
+            Authorizer { authorized++; Permission.Allow },
+            durable = DurableRuntime(store, lease),
+        )
+        val run = host.prompt("write")
+        host.close()
+        assertTrue(authorized > 0)
+        assertEquals("wrote", run.messages.last().text)
+        assertEquals("from-host", Files.readString(root.resolve("note.txt")))
+        val receipt = store.lookupReceipt(binding.sessionId, STABLE_OPERATION_ATTEMPT, "call-1")
+        assertTrue(receipt?.result != null)
+        store.close()
     }
 
     @Test fun offlineWorkerFailsExplicitly() = runTest {

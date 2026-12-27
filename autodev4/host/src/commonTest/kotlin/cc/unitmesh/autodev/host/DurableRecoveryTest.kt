@@ -68,6 +68,42 @@ class DurableRecoveryTest {
         store.close()
     }
 
+    @Test fun resumeDoesNotRepeatAProcessToolAfterAMidToolCrash() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("run").fields)
+        val call = cc.unitmesh.autodev.ai.ToolCall("call-1", "run", buildJsonObject { put("target", "note") })
+        manager.appendMessage(
+            Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields
+        )
+        store.commit(lease) {
+            putUnknownReceipt(
+                cc.unitmesh.autodev.durable.DurableReceipt(
+                    STABLE_OPERATION_ATTEMPT, "call-1", "sig", buildJsonObject { put("tool", "run") }
+                )
+            )
+        }
+        var processes = 0
+        val tool = AgentTool(
+            ToolDeclaration("run", "process", Json.parseToJsonElement(
+                """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            ) as kotlinx.serialization.json.JsonObject)
+        ) { _, _, _, _ -> processes++; ToolResult.text("ran") }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+            listOf(Registration(tool, Effect.PROCESS, "1")), allow,
+            durable = DurableRuntime(store, lease),
+        )
+        val run = host.resume()
+        assertEquals(0, processes)
+        assertEquals("recovered", run.messages.last().text)
+        assertTrue(manager.getEntries().any { it.toString().contains("interrupted") })
+        host.close()
+        store.close()
+    }
+
     @Test fun resumeReplaysAReadToolAfterAMidToolCrash() = runTest {
         val store = MemoryDurableStore { 1_000 }
         val lease = store.acquire(binding.sessionId, "writer")
