@@ -8,7 +8,10 @@
 
 ```mermaid
 flowchart TD
-  UI["IDE / CLI / Compose / Web"] --> SDK["coding-agent · AgentSession"]
+  IDE["IDE / 编辑器"] -. ACP stdio .-> ACP["JVM ACP 适配器"]
+  ACP --> Host
+  UI["CLI / Compose / Web"] --> Host
+  SDK["coding-agent · AgentSession"]
   SDK --> Agent["agent · Agent / AgentLoop / runToolCall"]
   Agent --> AI["ai · Model / Transcript / Stream"]
   Agent --> Schema["schema · 参数校验和类型转换"]
@@ -41,7 +44,11 @@ flowchart TD
 3. 先处理完整助手消息。错误和中止直接结束。长度截断产生的调用全部返回错误，禁止执行残缺参数。工具先准备参数，校验后经过前置钩子，再执行并应用后置钩子。嵌套调用共用同一条校验和授权链。
 4. 默认并发，任一工具要求串行就串行处理整批。并发完成事件反映实际完成顺序，结果消息按原始调用顺序入历史。每个调用 ID 都需要结果，包含阻止、取消、抛错和找不到工具。
 5. `finishTurn` 在工具结果入历史后、`turn_end` 前运行。显式结束不消费待发送消息。工具反馈或插话优先触发自然续轮，正常准备结束时才取排队追问。显式继续最多额外触发一次上下文请求。
-6. `agent_end` 是最后的事件。所有异步订阅者结束后才进入空闲，防止会话尚未保存就开始下一次运行。
+6. `agent_end` 结束一次底层循环。会话层仍可能重试、压缩、响应扩展或消费新输入。JS 订阅者使用 `agent_settled`，宿主等待 `prompt` 返回。所有异步订阅者结束后才进入空闲，防止会话尚未保存就开始下一次运行。
+
+### 独立宿主与编辑器
+
+AutoDev 3 在没有 IDEA 的机器上也应完成同一任务。JVM 通过 ACP stdio 提供独立入口，协议类型只在 JVM 适配层出现。编辑器提供提示、展示结果、请求取消和回应单次授权。Host 固定磁盘工作区和执行策略，拒绝切换目录或转交 MCP 服务。IDEA MCP、PSI、Jewel 和 IntelliJ SDK 均不进入构建图。具体取舍见[编辑器解耦设计](IDE-INDEPENDENCE.md)。
 
 ### 从 AiWorkforce Platform 吸收的约束
 
@@ -57,4 +64,4 @@ flowchart TD
 
 先以 [agent 测试目录](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008/packages/agent/test) 为可枚举的第一批。建立原版基线，再将同一组测试的被测入口改为 Kotlin/JS 导出，校验测试文件哈希并阻止回落到上游实现。类型检查单独报告。继续向模型消息、会话树、压缩和文件工具扩展。测试中模拟的 provider 与真实模型、进程或设备分别计数。
 
-多端接入按同一条契约展开。先接 JVM 和 Node 的真实工作区，再接 IDE 编辑缓冲区与 Compose。Android/iOS 通过宿主授权的文件和进程能力，浏览器/Wasm 由工作区端口提供文件访问。宿主不支持命令执行时不注册 bash。旧版用户数据保持原样，导入与默认入口切换各自独立验收。
+多端接入按同一条契约展开。先接 JVM 和 Node 的真实工作区，编辑器通过 ACP 使用磁盘上已保存的文件。Compose 可直接使用 KMP 宿主。Android/iOS 通过宿主授权的文件和进程能力，浏览器/Wasm 由工作区端口提供文件访问。宿主不支持命令执行时不注册 bash。旧版用户数据保持原样，导入与默认入口切换各自独立验收。
