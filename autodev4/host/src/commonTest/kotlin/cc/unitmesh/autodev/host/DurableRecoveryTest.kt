@@ -66,6 +66,28 @@ class DurableRecoveryTest {
         store.close()
     }
 
+    @Test fun resumeContinuesATruncatedAssistantTurn() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("write").fields)
+        manager.appendMessage(Message.assistant(model, listOf(textBlock("partial")), StopReason.LENGTH).fields)
+        var calls = 0
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ ->
+                calls++
+                Message.assistant(model, listOf(textBlock("finished")))
+            },
+            emptyList(), allow, durable = DurableRuntime(store, lease),
+        )
+        val run = host.resume()
+        assertEquals(1, calls)
+        assertEquals("finished", run.messages.last().text)
+        host.close()
+        store.close()
+    }
+
     @Test fun requestIdReturnsTheOriginalSubmissionWithoutASecondRun() = runTest {
         val store = MemoryDurableStore { 1_000 }
         val lease = store.acquire(binding.sessionId, "writer")

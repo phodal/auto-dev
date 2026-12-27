@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.gateway
 
 import cc.unitmesh.autodev.durable.DurableStore
+import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.host.Attempt
 import cc.unitmesh.autodev.host.ExecutionHost
 import io.ktor.http.HttpStatusCode
@@ -91,6 +92,21 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             val accepted = host.followUp(Attempt(id, body.attemptId), body.text)
             if (!accepted) call.respond(HttpStatusCode.Conflict, "attempt mismatch")
             else call.respond("""{"accepted":true}""")
+        }
+        post("/sessions/{id}/takeover") {
+            val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val owner = call.request.queryParameters["owner"]
+                ?: return@post call.respond(HttpStatusCode.BadRequest, "owner required")
+            try {
+                val lease = store.acquire(id, owner)
+                StoreTaskRunner(store).resumeUnfinished(lease)
+                sessions.host(id)?.resume()
+                call.respond(
+                    """{"sessionId":"${lease.sessionId}","owner":"${lease.owner}","token":${lease.token.value}}"""
+                )
+            } catch (failure: IllegalStateException) {
+                call.respond(HttpStatusCode.Conflict, failure.message ?: "lease held")
+            }
         }
         sse("/sessions/{id}/watch") {
             val id = call.parameters["id"] ?: return@sse

@@ -353,6 +353,9 @@ class ExecutionHost(
                     .message().fields
             )
         }
+        if (assistant.calls.isEmpty() && assistant.stopReason != StopReason.STOP && assistant.stopReason != StopReason.TOOL_USE) {
+            session.followUp(Message.user("Continue the interrupted model request."))
+        }
         runtime.store.commit(runtime.lease) {
             putTask(
                 TaskRecord(

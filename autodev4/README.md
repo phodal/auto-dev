@@ -131,8 +131,9 @@ Run these commands from `autodev4/`, using this directory's Wrapper. The reposit
 JVM tests and CLI install:
 
 ```sh
-./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest \
-  :host:jvmTest :cli:test :cli:installDist
+./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
+  :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
+  :cli:test :cli:installDist
 ```
 
 `:cli:test` currently has no test sources (`NO-SOURCE`). `:host:installCli` copies the same distribution to `host/build/install/autodev3`.

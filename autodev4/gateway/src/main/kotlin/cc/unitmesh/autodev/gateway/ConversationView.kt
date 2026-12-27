@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.gateway
 
+import cc.unitmesh.autodev.coding.session.buildContextEntries
 import cc.unitmesh.autodev.durable.ConversationSnapshot
 import cc.unitmesh.autodev.durable.DurableStore
 import cc.unitmesh.autodev.durable.ViewDelta
@@ -18,13 +19,14 @@ class StoreConversationView(
         val loaded = store.load(sessionId)
         val entries = store.readEntries(sessionId)
         val seq = entries.lastOrNull()?.seq ?: loaded?.seq ?: 0
+        val working = if (loaded == null) emptyList() else buildContextEntries(loaded.entries, loaded.leafId)
         return ConversationSnapshot(
             seq,
             buildJsonObject {
                 put("sessionId", sessionId)
                 put("seq", seq)
                 put("leafId", loaded?.leafId)
-                put("entries", buildJsonArray { entries.forEach { add(it.entry) } })
+                put("entries", buildJsonArray { working.forEach { add(it) } })
             },
         )
     }

@@ -85,7 +85,7 @@ Pi 兼容的 JS SDK 允许应用传入 `resourceLoader` 和工厂，提供 `pi.r
 
 ## Durable 演进
 
-Phase 1 抽出 `DurableStore` / `SessionLease`，SQLite 把日志、分支选择和回执放进同一事务。Phase 2 增加稳定操作键、模型请求意图、`requestId` 幂等、Hook memo、文档和崩溃后续跑：历史尾部是带未完成工具调用的 assistant 时，恢复流程补上已存回执或中断结果，而不是停在 `Cannot continue from message role: assistant`。审批 hook 与边界 hook 的第一次决定写入 memo，恢复后复用。Phase 3 增加 Postgres 后端和 Ktor gateway：迟到客户端先拿 snapshot，再按 `afterSeq` 收 delta，submit / steer / followUp 复用 `requestId` 与 `Attempt`。Phase 4 用 `ExecutionEnvFactory` 按 `ExecutionBinding.target` 选择本地 JVM 或 `:worker` 远端执行面；离线目标显式失败。后台压缩记为 background task，父任务取消会向下传递且默认不影响 background task。
+Phase 1 抽出 `DurableStore` / `SessionLease`，SQLite 把日志、分支选择和回执放进同一事务。Phase 2 增加稳定操作键、模型请求意图、`requestId` 幂等、Hook memo、文档和崩溃后续跑：历史尾部是带未完成工具调用的 assistant 时，恢复流程补上已存回执或中断结果，而不是停在 `Cannot continue from message role: assistant`。审批 hook 与边界 hook 的第一次决定写入 memo，恢复后复用。Phase 3 增加 Postgres 后端和 Ktor gateway：迟到客户端先拿 snapshot，再按 `afterSeq` 收 delta，submit / steer / followUp 复用 `requestId` 与 `Attempt`。会话恢复只把当前分支工作集载入内存，完整日志留在 store。节点接管会重新获取租约并恢复未完成任务。Phase 4 用 `ExecutionEnvFactory` 按 `ExecutionBinding.target` 选择本地 JVM 或 `:worker` 远端执行面；离线目标显式失败。后台压缩记为 background task，父任务取消会向下传递且默认不影响 background task。截断的模型请求在恢复后续发，部分回答留在 transcript 中。
 
 ## 演进与验收
 

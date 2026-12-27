@@ -54,7 +54,7 @@ internal fun openSqliteSession(
             store, binding, createIfMissing,
             owner = "jvm-${Uuid.generateV7()}",
             ttlMillis = ttlMillis,
-            heartbeat = { lease -> startLeaseHeartbeat(lease, ttlMillis) },
+            heartbeat = null,
         )
     } catch (failure: Throwable) {
         store.close()

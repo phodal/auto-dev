@@ -13,6 +13,30 @@ import kotlinx.serialization.json.*
 
 internal fun ExecutionBinding.durable() = DurableBinding(principal, sessionId, target, workspace)
 
+/** Keep the selected branch in memory. Sibling branches stay in the store until navigation reloads them. */
+internal fun restoreWorkingSet(binding: ExecutionBinding, loaded: DurableSnapshot): SessionManager {
+    val full = SessionManager.inMemory(
+        binding.workspace, binding.sessionId, listOf(loaded.header) + loaded.entries
+    )
+    when (val leaf = loaded.leafId) {
+        null -> if (full.leafId != null) full.resetLeaf()
+        else -> if (full.leafId != leaf) full.branch(leaf)
+    }
+    val branch = full.getBranch()
+    val labels = full.getEntries().filter { entry ->
+        entry["type"]?.toString()?.contains("label") == true &&
+            branch.any { it["id"] == entry["targetId"] }
+    }
+    return SessionManager.inMemory(
+        binding.workspace, binding.sessionId, listOf(loaded.header) + branch + labels
+    ).also { restored ->
+        when (val leaf = loaded.leafId) {
+            null -> if (restored.leafId != null) restored.resetLeaf()
+            else -> if (restored.leafId != leaf) restored.branch(leaf)
+        }
+    }
+}
+
 internal fun canonicalJson(value: JsonElement): JsonElement = when (value) {
     is JsonObject -> JsonObject(value.toSortedMap().mapValues { canonicalJson(it.value) })
     is JsonArray -> JsonArray(value.map(::canonicalJson))
@@ -65,7 +89,12 @@ class DurableSession private constructor(
     val manager: SessionManager,
     val receipts: ReceiptStore,
     private val heartbeat: AutoCloseable?,
+    private val leaseLost: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
 ) : AutoCloseable {
+    internal fun checkLease() {
+        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
+    }
+
     companion object {
         fun open(
             store: DurableStore,
@@ -88,22 +117,18 @@ class DurableSession private constructor(
                         "Session belongs to a different principal or execution target"
                     }
                     validateJournal(binding.sessionId, loaded.header, loaded.entries)
-                    SessionManager.inMemory(
-                        binding.workspace, binding.sessionId, listOf(loaded.header) + loaded.entries
-                    ).also { restored ->
-                        when (val leaf = loaded.leafId) {
-                            null -> if (restored.leafId != null) restored.resetLeaf()
-                            else -> if (restored.leafId != leaf) restored.branch(leaf)
-                        }
-                    }
+                    restoreWorkingSet(binding, loaded)
                 }
+                val leaseLost = java.util.concurrent.atomic.AtomicBoolean(false)
                 manager.attachJournal(
                     select = { leaf ->
+                        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
                         runBlocking {
                             store.commit(lease) { select(leaf) }
                         }
                     },
                     write = { entry ->
+                        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
                         runBlocking {
                             store.commit(lease) {
                                 appendEntry(entry)
@@ -112,6 +137,7 @@ class DurableSession private constructor(
                         }
                     },
                     commit = { entries, leaf ->
+                        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
                         runBlocking {
                             store.commit(lease) {
                                 for (entry in entries) appendEntry(entry)
@@ -122,8 +148,9 @@ class DurableSession private constructor(
                 )
                 DurableSession(
                     binding, store, lease, manager,
-                    DurableReceiptStore(store, lease, binding),
-                    heartbeat?.invoke(lease),
+                    DurableReceiptStore(store, lease, binding, leaseLost),
+                    heartbeat?.invoke(lease) ?: startLeaseHeartbeat(lease, ttlMillis) { leaseLost.set(true) },
+                    leaseLost,
                 )
             } catch (failure: Throwable) {
                 try {
@@ -145,6 +172,7 @@ internal class DurableReceiptStore(
     private val store: DurableStore,
     private val lease: SessionLease,
     private val binding: ExecutionBinding,
+    private val leaseLost: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
 ) : ReceiptStore {
     private fun previous(operation: Operation, stored: DurableReceipt?): Receipt {
         require(operation.binding == binding) { "Operation belongs to a different execution scope" }
@@ -155,10 +183,12 @@ internal class DurableReceiptStore(
     }
 
     override suspend fun lookup(operation: Operation): Receipt = withContext(Dispatchers.Default) {
+        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
         previous(operation, store.lookupReceipt(binding.sessionId, operation.key.attemptId, operation.key.callId))
     }
 
     override suspend fun claim(operation: Operation): Receipt = withContext(NonCancellable) {
+        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
         require(operation.binding == binding) { "Operation belongs to a different execution scope" }
         previous(
             operation,
@@ -173,6 +203,7 @@ internal class DurableReceiptStore(
     }
 
     override suspend fun complete(operation: Operation, result: ToolResult) = withContext(NonCancellable) {
+        check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
         val stored = checkNotNull(store.lookupReceipt(binding.sessionId, operation.key.attemptId, operation.key.callId)) {
             "No matching outstanding operation"
         }
