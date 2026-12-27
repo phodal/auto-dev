@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import path, { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JsFileAuthBackend } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsAuthStorage, JsConfigValues, JsFileAuthBackend } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 
-if (typeof JsFileAuthBackend !== "function") {
+if (typeof JsFileAuthBackend !== "function" || typeof JsAuthStorage !== "function") {
   throw new Error("Compiled Kotlin JsFileAuthBackend is required");
 }
 
@@ -51,6 +52,16 @@ function tempDir(t) {
 
 function writeJson(file, data) {
   writeFileSync(file, JSON.stringify(data));
+}
+
+function openStore(authPath, lockfile, configValues = new JsConfigValues()) {
+  return new JsAuthStorage(new JsFileAuthBackend(authPath, host(lockfile)), configValues, authPath);
+}
+
+function atomicRewrite(file, data) {
+  const next = `${file}.next`;
+  writeJson(next, data);
+  renameSync(next, file);
 }
 
 function delay(ms) {
@@ -238,4 +249,163 @@ test("pre-aborted file operations do not create the backing file", async t => {
   assert.equal(ran, false);
   assert.equal(existsSync(authPath), false);
   assert.deepEqual(lockfile.calls, []);
+});
+
+test("rejects replacing the bound parent directory at the same path", async t => {
+  const dir = tempDir(t);
+  const live = join(dir, "live");
+  mkdirSync(live);
+  const authPath = join(live, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "original" } });
+  const lockfile = localLock();
+  const backend = new JsFileAuthBackend(authPath, host(lockfile));
+  assert.equal(backend.withLock(text => ({ result: JSON.parse(text).anthropic.key })), "original");
+  renameSync(live, join(dir, "live-old"));
+  mkdirSync(live);
+  writeJson(authPath, { anthropic: { type: "api_key", key: "replaced" } });
+  assert.throws(() => backend.withLock(text => ({ result: JSON.parse(text).anthropic.key })), /identity changed/);
+  assert.deepEqual(JSON.parse(readFileSync(authPath, "utf8")), { anthropic: { type: "api_key", key: "replaced" } });
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "live-old", "auth.json"), "utf8")), {
+    anthropic: { type: "api_key", key: "original" },
+  });
+  const store = openStore(join(dir, "live-old", "auth.json"), localLock());
+  renameSync(join(dir, "live-old"), join(dir, "live-bound"));
+  mkdirSync(join(dir, "live-old"));
+  writeJson(join(dir, "live-old", "auth.json"), { anthropic: { type: "api_key", key: "replaced-again" } });
+  await assert.rejects(() => store.read("anthropic"), /identity changed/);
+});
+
+test("reads a rotated key after an atomic rewrite or delete-recreate in the same directory", t => {
+  const dir = tempDir(t);
+  const authPath = join(dir, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "first" } });
+  const lockfile = localLock();
+  const backend = new JsFileAuthBackend(authPath, host(lockfile));
+  assert.equal(backend.withLock(text => ({ result: JSON.parse(text).anthropic.key })), "first");
+  atomicRewrite(authPath, { anthropic: { type: "api_key", key: "rotated" } });
+  assert.equal(backend.withLock(text => ({ result: JSON.parse(text).anthropic.key })), "rotated");
+  unlinkSync(authPath);
+  writeJson(authPath, { anthropic: { type: "api_key", key: "recreated" } });
+  assert.equal(backend.withLock(text => ({ result: JSON.parse(text).anthropic.key })), "recreated");
+});
+
+test("rejects replacing the authorized file while waiting for the lock", async t => {
+  const dir = tempDir(t);
+  const authPath = join(dir, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "stored" } });
+  const resolved = realpathSync(authPath);
+  const lockfile = localLock();
+  const backend = new JsFileAuthBackend(authPath, host(lockfile));
+  const held = lockfile.lockSync(resolved);
+  const before = lockfile.calls.length;
+  const pending = backend.withLockAsync(async () => ({
+    result: undefined,
+    next: JSON.stringify({ stolen: true }),
+  }));
+  await waitFor(() => lockfile.calls.slice(before).includes(resolved), "backend did not wait on the resolved lock");
+  atomicRewrite(authPath, { anthropic: { type: "api_key", key: "swapped" } });
+  held();
+  await assert.rejects(pending, /identity changed/);
+  assert.deepEqual(JSON.parse(readFileSync(authPath, "utf8")), { anthropic: { type: "api_key", key: "swapped" } });
+});
+
+test("binds a missing parent lazily and preabort does not create it", async t => {
+  const dir = tempDir(t);
+  const nested = join(dir, "nested");
+  const authPath = join(nested, "auth.json");
+  const lockfile = localLock();
+  const backend = new JsFileAuthBackend(authPath, host(lockfile));
+  assert.equal(existsSync(nested), false);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => backend.withLockAsync(async () => ({ result: undefined, next: "{}" }), { signal: controller.signal }),
+    error => error.name === "AbortError",
+  );
+  assert.equal(existsSync(nested), false);
+  assert.equal(existsSync(authPath), false);
+  backend.withLock(() => ({ result: undefined, next: JSON.stringify({ anthropic: { type: "api_key", key: "created" } }) }));
+  assert.equal(JSON.parse(readFileSync(authPath, "utf8")).anthropic.key, "created");
+  renameSync(nested, join(dir, "nested-old"));
+  mkdirSync(nested);
+  writeJson(authPath, { anthropic: { type: "api_key", key: "other-root" } });
+  assert.throws(() => backend.withLock(() => ({ result: undefined })), /identity changed/);
+  assert.equal(JSON.parse(readFileSync(authPath, "utf8")).anthropic.key, "other-root");
+});
+
+test("unsignaled file reads throw after a parent reroot instead of returning cached credentials", async t => {
+  const dir = tempDir(t);
+  const rootA = join(dir, "root-a");
+  const rootB = join(dir, "root-b");
+  const link = join(dir, "link");
+  mkdirSync(rootA);
+  mkdirSync(rootB);
+  writeJson(join(rootA, "auth.json"), { anthropic: { type: "api_key", key: "from-a" } });
+  writeJson(join(rootB, "auth.json"), { anthropic: { type: "api_key", key: "from-b" } });
+  symlinkSync(rootA, link);
+  const aliasPath = join(link, "auth.json");
+  const shared = new JsConfigValues();
+  const store = openStore(aliasPath, localLock(), shared);
+  const peer = openStore(aliasPath, localLock(), shared);
+  assert.equal((await store.read("anthropic")).key, "from-a");
+  unlinkSync(link);
+  symlinkSync(rootB, link);
+  writeJson(join(rootA, "auth.json"), { anthropic: { type: "api_key", key: "from-a-updated" } });
+  await assert.rejects(() => store.read("anthropic"), /identity changed/);
+  await assert.rejects(() => store.list(), /identity changed/);
+  assert.throws(() => store.reload(), /identity changed/);
+  await assert.rejects(() => peer.read("anthropic"), /identity changed/);
+  assert.equal(JSON.parse(readFileSync(join(rootA, "auth.json"), "utf8")).anthropic.key, "from-a-updated");
+  assert.equal(JSON.parse(readFileSync(join(rootB, "auth.json"), "utf8")).anthropic.key, "from-b");
+});
+
+test("file storage keeps the last valid snapshot when auth text is malformed", async t => {
+  const dir = tempDir(t);
+  const authPath = join(dir, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "stored" } });
+  const store = openStore(authPath, localLock());
+  assert.equal((await store.read("anthropic")).key, "stored");
+  writeFileSync(authPath, "{invalid-json");
+  store.reload();
+  assert.equal((await store.read("anthropic")).key, "stored");
+  await assert.rejects(() => store.modify("openai", async () => ({ type: "api_key", key: "new" })));
+  assert.equal(readFileSync(authPath, "utf8"), "{invalid-json");
+});
+
+test("file storage surfaces a write failure and leaves the previous credential readable", async t => {
+  const dir = tempDir(t);
+  const authPath = join(dir, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "stored" } });
+  let failWrite = false;
+  const wrappedFs = {
+    ...fs,
+    writeFileSync(...args) {
+      if (failWrite) throw new Error("write failed");
+      return fs.writeFileSync(...args);
+    },
+  };
+  const lockfile = localLock();
+  const backend = new JsFileAuthBackend(authPath, { fs: wrappedFs, path, lockfile, platform: () => process.platform });
+  const store = new JsAuthStorage(backend, new JsConfigValues(), authPath);
+  assert.equal((await store.read("anthropic")).key, "stored");
+  failWrite = true;
+  await assert.rejects(
+    () => store.modify("anthropic", async () => ({ type: "api_key", key: "next" })),
+    error => error.message === "write failed",
+  );
+  failWrite = false;
+  assert.equal(JSON.parse(readFileSync(authPath, "utf8")).anthropic.key, "stored");
+  assert.equal((await store.read("anthropic")).key, "stored");
+});
+
+test("storage reads a rotated key after the bound file is rewritten in place", async t => {
+  const dir = tempDir(t);
+  const authPath = join(dir, "auth.json");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "old" } });
+  const store = openStore(authPath, localLock());
+  assert.equal((await store.read("anthropic")).key, "old");
+  writeJson(authPath, { anthropic: { type: "api_key", key: "rotated" } });
+  assert.equal((await store.read("anthropic")).key, "rotated");
+  atomicRewrite(authPath, { anthropic: { type: "api_key", key: "atomic" } });
+  assert.equal((await store.read("anthropic")).key, "atomic");
 });
