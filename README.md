@@ -1,9 +1,9 @@
 # AutoDev 4.0
 
 > **WIP (Work in Progress)**  
-> AutoDev 4.0 is a rewrite. The default branch is `autodev3`. Commands, layout, and supported surfaces will keep changing while the new runtime is built.
+> AutoDev 4.0 is being developed on the `autodev4` branch. Commands, layout, and supported surfaces will keep changing while the new runtime is built.
 
-AutoDev 4.0 is a Kotlin Multiplatform coding agent you can run without an IDE. The independent build lives in [`autodev3/`](autodev3/). Build the JVM CLI, point it at a model endpoint, and work inside a local workspace. Editors can attach as ACP clients over stdio.
+AutoDev 4.0 is a Kotlin Multiplatform coding agent you can run without an IDE. The independent build lives in [`autodev4/`](autodev4/). Build the JVM CLI, point it at a model endpoint, and work inside a local workspace. Editors can attach as ACP clients over stdio.
 
 ```text
 You / editor
@@ -15,9 +15,9 @@ cli  ->  host  ->  coding-agent  ->  agent  ->  ai
 
 The host binds the workspace and permissions for each run. File writes go through authorization and receipts. Session history is stored outside the project directory.
 
-Today you can use the JVM CLI, the ACP stdio server, and the Node SDK. The current directory, CLI binary, and environment variables still use the `autodev3` name.
+Today you can use the JVM CLI, the ACP stdio server, and the Node SDK. The CLI binary is named `autodev3` and its environment variables retain the `AUTODEV3_` prefix.
 
-Start here: [`autodev3/README.md`](autodev3/README.md). Runtime design: [`autodev3/ARCHITECTURE.md`](autodev3/ARCHITECTURE.md).
+Start here: [`autodev4/README.md`](autodev4/README.md). Runtime design: [`autodev4/ARCHITECTURE.md`](autodev4/ARCHITECTURE.md).
 
 ## Earlier products
 

@@ -1,6 +1,6 @@
 # Third-party notices
 
-AutoDev 3 includes Kotlin adaptations of the Pi runtime and compatibility with its public contracts. Reference revision [295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008).
+AutoDev 4 includes Kotlin adaptations of the Pi runtime and compatibility with its public contracts. Reference revision [295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008).
 
 MIT License
 

@@ -1,4 +1,4 @@
-# AutoDev 3 架构建议：让 IDEA 只做 ACP 客户端
+# AutoDev 4 架构建议：让 IDEA 只做 ACP 客户端
 
 2026-12-27 · 供主线设计评审 · 补充 [运行时架构](ARCHITECTURE.md)
 
