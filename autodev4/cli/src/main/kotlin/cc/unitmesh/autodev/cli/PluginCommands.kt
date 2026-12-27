@@ -23,7 +23,7 @@ private val rejectModel = ModelStream { _, _ ->
     error("Offline command execution cannot send model requests")
 }
 
-internal suspend fun runPluginCommands(cli: Arguments, out: PrintStream, err: PrintStream): Int {
+internal suspend fun runPluginCommands(cli: Arguments, out: PrintStream, err: PrintStream, shutdown: CliShutdown): Int {
     val plugins = checkNotNull(cli.plugins) { label("missingPlugins") }
     val workspace = cli.root.toRealPath()
     require(Files.isDirectory(workspace)) { label("invalidOption") }
@@ -40,26 +40,24 @@ internal suspend fun runPluginCommands(cli: Arguments, out: PrintStream, err: Pr
         Authorizer { Permission.Allow },
         pluginGrants = plugins.grants,
     )
-    val shutdown = OfflineCommandShutdown(host)
-    shutdown.install()
-    try {
-        host.reloadSources(plugins.sources)
-        if (cli.listCommands) {
-            writeList(cli.json, host, out)
-            return 0
+    return shutdown.hold(host.cliShutdownTarget()).use {
+        try {
+            host.reloadSources(plugins.sources)
+            if (cli.listCommands) {
+                writeList(cli.json, host, out)
+                return@use 0
+            }
+            val name = checkNotNull(cli.command)
+            require(host.commands.any { it.name == name }) { label("unknownCommand") }
+            val output = host.invokeCommand(name, cli.commandArgs)
+            writeResult(cli.json, name, output, out)
+            0
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            err.println(label("commandFailed") + " " + terminal(failure.message ?: failure.javaClass.simpleName))
+            if (failure is IllegalArgumentException) 2 else 1
         }
-        val name = checkNotNull(cli.command)
-        require(host.commands.any { it.name == name }) { label("unknownCommand") }
-        val output = host.invokeCommand(name, cli.commandArgs)
-        writeResult(cli.json, name, output, out)
-        return 0
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: Exception) {
-        err.println(label("commandFailed") + " " + terminal(failure.message ?: failure.javaClass.simpleName))
-        return if (failure is IllegalArgumentException) 2 else 1
-    } finally {
-        shutdown.release()
     }
 }
 

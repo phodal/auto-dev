@@ -26,7 +26,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-class OfflineCommandShutdownTest {
+class CliShutdownTest {
     private val model = Model("offline", "autodev3", "offline")
 
     private fun host(sessionId: String) = ExecutionHost(
@@ -69,7 +69,7 @@ class OfflineCommandShutdownTest {
                 }
                 command("echo", "Echo") { call -> call.args }
             }))
-            val shutdown = OfflineCommandShutdown(runtime, timeoutMs = 1_000)
+            val shutdown = CliShutdown(runtime, timeoutMs = 1_000)
             val pending = async { runCatching { runtime.invokeCommand("hang") } }
             val otherPending = async { other.invokeCommand("hang") }
             try {
@@ -106,7 +106,7 @@ class OfflineCommandShutdownTest {
                 }
                 command("echo", "Echo") { "echo" }
             }))
-            val shutdown = OfflineCommandShutdown(runtime, timeoutMs = 250)
+            val shutdown = CliShutdown(runtime, timeoutMs = 250)
             val pending = async { runCatching { runtime.invokeCommand("hang") } }
             started.await()
             val began = System.nanoTime()
@@ -130,13 +130,72 @@ class OfflineCommandShutdownTest {
         }))
         try {
             val started = System.nanoTime()
-            OfflineCommandShutdown(runtime, timeoutMs = 150).halt()
+            CliShutdown(runtime, timeoutMs = 150).halt()
             assertTrue((System.nanoTime() - started) / 1_000_000 < 2_000)
             assertFalse(closed.isCompleted)
         } finally {
             release.countDown()
         }
         withTimeout(2_000) { closed.await() }
+    }
+
+    @Test fun haltStopsAndClosesEveryAttachedHost() = runBlocking<Unit> {
+        withTimeout(5_000) {
+            val first = host("one")
+            val second = host("two")
+            val firstStarted = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            val firstAborted = CompletableDeferred<Boolean>()
+            val secondAborted = CompletableDeferred<Boolean>()
+            first.reloadPlugins(listOf(plugin {
+                command("hang", "Hang") { call ->
+                    firstStarted.complete(Unit)
+                    try {
+                        call.signal.awaitAbort()
+                        "stopped"
+                    } finally {
+                        firstAborted.complete(call.signal.aborted)
+                    }
+                }
+                command("echo", "Echo") { call -> call.args }
+            }))
+            second.reloadPlugins(listOf(plugin {
+                command("hang", "Hang") { call ->
+                    secondStarted.complete(Unit)
+                    try {
+                        call.signal.awaitAbort()
+                        "stopped"
+                    } finally {
+                        secondAborted.complete(call.signal.aborted)
+                    }
+                }
+                command("echo", "Echo") { call -> call.args }
+            }))
+            val shutdown = CliShutdown(first, timeoutMs = 1_000)
+            shutdown.attach(second.cliShutdownTarget())
+            val firstPending = async { runCatching { first.invokeCommand("hang") } }
+            val secondPending = async { runCatching { second.invokeCommand("hang") } }
+            firstStarted.await()
+            secondStarted.await()
+            withContext(Dispatchers.Default) { shutdown.halt() }
+            assertTrue(firstAborted.await())
+            assertTrue(secondAborted.await())
+            assertFailsWith<cc.unitmesh.autodev.agent.ToolExecutionRefused> { firstPending.await().getOrThrow() }
+            assertFailsWith<cc.unitmesh.autodev.agent.ToolExecutionRefused> { secondPending.await().getOrThrow() }
+            assertFailsWith<IllegalStateException> { first.invokeCommand("echo", "late") }
+            assertFailsWith<IllegalStateException> { second.invokeCommand("echo", "late") }
+        }
+    }
+
+    @Test fun holdWithoutMainClosesTheHostAndLeavesNoHookOwner() = runBlocking<Unit> {
+        val runtime = host("embedded")
+        runtime.reloadPlugins(listOf(plugin {
+            command("echo", "Echo") { call -> call.args }
+            command("hang", "Hang") { "hang" }
+        }))
+        assertEquals("ok", runtime.invokeCommand("echo", "ok"))
+        CliShutdown().hold(runtime.cliShutdownTarget()).close()
+        assertFailsWith<IllegalStateException> { runtime.invokeCommand("echo", "late") }
     }
 
     @Test fun releaseClosesAnIdleHostAndRemovesTheHook() = runBlocking<Unit> {
@@ -146,7 +205,7 @@ class OfflineCommandShutdownTest {
             command("hang", "Hang") { "hang" }
         }))
         assertEquals("ok", runtime.invokeCommand("echo", "ok"))
-        val shutdown = OfflineCommandShutdown(runtime)
+        val shutdown = CliShutdown(runtime)
         shutdown.install()
         shutdown.release()
         shutdown.release()

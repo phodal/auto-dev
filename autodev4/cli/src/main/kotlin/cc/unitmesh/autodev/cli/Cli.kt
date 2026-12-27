@@ -116,7 +116,8 @@ internal suspend fun runCli(
     env: Map<String, String>,
     input: InputStream,
     out: PrintStream,
-    err: PrintStream
+    err: PrintStream,
+    shutdown: CliShutdown = CliShutdown(),
 ): Int {
     if (args == listOf("--help") || args == listOf("-h") || args == listOf("acp", "--help")) {
         out.println(label("help"))
@@ -124,16 +125,17 @@ internal suspend fun runCli(
     }
     return try {
         val cli = Arguments(args, input)
-        if (cli.commandMode) return runPluginCommands(cli, out, err)
+        if (cli.commandMode) return runPluginCommands(cli, out, err, shutdown)
         val config = modelConfig(env, cli.configFile)
         val selected = config.model
         val options = config.options
         if (cli.acp) {
-            serveAcp(cli, selected, options, input, out)
+            serveAcp(cli, selected, options, input, out, shutdown)
             return 0
         }
         val renderer = CliOutput(cli.json, out, err)
-        cli.openAgent(cli.root, cli.session, selected, options).use { agent ->
+        val agent = cli.openAgent(cli.root, cli.session, selected, options)
+        shutdown.hold(agent.cliShutdownTarget()).use {
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))
             agent.runtime.subscribe { event, _ -> renderer.event(event) }
@@ -157,5 +159,12 @@ internal suspend fun runCli(
 }
 
 fun main(args: Array<String>) {
-    exitProcess(runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err) })
+    val shutdown = CliShutdown()
+    shutdown.install()
+    val status = try {
+        runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err, shutdown) }
+    } finally {
+        shutdown.release()
+    }
+    exitProcess(status)
 }
