@@ -64,9 +64,17 @@ internal class SessionCompaction(
         if (reason != CompactionReason.MANUAL && !config.settings.enabled) return null
         emit(CompactionEvent.Start(reason))
         val result = try {
-            manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
+            val compacted = manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
                 config.beforeCompact(it, reason, signal, instructions, retry)
-            }?.also { refresh() }
+            }
+            // Pi manual compact throws when prepareCompaction returns nothing. Auto stays silent.
+            if (compacted == null && reason == CompactionReason.MANUAL) {
+                error(
+                    if (manager.getBranch().lastOrNull()?.type == "compaction") "Already compacted"
+                    else "Nothing to compact (session too small)"
+                )
+            }
+            compacted?.also { refresh() }
         } catch (failure: Exception) {
             val cancelled = signal.aborted || failure is CancellationException
             val message = when {

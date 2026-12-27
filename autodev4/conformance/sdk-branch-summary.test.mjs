@@ -39,6 +39,14 @@ async function open(t, factories, extra = {}) {
   return { session, sessionManager };
 }
 
+test("empty manual compaction fails without appending an entry or sending a request", async t => {
+  const { session, sessionManager } = await open(t, []);
+  const leaf = sessionManager.getLeafId();
+  await assert.rejects(session.compact(), /Nothing to compact \(session too small\)/);
+  assert.equal(sessionManager.getLeafId(), leaf);
+  assert.equal(session.isCompacting, false);
+});
+
 test("extension branch summary runs through Kotlin navigation and tree events", async t => {
   const seen = [];
   const { session, sessionManager } = await open(t, [
@@ -101,6 +109,9 @@ test("cancelled tree navigation and extension compaction keep the previous leaf 
   assert.equal(result.summary, "compacted by hook");
   assert.equal(result.tokensBefore, 7);
   assert.equal(sessionManager.getLeafEntry().fromHook, true);
+  const compacted = sessionManager.getLeafId();
+  await assert.rejects(session.compact(), /Already compacted/);
+  assert.equal(sessionManager.getLeafId(), compacted);
   assert.deepEqual(compactEvents, [
     ["before", "manual", true],
     ["before", "manual", true],
