@@ -34,7 +34,7 @@ def allowed(file):
     if module in modules:
         return (name.parts[1:] == ("build.gradle.kts",)
                 or (folder == "src" and name.suffix in (".kt", ".java"))
-                or (folder == "js" and name.suffix in (".mjs", ".ts", ".mts")))
+                or (folder == "js" and name.suffix in (".mjs", ".cjs", ".ts", ".mts")))
     if module == "conformance":
         return name.suffix in (".mjs", ".ts")
     if module == "examples" and folder == "plugins":

@@ -390,6 +390,7 @@ export type UserBashEventResult =
 export type ExtensionHandler<E, R = void> = (event: E, ctx: ExtensionContext) => Awaitable<R>;
 
 export interface Subscribe {
+  (event: "project_trust", handler: ProjectTrustHandler): () => void;
   (event: "session_start", handler: ExtensionHandler<SessionStartEvent>): () => void;
   (event: "session_info_changed", handler: ExtensionHandler<SessionInfoChangedEvent>): () => void;
   (event: "session_before_switch", handler: ExtensionHandler<SessionBeforeSwitchEvent, SessionCancelResult>): () => void;
@@ -435,6 +436,14 @@ export interface ExtensionAPI {
   registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void;
   registerFlag(name: string, options: FlagOptions): void;
   getFlag(name: string): boolean | string | undefined;
+  setFlag(name: string, value: boolean | string): void;
+  registerShortcut(shortcut: KeyId, options: {
+    description?: string; handler: (ctx: ExtensionContext) => Awaitable<void>;
+  }): void;
+  registerMessageRenderer<T = unknown>(customType: string, renderer: MessageRenderer<T>): void;
+  registerEntryRenderer<T = unknown>(customType: string, renderer: EntryRenderer<T>): void;
+  registerToolRenderer(resolver: ToolRendererResolver): void;
+  registerMarkdownTransformer(transform: MarkdownTransformer, options?: { messageTypes?: readonly string[] }): void;
   onDispose(handler: ExtensionDisposer): void;
   registerProvider(provider: NativeProvider): void;
   registerProvider(name: string, config: ProviderConfig): void;
@@ -479,7 +488,8 @@ export interface LoadedExtension {
   path: string; resolvedPath: string; sourceInfo: SourceInfo;
   handlers: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
   tools: Map<string, RegisteredTool>; commands: Map<string, RegisteredCommand>; flags: Map<string, ExtensionFlag>;
-  shortcuts: Map<string, unknown>; messageRenderers: Map<string, unknown>;
+  shortcuts: Map<string, ExtensionShortcut>; messageRenderers: Map<string, MessageRenderer>;
+  entryRenderers?: Map<string, EntryRenderer>;
   hidden?: boolean; replaceable?: boolean;
 }
 export interface ExtensionError { extensionPath: string; event: string; error: string; stack?: string }
@@ -509,7 +519,10 @@ export interface ExtensionRuntime {
 }
 
 export interface LoadExtensionsResult {
-  extensions: LoadedExtension[]; errors: Array<{ path: string; error: string }>; runtime: ExtensionRuntime;
+  extensions: LoadedExtension[];
+  errors: Array<{ path: string; error: string }>;
+  warnings?: Array<{ path: string; warning: string }>;
+  runtime: ExtensionRuntime;
 }
 export interface ExtensionResourceLoader {
   getExtensions(): LoadExtensionsResult;
@@ -525,3 +538,194 @@ export declare function loadExtensionFromFactory(
 export declare function loadExtensions(paths: readonly string[], options?: ExtensionLoaderOptions): Promise<LoadExtensionsResult>;
 /** Explicit trusted factories or paths. Does not discover workspace extensions. */
 export declare function createExtensionResourceLoader(options?: ExtensionLoaderOptions): Promise<ExtensionResourceLoader>;
+
+/** Shortcut ids are host key strings. TUI key unions stay outside this facade. */
+export type KeyId = string;
+export type KeybindingsConfig = Record<string, KeyId | readonly KeyId[] | undefined>;
+export interface ResourceDiagnostic { type: "warning" | "error" | "info"; message: string; path?: string }
+
+export interface ExtensionShortcut {
+  shortcut: KeyId; description?: string; extensionPath: string;
+  handler: (ctx: ExtensionContext) => Awaitable<void>;
+}
+export interface CustomMessage<T = unknown> {
+  role: "custom"; customType: string; content: string | (TextContent | ImageContent)[]; display: boolean; details?: T;
+}
+export interface CustomEntry<T = unknown> {
+  type: "custom"; customType: string; data?: T; id?: string; parentId?: string | null; timestamp?: string;
+}
+export interface MessageRenderOptions { expanded: boolean; outputPad?: number }
+export interface EntryRenderOptions { expanded: boolean }
+export type MessageRenderer<T = unknown> = (
+  message: CustomMessage<T>, options: MessageRenderOptions, theme?: unknown,
+) => unknown;
+export type EntryRenderer<T = unknown> = (
+  entry: CustomEntry<T>, options: EntryRenderOptions, theme?: unknown,
+) => unknown;
+
+export interface ResolvedCommand extends RegisteredCommand { invocationName: string }
+
+export interface ProjectTrustEvent { type: "project_trust"; cwd: string }
+export type ProjectTrustEventDecision = "yes" | "no" | "undecided";
+export interface ProjectTrustEventResult { trusted: ProjectTrustEventDecision; remember?: boolean }
+export interface ProjectTrustUI {
+  select(title: string, options: string[], opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+  confirm(title: string, message: string, opts?: { signal?: AbortSignal; timeout?: number }): Promise<boolean>;
+  input(title: string, placeholder?: string, opts?: { signal?: AbortSignal; timeout?: number }): Promise<string | undefined>;
+  notify(message: string, type?: "info" | "warning" | "error"): void;
+}
+export interface ProjectTrustContext {
+  cwd: string; mode: ExtensionMode; hasUI: boolean; ui: ProjectTrustUI;
+}
+export type ProjectTrustHandler = (
+  event: ProjectTrustEvent, ctx: ProjectTrustContext,
+) => Awaitable<ProjectTrustEventResult>;
+
+export interface CompactOptions { customInstructions?: string }
+
+export type RunnerExtensionAPI = ExtensionAPI;
+export type RunnerExtensionFactory = ExtensionFactory;
+export type ToolRenderers = {
+  renderCall?: (...args: never[]) => unknown;
+  renderResult?: (...args: never[]) => unknown;
+  renderShell?: "self" | "default";
+};
+export type ToolRendererResolver = (name: string, next: () => ToolRenderers | undefined) => ToolRenderers | undefined;
+export type MarkdownTransformer = (
+  markdown: string, context: { messageType: string; isStreaming: boolean; availableWidth: number },
+) => string;
+
+export interface ExtensionActions {
+  sendMessage: ExtensionAPI["sendMessage"]; sendUserMessage: ExtensionAPI["sendUserMessage"];
+  appendEntry: ExtensionAPI["appendEntry"]; appendUsage: ExtensionAPI["appendUsage"];
+  setSessionName: ExtensionAPI["setSessionName"]; getSessionName: ExtensionAPI["getSessionName"];
+  setLabel: ExtensionAPI["setLabel"]; getActiveTools: ExtensionAPI["getActiveTools"];
+  getAllTools: ExtensionAPI["getAllTools"]; getSettings: ExtensionAPI["getSettings"];
+  setActiveTools: ExtensionAPI["setActiveTools"]; refreshTools: () => void;
+  getCommands: ExtensionAPI["getCommands"]; setModel: ExtensionAPI["setModel"];
+  getThinkingLevel: ExtensionAPI["getThinkingLevel"]; setThinkingLevel: ExtensionAPI["setThinkingLevel"];
+}
+export interface ExtensionContextActions {
+  getModel: () => Model | undefined;
+  getScopedModels: () => readonly { model: Model; thinkingLevel?: ThinkingLevel }[];
+  isIdle: () => boolean; isProjectTrusted: () => boolean; getSignal: () => AbortSignal | undefined;
+  abort: () => void; hasPendingMessages: () => boolean; shutdown: () => void;
+  getContextUsage: () => ContextUsage | undefined; compact: (options?: CompactOptions) => void;
+  getSystemPrompt: () => string; getSystemPromptOptions?: () => SystemPromptOptions;
+  executeTool?: ExtensionToolContext["executeTool"];
+  getCallableTools?: () => readonly ToolInfo[];
+}
+export interface ExtensionProviderActions {
+  registerProvider?: (name: string, config: ProviderConfig) => void;
+  registerNativeProvider?: (provider: NativeProvider) => void;
+  unregisterProvider?: (name: string) => void;
+  registerVirtualModel?: (definition: ExtensionVirtualModel) => void;
+  unregisterVirtualModel?: (provider: string, id: string) => void;
+}
+export interface ExtensionCommandContextActions {
+  waitForIdle: () => Promise<void>;
+  newSession: NonNullable<ExtensionCommandContext["newSession"]>;
+  fork: NonNullable<ExtensionCommandContext["fork"]>;
+  navigateTree: ExtensionContext["navigateTree"];
+  switchSession: NonNullable<ExtensionCommandContext["switchSession"]>;
+  reload: () => Promise<void>;
+}
+
+/** Context created by the independent runner after bindCore(). */
+export interface RunnerExtensionContext extends ExtensionContext {
+  readonly ui: ExtensionUIContext; readonly mode: ExtensionMode; readonly hasUI: boolean;
+  isProjectTrusted(): boolean; readonly signal: AbortSignal | undefined; shutdown(): void;
+}
+export interface RunnerExtensionCommandContext extends RunnerExtensionContext {
+  newSession?: ExtensionCommandContext["newSession"];
+  fork?: ExtensionCommandContext["fork"];
+  switchSession?: ExtensionCommandContext["switchSession"];
+}
+export type ExtensionErrorListener = (error: ExtensionError) => void;
+export type BeforeAgentStartTrigger =
+  | Pick<BeforeAgentStartEvent, "messageType" | "prompt" | "images">
+  | Pick<BeforeAgentStartEvent, "messageType" | "message">;
+export interface BeforeAgentStartCombinedResult {
+  messages: NonNullable<BeforeAgentStartEventResult["message"]>[];
+  systemPromptOptions: SystemPromptOptions;
+}
+export interface BoundaryDispatchResult {
+  entries: unknown[]; continue: boolean; context: BoundaryContext; valid: boolean;
+}
+
+type RunnerEmitEvent =
+  | SessionStartEvent | SessionInfoChangedEvent | SessionBeforeSwitchEvent | SessionBeforeForkEvent
+  | SessionBeforeCompactEvent | SessionCompactEvent | SessionCompactFailedEvent | SessionShutdownEvent
+  | SessionBeforeTreeEvent | SessionTreeEvent | AfterProviderResponseEvent | ProviderStreamEvent
+  | AgentStartEvent | AgentEndEvent | AgentSettledEvent | TurnStartEvent
+  | MessageStartEvent | MessageUpdateEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent
+  | ToolExecutionEndEvent | ModelSelectEvent | ThinkingLevelSelectEvent;
+type RunnerEmitResult<TEvent extends RunnerEmitEvent> =
+  TEvent extends SessionBeforeSwitchEvent | SessionBeforeForkEvent ? SessionCancelResult | undefined
+    : TEvent extends SessionBeforeCompactEvent ? SessionBeforeCompactResult | undefined
+      : TEvent extends SessionBeforeTreeEvent ? SessionBeforeTreeResult | undefined
+        : undefined;
+
+/**
+ * Independent runner. Same constructor as Pi: extensions, runtime, cwd, session manager, model registry.
+ * bindCore installs session actions. dispose() releases this instance.
+ */
+export declare class ExtensionRunner {
+  constructor(
+    extensions: LoadedExtension[], runtime: ExtensionRuntime, cwd: string,
+    sessionManager: ReadonlySessionManager, modelRegistry: ModelRegistry,
+  );
+  bindCore(actions: ExtensionActions, contextActions: ExtensionContextActions, providerActions?: ExtensionProviderActions): void;
+  bindCommandContext(actions?: ExtensionCommandContextActions): void;
+  setUIContext(uiContext?: ExtensionUIContext, mode?: ExtensionMode): void;
+  getUIContext(): ExtensionUIContext; hasUI(): boolean;
+  createContext(): RunnerExtensionContext;
+  createCommandContext(): RunnerExtensionCommandContext;
+  createToolContext(toolCallId: string, signal: AbortSignal | undefined): ExtensionToolContext;
+  getExtensionPaths(): string[];
+  getAllRegisteredTools(): RegisteredTool[];
+  getToolDefinition(toolName: string): ToolDefinition | undefined;
+  resolveToolRenderers(toolName: string, base?: () => ToolRenderers | undefined): ToolRenderers | undefined;
+  getMarkdownTransformers(): MarkdownTransformer[];
+  getFlags(): Map<string, ExtensionFlag>;
+  setFlagValue(name: string, value: boolean | string): void;
+  getFlagValues(): Map<string, boolean | string>;
+  getShortcuts(resolvedKeybindings: KeybindingsConfig): Map<KeyId, ExtensionShortcut>;
+  getShortcutDiagnostics(): ResourceDiagnostic[];
+  getRegisteredCommands(): ResolvedCommand[];
+  getCommand(name: string): ResolvedCommand | undefined;
+  getCommandDiagnostics(): ResourceDiagnostic[];
+  getMessageRenderer(customType: string): MessageRenderer | undefined;
+  getEntryRenderer(customType: string): EntryRenderer | undefined;
+  getModelRegistry(): ModelRegistry;
+  getActiveTools(): string[];
+  hasHandlers(eventType: string): boolean;
+  onError(listener: ExtensionErrorListener): () => void;
+  emitError(error: ExtensionError): void;
+  emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>>;
+  emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined>;
+  emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined>;
+  emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined>;
+  emitContext(messages: AgentMessage[]): Promise<AgentMessage[]>;
+  emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined>;
+  emitInput(
+    text: string, images: ImageContent[] | undefined, source: InputSource, streamingBehavior?: "steer" | "followUp",
+  ): Promise<InputEventResult>;
+  emitBeforeAgentStart(
+    trigger: BeforeAgentStartTrigger, systemPromptOptions: SystemPromptOptions,
+  ): Promise<BeforeAgentStartCombinedResult>;
+  emitBeforeProviderRequest(payload: unknown): Promise<unknown>;
+  emitBeforeProviderHeaders(headers: Record<string, string | null>): Promise<Record<string, string | null>>;
+  emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction>;
+  emitBoundary(
+    baseEvent: { type: "turn_end" | "agent_before_settle"; outcome: BoundaryState["outcome"] } & Partial<BoundaryState>,
+    buildContext: (entries: unknown[]) => BoundaryContext | Promise<BoundaryContext>,
+  ): Promise<BoundaryDispatchResult>;
+  shutdown(): void;
+  invalidate(message?: string): void;
+  dispose(): void;
+}
+
+export declare function emitProjectTrustEvent(
+  extensionsResult: LoadExtensionsResult, event: ProjectTrustEvent, ctx: ProjectTrustContext,
+): Promise<{ result?: ProjectTrustEventResult; errors: ExtensionError[] }>;

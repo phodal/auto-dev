@@ -105,6 +105,8 @@ class JsAgentSession(private val options: dynamic) {
     private var runIdle: CompletableDeferred<Unit>? = null
     private var reloading = false
     private var reloadIdle: CompletableDeferred<Unit>? = null
+    // A failed reload retires the live runner before the replacement is installed.
+    private var extensionsRetired = false
     private val extensionBindings: dynamic = json()
     private var extensionsBound = false
     private var unsubscribeExtensionError: dynamic = undefined
@@ -270,7 +272,22 @@ class JsAgentSession(private val options: dynamic) {
         checkSessionOpen()
         sessionManager.appendSessionInfo(name)
         val event = json("type" to "session_info_changed", "name" to sessionName)
-        startPromise { emit(event); resolve(_emitExtensionEvent(event)) }
+        notifyChange(event)
+    }
+
+    // Synchronous setters can outlive their runner. A retired generation must neither
+    // reject an unobserved promise nor deliver its notifications to a replacement.
+    private fun notifyChange(event: dynamic, extensionEvent: dynamic = event) {
+        val runner = _extensionRunner
+        fun current() = !disposed && !extensionsRetired && _extensionRunner === runner
+        startPromise {
+            try {
+                emit(event)
+                if (current() && runner != null) resolve(_emitExtensionEvent(extensionEvent))
+            } catch (failure: dynamic) {
+                if (current()) reportExtensionError(extensionErrorMessage(failure))
+            }
+        }
     }
 
     private fun install(update: () -> Array<dynamic>) {
@@ -346,8 +363,10 @@ class JsAgentSession(private val options: dynamic) {
         selection.cycleModel(direction)
     }
     private fun levelChanged(previous: String, level: String) {
-        startPromise { emit(json("type" to "thinking_level_changed", "level" to level)) }
-        _emitExtensionEvent(json("type" to "thinking_level_select", "level" to level, "previousLevel" to previous))
+        notifyChange(
+            json("type" to "thinking_level_changed", "level" to level),
+            json("type" to "thinking_level_select", "level" to level, "previousLevel" to previous),
+        )
     }
     fun setScopedModels(models: dynamic) = selection.setScopedModels(models)
     val scopedModels: Array<dynamic> get() = selection.scopedModels
@@ -398,10 +417,11 @@ class JsAgentSession(private val options: dynamic) {
         null
     }
 
-    private fun releaseFreshRuntime(fresh: dynamic) {
+    private fun releaseFreshRuntime(fresh: dynamic, previousRuntime: dynamic) {
         if (options.extensionRunner != null) return
-        if (fresh?.runtime !== loaded?.runtime && fresh?.runtime?.invalidate != null) {
-            fresh.runtime.invalidate()
+        val runtime = fresh?.runtime
+        if (runtime !== previousRuntime && runtime?.invalidate != null) {
+            runtime.invalidate()
         }
     }
 
@@ -417,17 +437,25 @@ class JsAgentSession(private val options: dynamic) {
         var installed = false
         var releasedPending = false
         var fresh: dynamic = null
+        val previousLoaded = loaded
+        val previousRunner = _extensionRunner
+        val previousRuntime = previousLoaded?.runtime
+        val previousErrors = registrationErrors.toList()
         try {
-            resolve(_emitExtensionEvent(json("type" to "session_shutdown", "reason" to "reload")))
-            if (options.extensionRunner == null) {
-                releaseExtensionErrorListener()
-                if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+            // A previous failed reload already shut down and retired this generation.
+            if (!extensionsRetired) {
+                resolve(_emitExtensionEvent(json("type" to "session_shutdown", "reason" to "reload")))
+                if (options.extensionRunner == null) {
+                    releaseExtensionErrorListener()
+                    extensionsRetired = true
+                    if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+                }
             }
             if (settingsManager?.reload != null) resolve(settingsManager.reload())
             if (loader?.reload != null) resolve(loader.reload())
             fresh = if (loader?.getExtensions != null) loader.getExtensions() else null
             if (disposed) {
-                releaseFreshRuntime(fresh)
+                releaseFreshRuntime(fresh, previousRuntime)
                 releasedPending = true
                 error("Session has been disposed")
             }
@@ -443,6 +471,7 @@ class JsAgentSession(private val options: dynamic) {
                 refreshRegisteredModel()
             }
             installed = true
+            extensionsRetired = false
             refreshTools()
             val event = json("type" to "session_start", "reason" to "reload")
             if (extensionsBound) {
@@ -456,9 +485,23 @@ class JsAgentSession(private val options: dynamic) {
             undefined
         } finally {
             // Failure or dispose must drop a loaded runtime without reviving the retired one.
-            if (!installed && !releasedPending) {
-                if (fresh == null) fresh = pendingExtensions()
-                releaseFreshRuntime(fresh)
+            if (!installed) {
+                if (!releasedPending) {
+                    if (fresh == null) fresh = pendingExtensions()
+                    releaseFreshRuntime(fresh, previousRuntime)
+                }
+                if (options.extensionRunner == null && (loaded !== previousLoaded || _extensionRunner !== previousRunner)) {
+                    try {
+                        if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+                    } catch (_: dynamic) {
+                    }
+                    loaded = previousLoaded
+                    registrationErrors.clear()
+                    registrationErrors.addAll(previousErrors)
+                    tools.replaceExtensions(previousLoaded)
+                    _extensionRunner = previousRunner
+                    if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
+                }
             }
             reloading = false
             if (reloadIdle === completion) reloadIdle = null
@@ -852,6 +895,7 @@ class JsAgentSession(private val options: dynamic) {
     fun dispose() {
         if (disposed) return
         disposed = true
+        extensionsRetired = true
         releaseExtensionErrorListener()
         if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
         // An in-flight reload observes disposed and releases any pending runtime in its own finally.

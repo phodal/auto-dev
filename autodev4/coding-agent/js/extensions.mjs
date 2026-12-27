@@ -1,15 +1,16 @@
-import { createExtensionImporter, loadExtensionModule } from "./extension-modules.mjs";
+import { loadExtensionModule } from "./extension-modules.mjs";
 
 import {
   JsExtensionLoader, jsCreateExtensionRuntime, jsLoadExtensionFromFactory,
+  jsCreateExtensionRunner, jsEmitProjectTrustEvent,
 } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 
 function activator(options) {
   if (typeof options.activate === "function") return options.activate;
   const cwd = options.cwd ?? ".";
   if (options.importer != null) {
-    const load = createExtensionImporter(options.importer);
-    return (path, api) => load(path, api);
+    if (typeof options.importer !== "function") throw new TypeError("Expected an extension importer");
+    return undefined;
   }
   return (path, api) => loadExtensionModule(path, api, cwd);
 }
@@ -21,6 +22,14 @@ function factoryOf(factory) {
 export function createExtensionRuntime() {
   return jsCreateExtensionRuntime();
 }
+
+export class ExtensionRunner {
+  constructor(extensions, runtime, cwd, sessionManager, modelRegistry) {
+    Object.assign(this, jsCreateExtensionRunner(extensions, runtime, cwd, sessionManager, modelRegistry));
+  }
+}
+
+export { jsEmitProjectTrustEvent as emitProjectTrustEvent };
 
 export async function loadExtensionFromFactory(factory, options = {}) {
   if (options != null && typeof options === "object" && options.runtime != null) {

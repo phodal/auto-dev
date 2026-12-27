@@ -246,7 +246,7 @@ export function checkContracts(pi: ExtensionAPI, model: Model, flag: string) {
   pi.registerCommand("x", { description: "missing handler" });
   // @ts-expect-error Disposers must be synchronous.
   pi.onDispose(async () => {});
-  // @ts-expect-error This loader does not deliver project_trust.
+  // @ts-expect-error Project trust handlers must return a decision.
   pi.on("project_trust", () => {});
   // @ts-expect-error Registering by name requires a provider config.
   pi.registerProvider("proxy");
@@ -258,7 +258,6 @@ export function checkContracts(pi: ExtensionAPI, model: Model, flag: string) {
   pi.getFlag("verbose") satisfies boolean;
   // @ts-expect-error The SDK API has no shell helper.
   pi.exec("ls", []);
-  // @ts-expect-error Keyboard shortcuts are not part of this loader.
   pi.registerShortcut("ctrl+k", { handler() {} });
   // @ts-expect-error MCP registration is not part of this loader.
   pi.registerMcpServer("docs", { url: "https://mcp.test" });

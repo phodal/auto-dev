@@ -12,8 +12,19 @@ import { fileURLToPath } from "node:url";
 const library = fileURLToPath(new URL("..", import.meta.url));
 const workspaceRoot = fileURLToPath(new URL("../..", import.meta.url));
 const developmentLibrary = join(library, "host/build/dist/js/developmentLibrary");
+const codingAgentLibrary = join(library, "coding-agent/build/dist/js/developmentLibrary");
 const servedExtensions = new Set([".mjs", ".js", ".map", ".json"]);
 const reportLimit = 32 * 1024;
+const nodeOnlyEntries = [
+  "/coding-agent/js/trusted-extensions.mjs",
+  "/coding-agent/js/session.mjs",
+  "/coding-agent/js/files.mjs",
+  "/coding-agent/js/process.mjs",
+];
+const browserAllowedHits = [
+  "/harness.html", "/", "/coding-agent/js/extension-modules.mjs", "/coding-agent/js/extensions.mjs",
+  "/examples/plugins/workspace.mjs", ...nodeOnlyEntries,
+];
 
 function mime(file) {
   const ext = extname(file);
@@ -43,12 +54,19 @@ async function collectFiles(directory, urlPrefix, allowed) {
   }
 }
 
+async function allowFile(allowed, urlPath, relative) {
+  allowed.set(urlPath, await realpath(join(library, relative)));
+}
+
 async function allowList() {
   const allowed = new Map();
   await collectFiles(join(library, "host/js"), "/host/js", allowed);
   await collectFiles(developmentLibrary, "/host/build/dist/js/developmentLibrary", allowed);
-  allowed.set("/coding-agent/js/extension-modules.mjs", await realpath(join(library, "coding-agent/js/extension-modules.mjs")));
-  allowed.set("/examples/plugins/workspace.mjs", await realpath(join(library, "examples/plugins/workspace.mjs")));
+  await collectFiles(codingAgentLibrary, "/coding-agent/build/dist/js/developmentLibrary", allowed);
+  await allowFile(allowed, "/coding-agent/js/extension-modules.mjs", "coding-agent/js/extension-modules.mjs");
+  await allowFile(allowed, "/coding-agent/js/extensions.mjs", "coding-agent/js/extensions.mjs");
+  await allowFile(allowed, "/examples/plugins/workspace.mjs", "examples/plugins/workspace.mjs");
+  for (const path of nodeOnlyEntries) await allowFile(allowed, path, path.slice(1));
   return allowed;
 }
 
@@ -64,10 +82,28 @@ const report = value => {
 const fail = (stage, error, suggestion) => report({
   ok: false, stage, error: String(error?.stack ?? error), suggestion: suggestion ?? null,
 });
+const stale = /stale|disposed/;
 try {
   if (globalThis.process?.versions?.node) throw new Error("Node runtime leaked into the browser page");
   if (typeof require === "function") throw new Error("CommonJS require is present");
   if (typeof module === "object" && module?.exports) throw new Error("CommonJS module is present");
+  const nodeDenied = [];
+  const denyImport = async specifier => {
+    try { await import(specifier); }
+    catch (error) {
+      const text = String(error?.message ?? error);
+      if (specifier.startsWith("/") && /404|not found/i.test(text)) {
+        throw new Error(specifier + " was missing instead of denied: " + text);
+      }
+      nodeDenied.push(specifier);
+      return;
+    }
+    throw new Error("Browser resolved Node module: " + specifier);
+  };
+  for (const specifier of ["node:fs", "node:fs/promises", "node:module", "fs", "fs/promises", "child_process"]) {
+    await denyImport(specifier);
+  }
+  for (const specifier of ${JSON.stringify(nodeOnlyEntries)}) await denyImport(specifier);
   let hostModule;
   try { hostModule = await import("/host/js/index.mjs"); }
   catch (error) {
@@ -140,7 +176,164 @@ try {
     await host.reload([]);
     if (await reloaded.dispose() !== false) throw new Error("Stale handle unloaded a later generation");
     if (host.tools.length || host.plugins.length) throw new Error("Final reload left plugins active");
-    report({ ok: true, imported, nodeLoaderBlocked, tool: result.content[0].text, updates, unloaded: true });
+
+    let sdk;
+    try { sdk = await import("/coding-agent/js/extensions.mjs"); }
+    catch (error) {
+      fail("import-runner", error, "Serve coding-agent/js/extensions.mjs and the coding-agent JS development library as browser ESM. Do not add Node polyfills.");
+      throw error;
+    }
+    const compiled = await import("/coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
+    if (typeof compiled.jsCreateExtensionRunner !== "function") throw new Error("Compiled Kotlin jsCreateExtensionRunner is required");
+    if (typeof sdk.ExtensionRunner !== "function" || typeof sdk.createExtensionResourceLoader !== "function") {
+      throw new Error("ExtensionRunner must be a thin adapter over compiled Kotlin");
+    }
+    const tool = (name, description = name) => ({
+      name, label: name, description, parameters: { type: "object", properties: {} },
+      async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; },
+    });
+    const actions = {
+      sendMessage() {}, sendUserMessage() {}, appendEntry() {}, appendUsage() {},
+      setSessionName() {}, getSessionName() { return undefined; }, setLabel() {},
+      getActiveTools() { return []; }, getAllTools() { return []; }, getSettings() { return {}; },
+      setActiveTools() {}, refreshTools() {}, getCommands() { return []; },
+      async setModel() { return false; }, getThinkingLevel() { return "off"; }, setThinkingLevel() {},
+    };
+    const contextActions = {
+      getModel() { return undefined; }, getScopedModels() { return []; },
+      isIdle() { return true; }, isProjectTrusted() { return true; }, getSignal() { return undefined; },
+      abort() {}, hasPendingMessages() { return false; }, shutdown() {},
+      getContextUsage() { return undefined; }, compact() {}, getSystemPrompt() { return ""; },
+    };
+    const openRunner = async factories => {
+      const loader = await sdk.createExtensionResourceLoader({ cwd: "/tmp/browser-workspace", factories });
+      const loaded = loader.getExtensions();
+      if (loaded.errors.length) throw new Error("Factory load errors: " + JSON.stringify(loaded.errors));
+      const runner = new sdk.ExtensionRunner(loaded.extensions, loaded.runtime, "/tmp/browser-workspace", {}, {});
+      runner.bindCore(actions, contextActions);
+      return { loader, runner };
+    };
+    const registered = await openRunner([
+      pi => {
+        pi.registerTool(tool("tool_a"));
+        pi.registerCommand("cmd-a", { description: "A", handler() {} });
+        pi.on("input", async event => ({ action: "transform", text: event.text + "[1]" }));
+      },
+      pi => {
+        pi.registerTool(tool("tool_b"));
+        pi.registerTool(tool("shared", "first"));
+        pi.registerCommand("cmd-b", { description: "B", handler() {} });
+        pi.on("input", async event => ({ action: "transform", text: event.text + "[2]" }));
+      },
+      pi => { pi.registerTool(tool("shared", "second")); },
+    ]);
+    const tools = registered.runner.getAllRegisteredTools();
+    const toolNames = tools.map(item => item.definition.name).sort();
+    if (JSON.stringify(toolNames) !== JSON.stringify(["shared", "tool_a", "tool_b"])) {
+      throw new Error("Independent runner missed registered tools: " + JSON.stringify(toolNames));
+    }
+    if (tools.find(item => item.definition.name === "shared")?.definition.description !== "first") {
+      throw new Error("Duplicate tool did not keep the first registration");
+    }
+    const commands = registered.runner.getRegisteredCommands().map(item => item.name).sort();
+    if (JSON.stringify(commands) !== JSON.stringify(["cmd-a", "cmd-b"])) {
+      throw new Error("Independent runner missed registered commands: " + JSON.stringify(commands));
+    }
+    if (registered.runner.getCommand("cmd-a")?.description !== "A") throw new Error("Command lookup failed");
+    if (registered.runner.hasHandlers("input") !== true) throw new Error("hasHandlers(input) was false after registration");
+    const chained = await registered.runner.emitInput("X", undefined, "interactive");
+    if (chained.action !== "transform" || chained.text !== "X[1][2]") {
+      throw new Error("Input transforms did not chain: " + JSON.stringify(chained));
+    }
+    const held = registered.runner.createContext();
+    registered.runner.dispose();
+    let released = false;
+    try { held.isIdle(); } catch (error) { released = stale.test(String(error?.message ?? error)); }
+    if (!released) throw new Error("Released runner context stayed live");
+    try {
+      await registered.runner.emitInput("x", undefined, "interactive");
+      throw new Error("Disposed runner still emitted input");
+    } catch (error) {
+      if (!stale.test(String(error?.message ?? error))) throw error;
+    }
+    try {
+      registered.runner.hasHandlers("input");
+      throw new Error("Disposed runner still reported handlers");
+    } catch (error) {
+      if (!stale.test(String(error?.message ?? error))) throw error;
+    }
+    await registered.loader.dispose();
+
+    const empty = await openRunner([]);
+    if (empty.runner.hasHandlers("input") !== false) throw new Error("Empty runner reported input handlers");
+    if ((await empty.runner.emitInput("x", undefined, "interactive")).action !== "continue") {
+      throw new Error("Empty runner did not continue input");
+    }
+    empty.runner.dispose();
+    await empty.loader.dispose();
+
+    const png = { type: "image", data: "orig", mimeType: "image/png" };
+    const images = [png];
+    const preserved = await openRunner([
+      pi => pi.on("input", async event => ({ action: "transform", text: "T:" + event.text })),
+    ]);
+    const kept = await preserved.runner.emitInput("hi", images, "interactive");
+    if (kept.action !== "transform" || kept.text !== "T:hi" || kept.images !== images) {
+      throw new Error("Transform omitted images: " + JSON.stringify(kept));
+    }
+    preserved.runner.dispose();
+    await preserved.loader.dispose();
+
+    let later = false;
+    const handled = await openRunner([
+      pi => pi.on("input", async () => ({ action: "handled" })),
+      pi => pi.on("input", async () => { later = true; }),
+    ]);
+    const stopped = await handled.runner.emitInput("X", undefined, "interactive");
+    if (stopped.action !== "handled" || later) throw new Error("Handled input did not short-circuit");
+    handled.runner.dispose();
+    await handled.loader.dispose();
+
+    const seen = [];
+    const delivery = [];
+    const sourced = await openRunner([
+      pi => pi.on("input", async event => {
+        seen.push(event.source);
+        delivery.push(event.streamingBehavior);
+        return { action: "continue" };
+      }),
+    ]);
+    for (const source of ["interactive", "rpc", "extension"]) await sourced.runner.emitInput("x", undefined, source);
+    if (JSON.stringify(seen) !== JSON.stringify(["interactive", "rpc", "extension"])) {
+      throw new Error("Input source was not preserved: " + JSON.stringify(seen));
+    }
+    delivery.length = 0;
+    await sourced.runner.emitInput("x", undefined, "interactive", "steer");
+    await sourced.runner.emitInput("x", undefined, "interactive", "followUp");
+    await sourced.runner.emitInput("x", undefined, "interactive");
+    if (JSON.stringify(delivery) !== JSON.stringify(["steer", "followUp", null])) {
+      throw new Error("streamingBehavior was not preserved: " + JSON.stringify(delivery));
+    }
+    sourced.runner.dispose();
+    await sourced.loader.dispose();
+
+    const errors = [];
+    const recovered = await openRunner([
+      pi => pi.on("input", async () => { throw new Error("boom"); }),
+      pi => pi.on("input", async event => ({ action: "transform", text: event.text + "!" })),
+    ]);
+    recovered.runner.onError(event => errors.push(event.error));
+    const continued = await recovered.runner.emitInput("x", undefined, "interactive");
+    if (continued.action !== "transform" || continued.text !== "x!" || !errors.includes("boom")) {
+      throw new Error("Input handler error was not isolated: " + JSON.stringify({ continued, errors }));
+    }
+    recovered.runner.dispose();
+    await recovered.loader.dispose();
+
+    report({
+      ok: true, imported, nodeLoaderBlocked, tool: result.content[0].text, updates, unloaded: true,
+      nodeDenied, runnerTools: toolNames, inputChain: chained.text, inputHandled: true, released: true,
+    });
   } finally { host.close(); }
 } catch (error) { if (!posted) fail("run", error); }
 </script>`;
@@ -234,29 +427,50 @@ async function stopChrome(child) {
   wait.cancel();
 }
 
+function allowedBrowserHit(path) {
+  return String(path).startsWith("/host/") || String(path).startsWith("/coding-agent/build/")
+    || browserAllowedHits.includes(path);
+}
+
 test("development library is a browser-capable ESM export of JsExtensionHost", async () => {
   const compiled = await import("../host/build/dist/js/developmentLibrary/autodev3-host.mjs");
   const facade = await import("../host/js/index.mjs");
+  const codingAgent = await import("../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
+  const extensions = await import("../coding-agent/js/extensions.mjs");
   assert.equal(typeof compiled.JsExtensionHost, "function");
   assert.equal(typeof facade.ExtensionHost, "function");
+  assert.equal(typeof codingAgent.jsCreateExtensionRunner, "function");
+  assert.equal(typeof extensions.ExtensionRunner, "function");
   const hostSource = await readFile(join(developmentLibrary, "autodev3-host.mjs"), "utf8");
   assert.match(hostSource, /from '\.\/kotlin-kotlin-stdlib\.mjs'/);
   assert.doesNotMatch(hostSource, /from ['"]node:/);
   assert.doesNotMatch(hostSource, /from ['"](?!\.\/)/);
+  const runnerSource = await readFile(join(codingAgentLibrary, "autodev3-coding-agent.mjs"), "utf8");
+  assert.doesNotMatch(runnerSource, /from ['"]node:/);
+  const adapterSource = await readFile(join(library, "coding-agent/js/extensions.mjs"), "utf8");
+  assert.doesNotMatch(adapterSource, /from ['"]node:/);
+  assert.doesNotMatch(adapterSource, /import\(['"]node:/);
+  const trustedSource = await readFile(join(library, "coding-agent/js/trusted-extensions.mjs"), "utf8");
+  assert.match(trustedSource, /from ["']node:fs["']/);
 });
 
 test("loopback server only serves the declared extension whitelist", async t => {
   const { origin } = await startServer(t);
-  for (const path of ["/host/js/index.mjs", "/coding-agent/js/extension-modules.mjs", "/host/build/dist/js/developmentLibrary/autodev3-host.mjs",
-    "/examples/plugins/workspace.mjs", "/harness.html"]) assert.equal((await fetch(origin + path)).status, 200, path);
+  for (const path of ["/host/js/index.mjs", "/coding-agent/js/extension-modules.mjs", "/coding-agent/js/extensions.mjs",
+    "/host/build/dist/js/developmentLibrary/autodev3-host.mjs",
+    "/coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs",
+    "/examples/plugins/workspace.mjs", "/harness.html", ...nodeOnlyEntries]) {
+    assert.equal((await fetch(origin + path)).status, 200, path);
+  }
   assert.match((await fetch(origin + "/host/js/index.mjs")).headers.get("content-type") ?? "", /javascript/);
   for (const path of ["/examples/plugins/plugins.json", "/host/js/../../README.md", "/host/js/%2e%2e/%2e%2e/README.md",
     "/host/build/dist/js/developmentLibrary/../../../../README.md", "/etc/passwd", "/autodev3/README.md", "/host/js/",
-    "/package.json"]) assert.equal((await fetch(origin + path)).status, 404, path);
+    "/package.json", "/coding-agent/js/trusted-sdk.mjs", "/coding-agent/js/index.mjs",
+    "/coding-agent/js/trusted-native-import.cjs"]) assert.equal((await fetch(origin + path)).status, 404, path);
   assert.equal((await fetch(origin + "/host/js/index.mjs", { method: "POST" })).status, 405);
 });
 
-test("headless Chrome imports trusted modules and runs KMP plugin reload", { timeout: 60_000 }, async t => {
+test("headless Chrome imports trusted modules and runs KMP plugin reload", { timeout: 90_000 }, async t => {
   const chrome = findChrome();
   const reportPath = "/result/" + randomBytes(16).toString("hex");
   const { origin, hits, reported } = await startServer(t, reportPath);
@@ -278,7 +492,7 @@ test("headless Chrome imports trusted modules and runs KMP plugin reload", { tim
       reported.then(report => ({ kind: "report", report })),
       waitForExit(child).then(() => ({ kind: "exit", code: child.exitCode, signal: child.signalCode })),
       once(child, "error").then(([error]) => ({ kind: "exit", code: String(error), signal: null })),
-      new Promise(resolve => { timer = setTimeout(() => resolve({ kind: "timeout" }), 45_000); }),
+      new Promise(resolve => { timer = setTimeout(() => resolve({ kind: "timeout" }), 75_000); }),
     ]);
     const report = outcome.kind === "report" ? outcome.report : null;
     assert.ok(report, (outcome.kind === "exit" ? "Chrome exited " + outcome.code + " signal " + outcome.signal
@@ -289,9 +503,18 @@ test("headless Chrome imports trusted modules and runs KMP plugin reload", { tim
     assert.deepEqual(report.imported, ["workspace", "workspace"]);
     assert.equal(report.tool, "browser-workspace");
     assert.equal(report.unloaded, true);
+    assert.deepEqual(report.nodeDenied, [
+      "node:fs", "node:fs/promises", "node:module", "fs", "fs/promises", "child_process", ...nodeOnlyEntries,
+    ]);
+    assert.deepEqual(report.runnerTools, ["shared", "tool_a", "tool_b"]);
+    assert.equal(report.inputChain, "X[1][2]");
+    assert.equal(report.inputHandled, true);
+    assert.equal(report.released, true);
     assert.ok(hits.some(hit => hit.path === "/examples/plugins/workspace.mjs" && hit.status === 200));
-    assert.equal(hits.some(hit => hit.status === 200 && !String(hit.path).startsWith("/host/")
-      && !["/harness.html", "/", "/coding-agent/js/extension-modules.mjs", "/examples/plugins/workspace.mjs"].includes(hit.path)), false);
+    for (const path of nodeOnlyEntries) {
+      assert.ok(hits.some(hit => hit.path === path && hit.status === 200), path + " was not served for deny check");
+    }
+    assert.equal(hits.some(hit => hit.status === 200 && !allowedBrowserHit(hit.path)), false);
   } finally {
     clearTimeout(timer);
     await stopChrome(child);

@@ -15,7 +15,21 @@ private const val STALE =
 
 private fun jsMap(): dynamic = js("new Map()")
 private fun jsList(): dynamic = js("[]")
+private fun jsSet(): dynamic = js("new Set()")
 private val runtimeIndex: dynamic = js("new WeakMap()")
+
+private fun markdownMessageTypes(options: dynamic): dynamic {
+    val types = jsSet()
+    val listed = options?.messageTypes
+    if (listed == null) {
+        types.add("user")
+        types.add("assistant")
+        types.add("assistant-thinking")
+        return types
+    }
+    for (item in items(listed)) types.add(item)
+    return types
+}
 
 private fun runtimeOf(exported: dynamic): ExtensionRuntimeState {
     if (exported == null) error("Unknown extension runtime")
@@ -243,6 +257,9 @@ internal class LoadedExtension(val path: String, val resolvedPath: String) {
     val flags: dynamic = jsMap()
     val shortcuts: dynamic = jsMap()
     val messageRenderers: dynamic = jsMap()
+    val entryRenderers: dynamic = jsMap()
+    val toolRenderers: dynamic = jsList()
+    var markdownTransformer: dynamic = null
     val disposers = mutableListOf<() -> Unit>()
     var hidden: Boolean = false
     var replaceable: Boolean = false
@@ -251,8 +268,10 @@ internal class LoadedExtension(val path: String, val resolvedPath: String) {
         val value = json(
             "path" to path, "resolvedPath" to resolvedPath, "sourceInfo" to sourceInfo,
             "handlers" to handlers, "tools" to tools, "commands" to commands, "flags" to flags,
-            "shortcuts" to shortcuts, "messageRenderers" to messageRenderers
+            "shortcuts" to shortcuts, "messageRenderers" to messageRenderers,
+            "entryRenderers" to entryRenderers, "toolRenderers" to toolRenderers
         )
+        if (markdownTransformer != null) value.asDynamic().markdownTransformer = markdownTransformer
         if (hidden) value.asDynamic().hidden = true
         if (replaceable) value.asDynamic().replaceable = true
         return value
@@ -266,6 +285,7 @@ internal class ExtensionLoad(
     private val eventBus: dynamic = null,
 ) {
     private val pendingFlags: dynamic = jsMap()
+    private val pendingFlagWrites: dynamic = jsSet()
     private val pendingChanges = mutableListOf<() -> Unit>()
     private val loadingUnsubscribers = mutableListOf<() -> Unit>()
     private val cleanupUntrack = mutableListOf<() -> Unit>()
@@ -325,12 +345,16 @@ internal class ExtensionLoad(
         cleanupUntrack.clear()
         pendingChanges.clear()
         pendingFlags.clear()
+        pendingFlagWrites.clear()
         extension.tools.clear()
         extension.commands.clear()
         extension.handlers.clear()
         extension.flags.clear()
         extension.shortcuts.clear()
         extension.messageRenderers.clear()
+        extension.entryRenderers.clear()
+        extension.toolRenderers.length = 0
+        extension.markdownTransformer = null
     }
 
     val api: dynamic = json(
@@ -379,19 +403,21 @@ internal class ExtensionLoad(
         "registerFlag" to { name: String, options: dynamic ->
             assertActive()
             val type = options?.type as? String
-            if (options?.default != null && type != null && jsTypeOf(options.default) != type) {
-                error("Invalid default for flag \"$name\": expected $type, got ${jsTypeOf(options.default)}")
+            val defaultValue = if (options == null) undefined else options.default
+            if (jsTypeOf(defaultValue) != "undefined" && (type == null || jsTypeOf(defaultValue) != type)) {
+                error("Invalid default for flag \"$name\": expected ${type ?: "undefined"}, got ${jsTypeOf(defaultValue)}")
             }
             extension.flags.set(name, js("Object").assign(json("name" to name, "extensionPath" to extension.path), options))
-            if (options?.default != null && shared.flagValues.has(name) != true) {
+            if (jsTypeOf(defaultValue) != "undefined" && shared.flagValues.has(name) != true) {
                 if (state == "loading") {
-                    if (pendingFlags.has(name) != true) pendingFlags.set(name, options.default)
-                } else shared.flagValues.set(name, options.default)
+                    if (pendingFlags.has(name) != true) pendingFlags.set(name, defaultValue)
+                } else shared.flagValues.set(name, defaultValue)
             }
         },
         "getFlag" to { name: String ->
             assertActive()
             if (extension.flags.has(name) != true) undefined
+            else if (state == "loading" && pendingFlagWrites.has(name) == true) pendingFlags.get(name)
             else if (shared.flagValues.has(name) == true) shared.flagValues.get(name) else pendingFlags.get(name)
         },
         "onDispose" to { handler: dynamic ->
@@ -460,6 +486,7 @@ internal class ExtensionLoad(
             },
             "on" to { channel: String, handler: dynamic ->
                 assertActive()
+                require(jsTypeOf(handler) == "function") { "Invalid event handler" }
                 val reporting: (dynamic) -> Unit = { data ->
                     try {
                         val result = handler(data)
@@ -481,17 +508,61 @@ internal class ExtensionLoad(
                 unsubscribe
             }
         )
+        api.registerShortcut = { shortcut: dynamic, options: dynamic ->
+            assertActive()
+            extension.shortcuts.set(
+                shortcut,
+                js("Object").assign(json("shortcut" to shortcut, "extensionPath" to extension.path), options)
+            )
+        }
+        api.registerToolRenderer = { resolver: dynamic ->
+            assertActive()
+            require(jsTypeOf(resolver) == "function") { "Expected a tool renderer resolver" }
+            extension.toolRenderers.push(resolver)
+        }
+        api.registerMessageRenderer = { customType: dynamic, renderer: dynamic ->
+            assertActive()
+            extension.messageRenderers.set(customType, renderer)
+        }
+        api.registerMarkdownTransformer = { transformer: dynamic, options: dynamic ->
+            assertActive()
+            extension.markdownTransformer = json(
+                "transformer" to transformer, "messageTypes" to markdownMessageTypes(options)
+            )
+        }
+        api.registerEntryRenderer = { customType: dynamic, renderer: dynamic ->
+            assertActive()
+            extension.entryRenderers.set(customType, renderer)
+        }
+        api.setFlag = { name: String, value: dynamic ->
+            assertActive()
+            if (extension.flags.has(name) == true) {
+                val type = extension.flags.get(name)?.type as? String
+                if (type != null && value != null && jsTypeOf(value) != type) {
+                    error("Invalid value for flag \"$name\": expected $type, got ${jsTypeOf(value)}")
+                }
+                if (state == "loading") {
+                    pendingFlags.set(name, value)
+                    pendingFlagWrites.add(name)
+                } else shared.flagValues.set(name, value)
+            }
+        }
     }
 
     fun commit() {
         if (state != "loading") return
         runtime.assertActive()
         js("Array").from(pendingFlags.keys()).unsafeCast<Array<String>>().forEach { name ->
-            if (shared.flagValues.has(name) != true) shared.flagValues.set(name, pendingFlags.get(name))
+            // Defaults keep the first shared value. Explicit setFlag writes replace it.
+            if (pendingFlagWrites.has(name) == true || shared.flagValues.has(name) != true) {
+                shared.flagValues.set(name, pendingFlags.get(name))
+            }
         }
         for (change in pendingChanges) change()
         state = "active"
         pendingChanges.clear()
+        pendingFlags.clear()
+        pendingFlagWrites.clear()
         loadingUnsubscribers.clear()
     }
 
@@ -546,6 +617,7 @@ class JsExtensionLoader(private val options: dynamic) {
     fun getExtensions(): dynamic = json(
         "extensions" to extensions.map { it.export() }.toTypedArray(),
         "errors" to errors.toTypedArray(),
+        "warnings" to jsList(),
         "runtime" to runtime.exported
     )
 
@@ -628,10 +700,24 @@ class JsExtensionLoader(private val options: dynamic) {
     private suspend fun loadPath(path: String, token: Int) {
         try {
             val activate = options.activate
-            require(jsTypeOf(activate) == "function") { "Expected an extension activator" }
+            val factory = if (jsTypeOf(activate) == "function") null else {
+                require(jsTypeOf(options.importer) == "function") { "Expected an extension importer" }
+                val module = resolve(options.importer(path))
+                if (!alive(token)) return
+                if (jsTypeOf(module?.default) != "function") {
+                    errors.add(json("path" to path, "error" to "Extension does not export a valid factory function: $path"))
+                    return
+                }
+                module.default
+            }
             val extension = initializeExtension(
                 path, resolvedPath(path, options.cwd as? String), runtime, options.eventBus, null,
-                { api -> resolve(activate(path, api)) },
+                { api ->
+                    if (factory == null) resolve(activate(path, api)) else {
+                        val cleanup = resolve(factory(api))
+                        if (jsTypeOf(cleanup) == "function") resolve(api.onDispose(cleanup))
+                    }
+                },
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
