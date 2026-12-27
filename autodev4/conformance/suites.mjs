@@ -66,6 +66,21 @@ export const suites = {
       "suite/regressions/extension-factory-cache"],
     modules: ["coding-agent/src/core/resource-loader.ts", "coding-agent/src/core/extensions/loader.ts"],
   },
+  exec: {
+    package: "coding-agent",
+    files: ["exec", "exec-runtime-limit", "exec-utf8-chunks"],
+    modules: ["coding-agent/src/core/exec.ts"],
+  },
+  trust: {
+    package: "coding-agent",
+    files: ["trust-manager"],
+    modules: ["coding-agent/src/core/trust-manager.ts"],
+  },
+  modelsStore: {
+    package: "coding-agent",
+    files: ["models-store"],
+    modules: ["coding-agent/src/core/models-store.ts"],
+  },
   images: {
     package: "coding-agent",
     files: ["image-process", "image-processing", "tool-result-images"],

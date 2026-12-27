@@ -102,7 +102,7 @@ private fun jsAppendOverride(fn: dynamic): ((List<String>) -> List<String>)? {
     }
 }
 
-private class NodeProjectFs(private val fs: dynamic) : ProjectContextFs {
+internal class NodeProjectFs(private val fs: dynamic) : ProjectContextFs {
     private inline fun <T> io(action: () -> T): T = try {
         action()
     } catch (e: dynamic) {
@@ -126,7 +126,7 @@ private class NodeProjectFs(private val fs: dynamic) : ProjectContextFs {
     }
 }
 
-private class NodeProjectPaths(private val path: dynamic, platform: String) : ProjectContextPaths {
+internal class NodeProjectPaths(private val path: dynamic, platform: String) : ProjectContextPaths {
     override val separator: Char = (path.sep as String).single()
     override val windows: Boolean = platform == "win32"
     override fun isAbsolute(value: String): Boolean = path.isAbsolute(value) as Boolean
