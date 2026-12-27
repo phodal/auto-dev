@@ -11,6 +11,16 @@ private const val SHA256 = "dddddddddddddddddddddddddddddddddddddddddddddddddddd
 
 private fun checkout(files: Map<String, String>): (String) -> String? = { files[it] }
 
+private fun gitObject(type: String, body: String): String = "$type ${body.length}\u0000$body"
+
+private fun annotatedTag(commit: String, name: String): String =
+    gitObject("tag", "object $commit\ntype commit\ntag $name\ntagger Fixture <fixture@example.invalid> 0 +0000\n\n$name\n")
+
+private fun nestedTag(target: String, name: String): String =
+    gitObject("tag", "object $target\ntype tag\ntag $name\ntagger Fixture <fixture@example.invalid> 0 +0000\n\n$name\n")
+
+private fun objects(entries: Map<String, String>): (String) -> String? = { entries[it.lowercase()] }
+
 class GitCheckoutTest {
     @Test
     fun unpinnedCheckoutDoesNotNeedGitMetadata() {
@@ -118,5 +128,94 @@ class GitCheckoutTest {
         assertFalse(gitCheckoutMatches("g", checkout(files)))
         files["refs/heads/e"] = V2
         assertTrue(gitCheckoutMatches(V2, checkout(files)))
+    }
+
+    @Test
+    fun looseAnnotatedTagPeelsToTheDetachedCommit() {
+        val files = checkout(
+            mapOf(
+                "HEAD" to V2,
+                "refs/tags/v2" to TAG,
+                "refs/tags/v1" to V1,
+            ),
+        )
+        val peeled = objects(mapOf(TAG to annotatedTag(V2, "v2")))
+        assertTrue(gitCheckoutMatches("v2", files, peeled))
+        assertTrue(gitCheckoutMatches("refs/tags/v2", files, peeled))
+        assertTrue(gitCheckoutMatches(V2.take(12), files, peeled))
+        assertFalse(gitCheckoutMatches("v1", files, peeled))
+        assertFalse(gitCheckoutMatches("v2", files))
+    }
+
+    @Test
+    fun nestedLooseTagPeelsAndUnreadableTagsStayRejected() {
+        val nested = "dddddddddddddddddddddddddddddddddddddddd"
+        val files = checkout(mapOf("HEAD" to V2, "refs/tags/v2" to TAG))
+        val chain = objects(
+            mapOf(
+                TAG to nestedTag(nested, "v2"),
+                nested to annotatedTag(V2, "inner"),
+            ),
+        )
+        assertTrue(gitCheckoutMatches("v2", files, chain))
+        assertFalse(gitCheckoutMatches("v2", files, objects(mapOf(TAG to nestedTag(nested, "v2")))))
+        assertFalse(gitCheckoutMatches("v2", files, objects(mapOf(TAG to gitObject("tag", "object $V2\n")))))
+        assertFalse(
+            gitCheckoutMatches(
+                "v2",
+                files,
+                objects(mapOf(TAG to gitObject("tag", "object $V1\ntype tree\ntag v2\n\n"))),
+            ),
+        )
+        assertFalse(gitCheckoutMatches("v2", checkout(mapOf("HEAD" to V1, "refs/tags/v2" to TAG)), chain))
+    }
+
+    @Test
+    fun looseAnnotatedTagKeepsPrecedenceOverPackedRefs() {
+        val files = mutableMapOf(
+            "HEAD" to V2,
+            "refs/tags/v2" to TAG,
+            "packed-refs" to "$V2 refs/tags/v2\n",
+        )
+        val peeled = objects(mapOf(TAG to annotatedTag(V1, "v2")))
+        assertFalse(gitCheckoutMatches("v2", checkout(files), peeled))
+        files.remove("refs/tags/v2")
+        assertTrue(gitCheckoutMatches("v2", checkout(files), peeled))
+        files["packed-refs"] = "$TAG refs/tags/v2\n"
+        assertTrue(gitCheckoutMatches("v2", checkout(files), objects(mapOf(TAG to annotatedTag(V2, "v2")))))
+        assertFalse(gitCheckoutMatches("v2", checkout(files)))
+    }
+
+    @Test
+    fun annotatedTagPeelStopsCyclesAndOversizedObjects() {
+        val files = checkout(mapOf("HEAD" to V2, "refs/tags/v2" to TAG))
+        val cycle = objects(mapOf(TAG to nestedTag(TAG, "v2")))
+        assertFalse(gitCheckoutMatches("v2", files, cycle))
+        val oversized = annotatedTag(V2, "x".repeat(65537))
+        assertFalse(gitCheckoutMatches("v2", files, objects(mapOf(TAG to oversized))))
+        val sha256Tag = "e".repeat(64)
+        val sha256Commit = "f".repeat(64)
+        assertTrue(
+            gitCheckoutMatches(
+                "v2",
+                checkout(mapOf("HEAD" to sha256Commit, "refs/tags/v2" to sha256Tag)),
+                objects(mapOf(sha256Tag to annotatedTag(sha256Commit, "v2"))),
+            ),
+        )
+    }
+
+    @Test
+    fun malformedTagDoesNotFallThroughToAnUnrelatedBranch() {
+        val files = checkout(mapOf("HEAD" to V2, "refs/tags/v2" to TAG, "refs/heads/v2" to V2))
+        val valid = annotatedTag(V2, "v2")
+        val invalid = listOf(
+            "tag 0\u0000" + valid.substringAfter('\u0000'),
+            valid.replace("type commit", "type object"),
+            gitObject("tag", "object $V2\ntype commit\n"),
+            gitObject("tag", "object $SHA256\ntype commit\ntag v2\n"),
+            gitObject("tag", "tag v2\n\nobject $V2\ntype commit\ntag v2\n"),
+        )
+        for (value in invalid) assertFalse(gitCheckoutMatches("v2", files) { value })
+        assertTrue(gitCheckoutMatches(V2, files) { error("direct pins need no objects") })
     }
 }

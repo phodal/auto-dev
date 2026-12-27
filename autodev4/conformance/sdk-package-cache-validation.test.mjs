@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 import { DefaultPackageManager } from "../coding-agent/js/package-manager.mjs";
+import { readLooseGitObject } from "../coding-agent/js/loose-git-object.mjs";
+import { DefaultResourceLoader } from "../coding-agent/js/trusted-resources.mjs";
+import { SettingsManager } from "../coding-agent/js/settings.mjs";
 
 if (typeof kotlin.JsDefaultPackageManager !== "function") {
   throw new Error("Compiled Kotlin JsDefaultPackageManager is required");
@@ -296,7 +300,13 @@ test("prerelease ranges and unrecognized ranges cannot accept an unrelated 99.0.
   assert.equal(extensionPaths(taggedResolved).includes(taggedFile), true);
 });
 
-test("a real Git cache changes pins only after an explicit host checkout", async t => {
+for (const storage of ["loose", "packed"]) {
+  test(`a real Git cache with ${storage} tags changes pins only after an explicit checkout`, async t => {
+    await verifyTagSwitch(t, storage);
+  });
+}
+
+async function verifyTagSwitch(t, storage) {
   const { root, cwd, agentDir } = await fixture(t);
   const checkout = join(agentDir, "git", "github.com", "user", "repo");
   const git = (...args) => childProcess.execFileSync("git", [
@@ -315,8 +325,9 @@ test("a real Git cache changes pins only after an explicit host checkout", async
   const v2 = await writePackage(checkout, "repo", "2.0.0", "v2");
   git("add", "-A");
   git("commit", "-qm", "second");
-  git("tag", "-a", "v2", "-m", "release");
-  git("pack-refs", "--all");
+  git("tag", "-a", "inner", "-m", "release \u00e9");
+  git("tag", "-a", "v2", "-m", "outer", "inner");
+  if (storage === "packed") git("pack-refs", "--all");
   git("checkout", "-q", "--detach", "v1");
 
   const source = "git:github.com/user/repo@v2";
@@ -332,11 +343,53 @@ test("a real Git cache changes pins only after an explicit host checkout", async
   assert.equal(spy.calls.length, 1);
   assert.deepEqual(extensionPaths(resolved), [v2]);
   assert.deepEqual(resolved.installFailures, []);
-  assert.deepEqual(extensionPaths(await pm.resolve()), [v2]);
+  const watch = watchExternalCommands();
+  try {
+    assert.deepEqual(extensionPaths(await pm.resolve()), [v2]);
+    assert.equal(watch.calls.length, 0);
+  } finally {
+    watch.restore();
+  }
+  if (storage === "loose") {
+    const custom = { fs: { ...fs } };
+    const settings = layeredSettings({ global: [source] });
+    assert.deepEqual(extensionPaths(await manager(cwd, agentDir, settings, custom).resolve()), []);
+    custom.readLooseGitObject = readLooseGitObject;
+    assert.deepEqual(extensionPaths(await manager(cwd, agentDir, settings, custom).resolve()), [v2]);
+    const longMessage = join(root, "message.txt");
+    await writeFile(longMessage, "x".repeat(66_000));
+    git("tag", "-a", "oversize", "-F", longMessage);
+    const huge = layeredSettings({ global: ["git:github.com/user/repo@oversize"] });
+    assert.deepEqual(extensionPaths(await manager(cwd, agentDir, huge).resolve()), []);
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({ packages: [source] }));
+    const loader = new DefaultResourceLoader({
+      cwd, agentDir, homeDir: root, noThemes: true, noContextFiles: true, noPromptTemplates: true,
+      settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: false, projectDirName: ".pi" }),
+    });
+    t.after(() => loader.dispose());
+    await loader.reload();
+    assert.ok(loader.getExtensions().extensions.some(item => item.path === v2));
+    await pm.install(source);
+  }
   git("checkout", "-q", "--detach", "v1");
   assert.deepEqual(extensionPaths(await pm.resolve()), []);
-  assert.equal(spy.calls.length, 1);
-});
+  assert.equal(spy.calls.length, storage === "loose" ? 2 : 1);
+  if (storage === "loose") {
+    // A different valid tag object under the pinned id must not authenticate a stale checkout.
+    git("tag", "-a", "forged", "-m", "wrong commit");
+    const objectFile = id => join(checkout, ".git", "objects", id.slice(0, 2), id.slice(2));
+    const path = objectFile(git("rev-parse", "v2").toString().trim());
+    const outside = join(root, "outside-tag");
+    await writeFile(outside, await readFile(path));
+    await rm(path);
+    await writeFile(path, await readFile(objectFile(git("rev-parse", "forged").toString().trim())));
+    assert.deepEqual(extensionPaths(await pm.resolve()), []);
+    git("checkout", "-q", "--detach", "inner");
+    await rm(path);
+    await symlink(outside, path);
+    assert.deepEqual(extensionPaths(await pm.resolve()), []);
+  }
+}
 
 test("a dangling symbolic HEAD or malformed object id never authenticates a pin", async t => {
   const { cwd, agentDir } = await fixture(t);

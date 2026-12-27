@@ -1,29 +1,59 @@
 package cc.unitmesh.autodev.coding.resources
 
+internal fun gitCheckoutMatches(requestedRef: String?, read: (String) -> String?): Boolean =
+    gitCheckoutMatches(requestedRef, read) { null }
+
 /**
  * Match a checkout against a pin using only local Git metadata.
  * The host bounds [read] to the Git directory and returns null for a missing file.
+ * [readObject] returns verified loose object bytes as a Latin-1 string (one char per byte).
  */
-internal fun gitCheckoutMatches(requestedRef: String?, read: (String) -> String?): Boolean {
+internal fun gitCheckoutMatches(
+    requestedRef: String?,
+    read: (String) -> String?,
+    readObject: (String) -> String?,
+): Boolean {
     val ref = requestedRef?.takeIf { it.isNotEmpty() } ?: return true
     if (!safeGitName(ref)) return false
     val head = gitFile(read, "HEAD") ?: return false
-    if (head.startsWith("ref:")) {
+    val headSha = if (head.startsWith("ref:")) {
         val target = head.substring(4).trim()
         if (!target.startsWith("refs/")) return false
-        val headSha = resolveGitRef(read, target) ?: return false
+        val resolved = resolveGitRef(read, target) ?: return false
         if (!gitCommitHash(ref) && gitRefEquals(target, ref)) return true
-        return gitCommitMatches(read, headSha, ref)
-    }
-    val headSha = gitSha(head) ?: return false
-    return gitCommitMatches(read, headSha, ref)
+        resolved
+    } else gitSha(head) ?: return false
+    if (gitCommitHash(ref)) return headSha.startsWith(ref, ignoreCase = true)
+    val name = if (ref.startsWith("refs/")) ref else "refs/tags/$ref"
+    val target = resolveGitRef(read, name)
+        ?: return !ref.startsWith("refs/") && headSha.equals(resolveGitRef(read, "refs/heads/$ref"), ignoreCase = true)
+    if (headSha.equals(target, ignoreCase = true)) return true
+    // Only a mismatched tag might need object IO. Packed peeled refs and
+    // lightweight tags already name the commit directly.
+    return name.startsWith("refs/tags/") && headSha.equals(peelTag(target, readObject), ignoreCase = true)
 }
 
-private fun gitCommitMatches(read: (String) -> String?, headSha: String, ref: String): Boolean {
-    if (gitCommitHash(ref)) return headSha.startsWith(ref, ignoreCase = true)
-    val target = if (ref.startsWith("refs/")) resolveGitRef(read, ref)
-    else resolveGitRef(read, "refs/tags/$ref") ?: resolveGitRef(read, "refs/heads/$ref")
-    return headSha.equals(target ?: return false, ignoreCase = true)
+private fun peelTag(tag: String, readObject: (String) -> String?): String? {
+    var id = tag.lowercase()
+    repeat(8) {
+        val raw = readObject(id) ?: return null
+        if (raw.length > 65536) return null
+        val headerEnd = raw.indexOf('\u0000')
+        if (headerEnd < 0 || raw.substring(0, headerEnd) != "tag ${raw.length - headerEnd - 1}") return null
+        val headers = raw.substring(headerEnd + 1).lineSequence().iterator()
+        val target = headers.next()
+        if (!target.startsWith("object ")) return null
+        val next = gitSha(target.removePrefix("object ")) ?: return null
+        if (next.length != id.length || !headers.hasNext()) return null
+        val type = headers.next()
+        if (!headers.hasNext() || !headers.next().startsWith("tag ")) return null
+        when (type) {
+            "type commit" -> return next
+            "type tag" -> id = next.lowercase()
+            else -> return null
+        }
+    }
+    return null
 }
 
 private fun resolveGitRef(read: (String) -> String?, name: String, depth: Int = 0): String? {

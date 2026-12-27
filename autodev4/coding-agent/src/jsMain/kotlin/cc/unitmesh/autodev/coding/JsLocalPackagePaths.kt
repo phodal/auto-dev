@@ -408,7 +408,18 @@ internal class JsLocalPackagePaths(
     private fun gitCacheMatches(source: GitPackageSource, root: String): Boolean {
         val ref = source.ref?.takeIf { it.isNotEmpty() } ?: return true
         val gitDir = locateGitDir(root) ?: return false
-        return gitCheckoutMatches(ref) { relative -> readGitFile(gitDir, relative) }
+        return gitCheckoutMatches(ref, { readGitFile(gitDir, it) }) { id -> readGitObject(gitDir, id) }
+    }
+
+    private fun readGitObject(gitDir: String, id: String): String? {
+        if (jsTypeOf(host.readLooseGitObject) != "function") return null
+        val path = managedChild(gitDir, "objects", id.take(2), id.drop(2)) ?: return null
+        if (!discovery.isFile(path) || !discovery.insideRoot(gitDir, path)) return null
+        return try {
+            host.readLooseGitObject(path, id) as? String
+        } catch (_: dynamic) {
+            null
+        }
     }
 
     private fun locateGitDir(root: String): String? {

@@ -4,11 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { JsDefaultResourceLoader, jsLoadProjectContextFiles } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 import { resolvePath } from "./paths.mjs";
+import { readLooseGitObject } from "./loose-git-object.mjs";
 import { getResourcePathKey, loadSkills, loadPromptTemplates } from "./resources.mjs";
 import { SettingsManager } from "./settings.mjs";
 import { clearExtensionCache, loadExtensionsCached } from "./trusted-extensions.mjs";
 
-const host = { fs, path, fileURLToPath, platform: process.platform, resolvePath,
+const host = { fs, path, fileURLToPath, platform: process.platform, resolvePath, readLooseGitObject,
   getResourcePathKey, loadSkills, loadPromptTemplates, clearCache: clearExtensionCache };
 
 function locations(options) {

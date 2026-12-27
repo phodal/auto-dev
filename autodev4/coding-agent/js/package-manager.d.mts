@@ -123,6 +123,8 @@ export interface PackageManagerHost {
   fileURLToPath?(value: string): string;
   resolvePath?(value: string, base?: string, options?: { trim?: boolean; expandTilde?: boolean }): string;
   hashSha256?(value: string): string;
+  /** Return verified, inflated Git object bytes as Latin-1. Omit to disable loose tag reads on a custom fs. */
+  readLooseGitObject?(path: string, id: string): string | undefined;
   /** Explicit install hook. The adapter never supplies this by default. */
   installPackage?(request: { source: string; scope: SourceScope }): Awaitable<string>;
   removePackage?(request: { source: string; scope: "user" | "project" }): Awaitable<void>;
