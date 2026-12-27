@@ -13,6 +13,7 @@ import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionReason
 import cc.unitmesh.autodev.coding.VirtualModelSpec
 import cc.unitmesh.autodev.coding.compaction.CompactionSettings
+import cc.unitmesh.autodev.coding.compaction.SUMMARIZATION_SYSTEM_PROMPT
 import cc.unitmesh.autodev.coding.compaction.Summarizer
 import cc.unitmesh.autodev.coding.createVirtualModel
 import cc.unitmesh.autodev.coding.models.ModelKey
@@ -87,10 +88,12 @@ class PluginModelRoutingTest {
         stream: ModelStream = ModelStream { _, _ -> trap(); error("top-level stream") },
         thinkingLevel: String = "high",
         compaction: CompactionPolicy? = null,
+        automaticCompaction: CompactionSettings? = null,
     ) = ExecutionHost(
         binding, SessionManager.inMemory(binding.workspace, binding.sessionId), model, stream,
         emptyList(), Authorizer { Permission.Allow }, options = topOptions, thinkingLevel = thinkingLevel,
-        compaction = compaction, pluginGrants = grants, modelTargets = targets,
+        compaction = compaction, automaticCompaction = automaticCompaction,
+        pluginGrants = grants, modelTargets = targets,
     )
 
     private fun compactPolicy(
@@ -107,6 +110,32 @@ class PluginModelRoutingTest {
         },
         CompactionSettings(keepRecentTokens = 1, reserveTokens = 0),
     )
+
+    private val autoCompact = CompactionSettings(keepRecentTokens = 1, reserveTokens = 0)
+
+    private fun summary(request: ModelRequest) =
+        request.messages.any { SUMMARIZATION_SYSTEM_PROMPT in it.text }
+
+    private fun recording(
+        model: Model,
+        key: String,
+        seen: MutableList<ModelRequest>,
+        reply: suspend (ModelRequest) -> Message = { request ->
+            Message.assistant(model, listOf(textBlock(if (summary(request)) "summary" else model.id)))
+        },
+    ) = HostModelTarget(model, ModelStream { request, _ ->
+        seen += request
+        reply(request)
+    }, buildJsonObject { put("apiKey", key) })
+
+    private fun assertApprovedSummary(request: ModelRequest, model: Model, key: String) {
+        assertTrue(summary(request))
+        assertEquals(model.id, request.model.id)
+        assertEquals(JsonPrimitive(key), request.options["apiKey"])
+        assertNull(request.options["headers"])
+        assertFalse(secret in request.options.toString())
+        assertEquals("off", request.thinkingLevel)
+    }
 
     private fun compacted(host: ExecutionHost): Boolean {
         fun walk(node: SessionTreeNode): Boolean =
@@ -470,5 +499,135 @@ class PluginModelRoutingTest {
         assertTrue(stopped.isFailure || stopped.getOrNull()?.aborted == true)
         assertFalse(runtime.lastPluginError.value.orEmpty().contains(secret))
         runtime.close()
+    }
+
+    @Test fun automaticCompactionSummarizesOnlyOnTheNewlyApprovedSmallWindow() = runTest {
+        val smallSeen = mutableListOf<ModelRequest>()
+        val largeSeen = mutableListOf<ModelRequest>()
+        val events = mutableListOf<CompactionEvent>()
+        var trapped = 0
+        var turns = 0
+        val runtime = host(
+            trap = { trapped++ },
+            targets = listOf(
+                recording(small, "small-key", smallSeen),
+                recording(large, "large-key", largeSeen) { request ->
+                    Message.assistant(large, listOf(textBlock(if (summary(request)) "summary" else "y".repeat(8_000))))
+                },
+            ),
+            automaticCompaction = autoCompact,
+        )
+        runtime.subscribeCompaction { events += it }
+        runtime.reloadPlugins(listOf(plugin {
+            if (turns++ == 0) PluginRouteChoice(largeKey, "high") else PluginRouteChoice(smallKey, "high")
+        }))
+        runtime.prompt("hello")
+        assertEquals(emptyList(), events.filterIsInstance<CompactionEvent.Start>())
+        runtime.prompt("next")
+        val summaries = smallSeen.filter(::summary)
+        assertEquals(listOf(CompactionReason.THRESHOLD), events.filterIsInstance<CompactionEvent.Start>().map { it.reason })
+        assertTrue(compacted(runtime))
+        assertTrue(summaries.isNotEmpty())
+        summaries.forEach { assertApprovedSummary(it, small, "small-key") }
+        assertTrue(summaries.none { request ->
+            request.messages.any { secret in it.text || "large-key" in it.text || "small-key" in it.text }
+        })
+        assertTrue(largeSeen.none(::summary))
+        assertEquals(1, largeSeen.size)
+        assertEquals(JsonPrimitive("large-key"), largeSeen.single().options["apiKey"])
+        assertTrue(smallSeen.any { !summary(it) })
+        assertEquals(JsonPrimitive("small-key"), smallSeen.last { !summary(it) }.options["apiKey"])
+        assertEquals(0, trapped)
+        assertEquals("router", runtime.state.model.provider)
+        runtime.close()
+    }
+
+    @Test fun splitTurnAutomaticSummariesShareTheApprovedPhysicalRoute() = runTest {
+        val smallSeen = mutableListOf<ModelRequest>()
+        val largeSeen = mutableListOf<ModelRequest>()
+        var routes = 0
+        val runtime = host(
+            targets = listOf(
+                recording(small, "small-key", smallSeen),
+                recording(large, "large-key", largeSeen),
+            ),
+            automaticCompaction = autoCompact,
+        )
+        runtime.reloadPlugins(listOf(plugin {
+            when (++routes) {
+                1, 2 -> PluginRouteChoice(largeKey, "high")
+                3 -> PluginRouteChoice(smallKey, "high")
+                else -> PluginRouteChoice(largeKey, "high")
+            }
+        }))
+        runtime.prompt("first")
+        runtime.prompt("second")
+        val result = runtime.compact()
+        val summaries = smallSeen.filter(::summary)
+        assertNotNull(result)
+        assertEquals(2, summaries.size)
+        summaries.forEach { assertApprovedSummary(it, small, "small-key") }
+        assertTrue(largeSeen.none(::summary))
+        assertEquals(2, largeSeen.size)
+        assertEquals(3, routes)
+        runtime.close()
+    }
+
+    @Test fun cancelOrRejectedAutomaticSummaryDoesNotEscalateCredentials() = runTest(timeout = 8.seconds) {
+        val entered = CompletableDeferred<Unit>()
+        val smallSeen = mutableListOf<ModelRequest>()
+        val largeSeen = mutableListOf<ModelRequest>()
+        var turns = 0
+        val hanging = host(
+            targets = listOf(
+                recording(small, "small-key", smallSeen) { request ->
+                    if (summary(request)) {
+                        entered.complete(Unit)
+                        request.signal.awaitAbort()
+                        Message.assistant(small, emptyList(), StopReason.ABORTED)
+                    } else Message.assistant(small, listOf(textBlock("small")))
+                },
+                recording(large, "large-key", largeSeen) { request ->
+                    Message.assistant(large, listOf(textBlock(if (summary(request)) "summary" else "y".repeat(8_000))))
+                },
+            ),
+            automaticCompaction = autoCompact,
+            thinkingLevel = "off",
+        )
+        hanging.reloadPlugins(listOf(plugin {
+            if (turns++ == 0) PluginRouteChoice(largeKey, "high") else PluginRouteChoice(smallKey, "high")
+        }))
+        hanging.prompt("hello")
+        val pending = async { hanging.prompt("next") }
+        entered.await()
+        assertTrue(hanging.stop(assertNotNull(hanging.attempts.value)))
+        val stopped = runCatching { pending.await() }
+        assertTrue(stopped.isFailure || stopped.getOrNull()?.aborted == true)
+        assertTrue(smallSeen.filter(::summary).all { it.options["apiKey"] == JsonPrimitive("small-key") })
+        assertTrue(largeSeen.none(::summary))
+        assertFalse(hanging.lastPluginError.value.orEmpty().contains(secret))
+        hanging.close()
+
+        val rejectedSmall = mutableListOf<ModelRequest>()
+        val rejectedLarge = mutableListOf<ModelRequest>()
+        val rejected = host(
+            targets = listOf(
+                recording(small, "small-key", rejectedSmall),
+                recording(large, "large-key", rejectedLarge),
+            ),
+            automaticCompaction = autoCompact,
+        )
+        rejected.reloadPlugins(listOf(plugin { PluginRouteChoice(largeKey, "high") }))
+        rejected.prompt("first")
+        rejected.prompt("second")
+        rejected.reloadPlugins(listOf(plugin { error("router unavailable $secret") }))
+        val failed = runCatching { rejected.compact() }
+        assertTrue(failed.isFailure)
+        assertFalse(failed.exceptionOrNull()?.message.orEmpty().contains(secret))
+        assertEquals("virtual model routing failed", rejected.lastPluginError.value)
+        assertTrue(rejectedSmall.none(::summary) && rejectedLarge.none(::summary))
+        assertEquals(2, rejectedLarge.size)
+        assertTrue(rejectedSmall.isEmpty())
+        rejected.close()
     }
 }
