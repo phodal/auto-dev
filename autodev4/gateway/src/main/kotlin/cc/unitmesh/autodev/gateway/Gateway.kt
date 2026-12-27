@@ -1,6 +1,8 @@
 package cc.unitmesh.autodev.gateway
 
 import cc.unitmesh.autodev.durable.DurableStore
+import cc.unitmesh.autodev.host.Attempt
+import cc.unitmesh.autodev.host.ExecutionHost
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -16,6 +18,7 @@ import io.ktor.server.sse.sse
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 data class AcquireRequest(val owner: String, val ttlMillis: Long = 30_000)
@@ -23,14 +26,31 @@ data class AcquireRequest(val owner: String, val ttlMillis: Long = 30_000)
 @Serializable
 data class AcquireResponse(val sessionId: String, val owner: String, val token: Long)
 
-fun Application.gateway(store: DurableStore) {
+@Serializable
+data class SubmitRequest(val text: String, val requestId: String? = null)
+
+@Serializable
+data class SteerRequest(val attemptId: String, val text: String)
+
+/** Live hosts registered with the gateway so multiple clients can submit, steer, and watch. */
+class GatewaySessions {
+    private val hosts = ConcurrentHashMap<String, ExecutionHost>()
+
+    fun register(host: ExecutionHost) {
+        hosts[host.binding.sessionId] = host
+    }
+
+    fun host(sessionId: String): ExecutionHost? = hosts[sessionId]
+}
+
+fun Application.gateway(store: DurableStore, sessions: GatewaySessions = GatewaySessions()) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
     install(SSE)
     routing {
         get("/sessions/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             val snapshot = StoreConversationView(store, id).snapshot()
-            call.respond("""{"seq":${snapshot.seq},"sessionId":"$id"}""")
+            call.respond(snapshot.view.toString())
         }
         post("/sessions/{id}/lease") {
             val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
@@ -47,11 +67,45 @@ fun Application.gateway(store: DurableStore) {
                 call.respond(HttpStatusCode.Conflict, failure.message ?: "lease held")
             }
         }
+        post("/sessions/{id}/submit") {
+            val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val host = sessions.host(id) ?: return@post call.respond(HttpStatusCode.NotFound, "session is not hosted")
+            val body = call.receive<SubmitRequest>()
+            val result = host.prompt(body.text, body.requestId)
+            call.respond(
+                """{"sessionId":"$id","attemptId":"${result.attempt.id}","aborted":${result.aborted}}"""
+            )
+        }
+        post("/sessions/{id}/steer") {
+            val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val host = sessions.host(id) ?: return@post call.respond(HttpStatusCode.NotFound, "session is not hosted")
+            val body = call.receive<SteerRequest>()
+            val accepted = host.steer(Attempt(id, body.attemptId), body.text)
+            if (!accepted) call.respond(HttpStatusCode.Conflict, "attempt mismatch")
+            else call.respond("""{"accepted":true}""")
+        }
+        post("/sessions/{id}/followUp") {
+            val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
+            val host = sessions.host(id) ?: return@post call.respond(HttpStatusCode.NotFound, "session is not hosted")
+            val body = call.receive<SteerRequest>()
+            val accepted = host.followUp(Attempt(id, body.attemptId), body.text)
+            if (!accepted) call.respond(HttpStatusCode.Conflict, "attempt mismatch")
+            else call.respond("""{"accepted":true}""")
+        }
         sse("/sessions/{id}/watch") {
             val id = call.parameters["id"] ?: return@sse
             val after = call.request.queryParameters["afterSeq"]?.toLongOrNull()
-            StoreConversationView(store, id).watch(after).collect { delta ->
-                send(delta.seq.toString())
+            val view = StoreConversationView(store, id)
+            if (after == null) {
+                val snapshot = view.snapshot()
+                send(snapshot.view.toString())
+                view.watch(snapshot.seq).collect { delta ->
+                    send("""{"seq":${delta.seq},"ops":${delta.ops}}""")
+                }
+            } else {
+                view.watch(after).collect { delta ->
+                    send("""{"seq":${delta.seq},"ops":${delta.ops}}""")
+                }
             }
         }
     }

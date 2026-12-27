@@ -53,9 +53,12 @@ private class LocalResources(root: Path) : ResourceSource {
 }
 
 /** This host registration is explicit. Enabling local process execution grants a trusted shell. */
-fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
-    val files = JvmFileOperations(root)
-    val search = JvmSearchOperations(root)
+fun localTools(root: Path, effects: Set<Effect>): List<Registration> =
+    toolsFrom(LocalJvmExecutionEnv(root), effects)
+
+fun toolsFrom(env: ExecutionEnv, effects: Set<Effect>): List<Registration> {
+    val files = env.files
+    val search = env.search
     return buildList {
         if (Effect.READ in effects) {
             add(Registration(createReadTool(files), Effect.READ, "1"))
@@ -68,7 +71,8 @@ fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
             add(Registration(createWriteTool(files), Effect.WRITE, "1"))
         }
         if (Effect.PROCESS in effects) {
-            add(Registration(createBashTool(JvmProcessOperations(root)), Effect.PROCESS, "1"))
+            val process = checkNotNull(env.process) { "Execution target ${env.target} has no process operations" }
+            add(Registration(createBashTool(process), Effect.PROCESS, "1"))
         }
     }
 }
@@ -136,6 +140,7 @@ class LocalCodingAgent private constructor(
             automaticCompaction: CompactionSettings? = null,
             loadProjectContext: Boolean = false,
             storage: SessionStorage = SessionStorage.FILES,
+            executionEnvFactory: ExecutionEnvFactory = LocalJvmExecutionEnvFactory,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -143,7 +148,7 @@ class LocalCodingAgent private constructor(
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
-            kotlinx.coroutines.runBlocking { LocalJvmExecutionEnvFactory.create(binding) }
+            val executionEnv = kotlinx.coroutines.runBlocking { executionEnvFactory.create(binding) }
             val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
@@ -175,11 +180,11 @@ class LocalCodingAgent private constructor(
             }
             try {
                 val host = ExecutionHost(
-                    binding, directory.manager, model, stream, localTools(root, effects), authorizer,
+                    binding, directory.manager, model, stream, toolsFrom(executionEnv, effects), authorizer,
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
                     compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
-                    durable = directory.durable, executionEnv = LocalJvmExecutionEnv(binding.target),
+                    durable = directory.durable, executionEnv = executionEnv,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,

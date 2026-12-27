@@ -8,8 +8,13 @@ import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.StopReason
 import cc.unitmesh.autodev.ai.ToolDeclaration
 import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.coding.BoundaryDecision
+import cc.unitmesh.autodev.coding.BoundaryPhase
+import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.MemoryDurableStore
+import cc.unitmesh.autodev.durable.MemoKey
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -82,12 +87,60 @@ class DurableRecoveryTest {
         store.close()
     }
 
+    @Test fun hookMemoIsReusedAfterRestart() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        var hookCalls = 0
+        val hooks = SessionHooks(handles = { it == BoundaryPhase.TURN_END }) { _, _ ->
+            hookCalls++
+            BoundaryDecision(continueRun = false)
+        }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("done"))) },
+            emptyList(), allow, sessionHooks = hooks, durable = DurableRuntime(store, lease),
+        )
+        host.prompt("hello")
+        assertEquals(1, hookCalls)
+        val assistantId = manager.getEntries().last { entry ->
+            entry["type"].toString().contains("message") && entry.toString().contains("assistant")
+        }["id"].toString().trim('"')
+        assertTrue(store.getMemo(binding.sessionId, MemoKey(assistantId, "turn_end")) != null)
+        host.close()
+        store.close()
+    }
+
+    @Test fun backgroundCompactionDoesNotBlockAnActivePrompt() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ ->
+                entered.complete(Unit)
+                release.await()
+                Message.assistant(model, listOf(textBlock("done")))
+            },
+            emptyList(), allow, durable = DurableRuntime(store, lease),
+        )
+        val run = async { host.prompt("hello") }
+        entered.await()
+        assertEquals(null, host.compactInBackground())
+        release.complete(Unit)
+        assertEquals("done", run.await().messages.last().text)
+        host.close()
+        store.close()
+    }
+
     @Test fun executionEnvRejectsAnOfflineTarget() = runTest {
         val failed = runCatching {
-            LocalJvmExecutionEnvFactory.create(binding.copy(target = "remote-sandbox"))
+            MappedExecutionEnvFactory(emptyMap()).create(binding.copy(target = "remote-sandbox"))
         }
         assertTrue(failed.isFailure)
-        assertEquals("local-jvm", LocalJvmExecutionEnvFactory.create(binding.copy(target = "local-jvm")).target)
+        assertTrue(failed.exceptionOrNull()?.message.orEmpty().contains("offline"))
     }
 }
 

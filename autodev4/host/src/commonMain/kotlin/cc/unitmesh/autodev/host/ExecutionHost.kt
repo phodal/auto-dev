@@ -11,6 +11,7 @@ import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionEvent
 import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
+import cc.unitmesh.autodev.coding.BoundaryDecision
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.compaction.CompactionSettings
@@ -23,7 +24,10 @@ import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.ReplayPolicy
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
+import cc.unitmesh.autodev.durable.MemoKey
+import cc.unitmesh.autodev.durable.DocumentRef
 import cc.unitmesh.autodev.durable.TaskStatus
+import cc.unitmesh.autodev.durable.replayPolicyFor
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -34,9 +38,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlin.uuid.Uuid
 
 data class Attempt(val sessionId: String, val id: String)
@@ -52,7 +61,7 @@ class ExecutionHost(
     model: Model,
     stream: ModelStream?,
     private val registrations: List<Registration>,
-    private val authorizer: Authorizer,
+    authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
     systemPrompt: String? = null,
     options: JsonObject = JsonObject(emptyMap()),
@@ -90,6 +99,10 @@ class ExecutionHost(
     val plugins: List<PluginDescriptor> get() = installed.value.descriptors.toList()
     val commands: List<PluginCommandDescriptor> get() = installed.value.commandDescriptors.toList()
     private var pending: PluginSet? = null
+    private var pendingBackgroundCompact: String? = null
+    private var backgroundCompactRequested = false
+    private val authorizer: Authorizer = memoizingAuthorizer(authorizer, durable)
+    private val memoizedHooks: SessionHooks? = memoizingHooks(sessionHooks, durable)
     private val approvedTargets = freezeModelTargets(model, modelTargets)
     private val virtualKey = approvedTargets.takeIf { it.isNotEmpty() }?.let { ModelKey(model.provider, model.id) }
     private val targetKeys = approvedTargets.map { ModelKey(it.model.provider, it.model.id) }
@@ -99,9 +112,12 @@ class ExecutionHost(
         pluginError.value = it
     }
     private val fixedTools = registrations.map { registration ->
-        registration.bind(binding, authorizer, receipts) {
-            if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
-        }
+        persistTool(
+            registration,
+            registration.bind(binding, authorizer, receipts) {
+                if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
+            },
+        )
     }
 
     init {
@@ -177,7 +193,7 @@ class ExecutionHost(
         compaction = compaction ?: automaticCompaction?.let { settings ->
             CompactionPolicy(hostSummarizer(model, options), settings)
         },
-        hooks = sessionHooks,
+        hooks = memoizedHooks,
         systemSections = systemSections,
         retryPolicy = retryPolicy,
         lookupModel = if (virtualKey == null) null else ::lookupApproved
@@ -234,10 +250,13 @@ class ExecutionHost(
         if (active != null) return pending.also { pending = next }
         val token = next.token
         session.setTools(fixedTools + next.tools.map { registration ->
-            registration.bind(binding, authorizer, receipts) {
-                check(installed.value.token === token) { "Plugin no longer active" }
-                if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
-            }
+            persistTool(
+                registration,
+                registration.bind(binding, authorizer, receipts) {
+                    check(installed.value.token === token) { "Plugin no longer active" }
+                    if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
+                },
+            )
         })
         return installed.value.also { installed.value = next }
     }
@@ -270,17 +289,31 @@ class ExecutionHost(
 
     suspend fun prompt(text: String, requestId: String? = null): RunResult {
         if (requestId != null && durable != null) {
-            durable.store.findSubmission(binding.sessionId, requestId)?.let {
-                return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+            durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
+                if (stored.string("status") == "completed") {
+                    return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+                }
             }
             durable.store.commit(durable.lease) {
                 recordSubmission(requestId, buildJsonObject {
                     put("requestId", requestId)
                     put("text", text)
+                    put("status", "pending")
                 })
             }
         }
-        return execute(Active(binding.sessionId), text)
+        val result = execute(Active(binding.sessionId), text)
+        if (requestId != null && durable != null) {
+            durable.store.commit(durable.lease) {
+                recordSubmission(requestId, buildJsonObject {
+                    put("requestId", requestId)
+                    put("text", text)
+                    put("status", "completed")
+                })
+            }
+        }
+        drainBackgroundCompaction()
+        return result
     }
 
     suspend fun resume(): RunResult {
@@ -344,39 +377,101 @@ class ExecutionHost(
 
     /** Background compaction records a durable task that ordinary abort does not cancel. */
     suspend fun compactInBackground(instructions: String? = null): CompactionResult? {
-        val runtime = durable
-        if (runtime != null) {
+        recordBackgroundCompaction(TaskStatus.RUNNING)
+        val busy = control.withLock { active != null }
+        if (busy) {
+            backgroundCompactRequested = true
+            pendingBackgroundCompact = instructions
+            return null
+        }
+        return finishBackgroundCompaction(instructions)
+    }
+
+    private fun persistTool(registration: Registration, tool: AgentTool): AgentTool {
+        val runtime = durable ?: return tool
+        return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
+            val owner = observed.value?.id
             runtime.store.commit(runtime.lease) {
                 putTask(
                     TaskRecord(
-                        id = "compact-${binding.sessionId}",
+                        id = id,
                         sessionId = binding.sessionId,
-                        kind = TaskKind.COMPACTION,
-                        background = true,
-                        replay = ReplayPolicy.SAFE,
-                        checkpoint = buildJsonObject { put("background", true) },
+                        kind = TaskKind.TOOL_CALL,
+                        ownerTaskId = owner,
+                        replay = replayPolicyFor(registration.effect.name),
+                        checkpoint = args,
                         status = TaskStatus.RUNNING,
                     )
                 )
             }
-        }
-        val result = compact(instructions)
-        if (runtime != null) {
-            runtime.store.commit(runtime.lease) {
-                putTask(
-                    TaskRecord(
-                        id = "compact-${binding.sessionId}",
-                        sessionId = binding.sessionId,
-                        kind = TaskKind.COMPACTION,
-                        background = true,
-                        replay = ReplayPolicy.SAFE,
-                        checkpoint = buildJsonObject { put("background", true) },
-                        status = TaskStatus.COMPLETED,
+            try {
+                tool.execute(id, args, signal, update).also { result ->
+                    runtime.store.commit(runtime.lease) {
+                        putTask(
+                            TaskRecord(
+                                id = id,
+                                sessionId = binding.sessionId,
+                                kind = TaskKind.TOOL_CALL,
+                                ownerTaskId = owner,
+                                replay = replayPolicyFor(registration.effect.name),
+                                checkpoint = args,
+                                status = TaskStatus.COMPLETED,
+                            )
+                        )
+                        putDocument(DocumentRef("tool-result", binding.sessionId, id), result.fields)
+                    }
+                }
+            } catch (failure: Throwable) {
+                runtime.store.commit(runtime.lease) {
+                    putTask(
+                        TaskRecord(
+                            id = id,
+                            sessionId = binding.sessionId,
+                            kind = TaskKind.TOOL_CALL,
+                            ownerTaskId = owner,
+                            replay = replayPolicyFor(registration.effect.name),
+                            checkpoint = args,
+                            status = TaskStatus.INTERRUPTED,
+                        )
                     )
-                )
+                }
+                throw failure
             }
         }
+    }
+
+    private suspend fun drainBackgroundCompaction() {
+        if (!backgroundCompactRequested) return
+        backgroundCompactRequested = false
+        finishBackgroundCompaction(pendingBackgroundCompact)
+        pendingBackgroundCompact = null
+    }
+
+    private suspend fun finishBackgroundCompaction(instructions: String?): CompactionResult? {
+        val result = try {
+            compact(instructions)
+        } catch (_: IllegalStateException) {
+            null
+        }
+        recordBackgroundCompaction(TaskStatus.COMPLETED)
         return result
+    }
+
+    private suspend fun recordBackgroundCompaction(status: TaskStatus) {
+        val runtime = durable ?: return
+        runtime.store.commit(runtime.lease) {
+            putTask(
+                TaskRecord(
+                    id = "compact-${binding.sessionId}",
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.COMPACTION,
+                    background = true,
+                    replay = ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("background", true) },
+                    status = status,
+                )
+            )
+        }
     }
 
     /** Invoke a granted plugin command from the host. Prompt text and model output never dispatch commands. */
@@ -445,6 +540,18 @@ class ExecutionHost(
             active = run
             observed.value = run.attempt
         }
+        durable?.store?.commit(durable.lease) {
+            putTask(
+                TaskRecord(
+                    id = run.attempt.id,
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.EXTENSION,
+                    replay = ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                    status = TaskStatus.RUNNING,
+                )
+            )
+        }
         try {
             return block(run)
         } finally {
@@ -458,6 +565,21 @@ class ExecutionHost(
                     }
                     active = null
                     observed.value = null
+                    durable?.let { runtime ->
+                        if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
+                        else runtime.store.commit(runtime.lease) {
+                            putTask(
+                                TaskRecord(
+                                    id = run.attempt.id,
+                                    sessionId = binding.sessionId,
+                                    kind = TaskKind.EXTENSION,
+                                    replay = ReplayPolicy.SAFE,
+                                    checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                                    status = TaskStatus.COMPLETED,
+                                )
+                            )
+                        }
+                    }
                     try {
                         pending?.let { pending = null; schedule(it) }
                     } finally {
@@ -582,3 +704,49 @@ private fun freezeModelTargets(model: Model, targets: List<HostModelTarget>): Li
         target
     }
 }
+
+private fun memoizingAuthorizer(authorizer: Authorizer, durable: DurableRuntime?): Authorizer {
+    if (durable == null) return authorizer
+    return Authorizer { operation ->
+        val key = MemoKey(operation.key.callId, "authorize")
+        durable.runner.get(durable.sessionId, key)?.let { stored ->
+            return@Authorizer if (stored["allow"] == JsonPrimitive(true)) Permission.Allow
+            else Permission.Deny(stored.string("reason").orEmpty())
+        }
+        val permission = authorizer.authorize(operation)
+        durable.runner.putIfAbsent(
+            durable.lease, key,
+            buildJsonObject {
+                put("allow", permission is Permission.Allow)
+                if (permission is Permission.Deny) put("reason", permission.reason)
+            },
+        )
+        permission
+    }
+}
+
+private fun memoizingHooks(hooks: SessionHooks?, durable: DurableRuntime?): SessionHooks? {
+    if (hooks == null || durable == null) return hooks
+    return SessionHooks(
+        handles = hooks.handles,
+        onEntry = hooks.onEntry,
+        onError = hooks.onError,
+    ) { event, preview ->
+        val taskId = event.messageEntryId ?: event.phase.wireName
+        val key = MemoKey(taskId, event.phase.wireName)
+        durable.runner.get(durable.sessionId, key)?.let { return@SessionHooks decodeDecision(it) }
+        val decision = hooks.onBoundary(event, preview)
+        durable.runner.putIfAbsent(durable.lease, key, encodeDecision(decision))
+        decision
+    }
+}
+
+private fun encodeDecision(decision: BoundaryDecision) = buildJsonObject {
+    put("continueRun", decision.continueRun)
+    putJsonArray("entries") { decision.entries.forEach { add(it) } }
+}
+
+private fun decodeDecision(value: JsonObject) = BoundaryDecision(
+    entries = value["entries"]?.jsonArray?.map { it.jsonObject }.orEmpty(),
+    continueRun = value["continueRun"] == JsonPrimitive(true),
+)

@@ -6,6 +6,7 @@ import cc.unitmesh.autodev.durable.ViewDelta
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -15,14 +16,15 @@ class StoreConversationView(
 ) {
     suspend fun snapshot(): ConversationSnapshot {
         val loaded = store.load(sessionId)
-        val seq = loaded?.seq ?: 0
+        val entries = store.readEntries(sessionId)
+        val seq = entries.lastOrNull()?.seq ?: loaded?.seq ?: 0
         return ConversationSnapshot(
             seq,
             buildJsonObject {
                 put("sessionId", sessionId)
                 put("seq", seq)
                 put("leafId", loaded?.leafId)
-                put("entries", loaded?.entries?.size ?: 0)
+                put("entries", buildJsonArray { entries.forEach { add(it.entry) } })
             },
         )
     }
@@ -30,20 +32,19 @@ class StoreConversationView(
     fun watch(afterSeq: Long? = null): Flow<ViewDelta> = flow {
         var cursor = afterSeq ?: snapshot().seq
         while (true) {
-            val loaded = store.load(sessionId)
-            val seq = loaded?.seq ?: 0
-            if (seq > cursor) {
+            val fresh = store.readEntries(sessionId, cursor)
+            if (fresh.isNotEmpty()) {
+                val seq = fresh.last().seq
                 emit(
                     ViewDelta(
                         seq,
-                        listOf(
+                        fresh.map { stored ->
                             buildJsonObject {
                                 put("sessionId", sessionId)
-                                put("from", cursor)
-                                put("to", seq)
-                                put("leafId", loaded?.leafId)
+                                put("seq", stored.seq)
+                                put("entry", stored.entry)
                             }
-                        ),
+                        },
                     )
                 )
                 cursor = seq

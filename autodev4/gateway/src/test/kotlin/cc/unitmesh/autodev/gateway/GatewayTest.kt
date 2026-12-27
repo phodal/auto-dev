@@ -66,4 +66,33 @@ class GatewayTest {
         assertTrue(snapshot.bodyAsText().contains("sess1"))
         store.close()
     }
+
+    @Test fun lateJoinSnapshotIncludesCommittedEntries() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess1", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess1")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess1", "writer")
+        store.bind(lease, binding, header)
+        store.commit(lease) {
+            appendEntry(buildJsonObject {
+                put("type", "custom")
+                put("id", "root")
+                put("parentId", JsonNull)
+                put("customType", "note")
+            })
+            select("root")
+        }
+        val view = StoreConversationView(store, "sess1")
+        val snapshot = view.snapshot()
+        assertTrue(snapshot.seq > 0)
+        assertTrue(snapshot.view.toString().contains("root"))
+        val replay = view.watch(0).take(1).toList()
+        assertEquals(snapshot.seq, replay.single().seq)
+        store.close()
+    }
 }

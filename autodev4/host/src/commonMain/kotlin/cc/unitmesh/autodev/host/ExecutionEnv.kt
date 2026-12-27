@@ -1,25 +1,19 @@
 package cc.unitmesh.autodev.host
 
+import cc.unitmesh.autodev.coding.tools.FileOperations
+import cc.unitmesh.autodev.coding.tools.ProcessOperations
+import cc.unitmesh.autodev.coding.tools.SearchOperations
+
 /** Execution location selected by [ExecutionBinding.target]. Offline targets fail instead of switching. */
 interface ExecutionEnv {
     val target: String
+    val files: FileOperations
+    val search: SearchOperations
+    val process: ProcessOperations?
 }
 
 fun interface ExecutionEnvFactory {
     suspend fun create(binding: ExecutionBinding): ExecutionEnv
-}
-
-class LocalJvmExecutionEnv(
-    override val target: String = "local-jvm",
-) : ExecutionEnv
-
-object LocalJvmExecutionEnvFactory : ExecutionEnvFactory {
-    override suspend fun create(binding: ExecutionBinding): ExecutionEnv {
-        require(binding.target == "local-jvm" || binding.target == "local") {
-            "Execution target ${binding.target} is offline or unavailable"
-        }
-        return LocalJvmExecutionEnv(binding.target)
-    }
 }
 
 class MappedExecutionEnvFactory(

@@ -10,6 +10,7 @@ import org.jetbrains.kotlin.gradle.targets.wasm.nodejs.WasmNodeJsRootPlugin
 plugins {
     alias(libs.plugins.multiplatform) apply false
     alias(libs.plugins.kotlin.jvm) apply false
+    alias(libs.plugins.kotlin.serialization) apply false
     alias(libs.plugins.android.multiplatform) apply false
 }
 
@@ -38,7 +39,7 @@ subprojects {
             }
         }
     }
-    if (name == "cli" || name == "storage-sqlite" || name == "storage-postgres" || name == "gateway") return@subprojects
+    if (name == "cli" || name == "storage-sqlite" || name == "storage-postgres" || name == "gateway" || name == "worker") return@subprojects
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "com.android.kotlin.multiplatform.library")
     extensions.configure<KotlinMultiplatformExtension> {

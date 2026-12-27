@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.host.jvm
 import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.*
+import cc.unitmesh.autodev.durable.DocumentRef
 import cc.unitmesh.autodev.host.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -178,6 +179,10 @@ internal class DurableReceiptStore(
         check(lookup(operation) == Receipt.Unknown) { "No matching outstanding operation" }
         store.commit(lease) {
             completeReceipt(operation.key.attemptId, operation.key.callId, stored.signature, result.fields)
+            putDocument(
+                DocumentRef("tool-result", binding.sessionId, operation.key.callId),
+                result.fields,
+            )
         }
     }
 

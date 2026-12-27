@@ -171,6 +171,22 @@ class PostgresDurableStore private constructor(
         }
     }
 
+    override suspend fun readEntries(sessionId: String, fromSeq: Long): List<StoredEntry> = exclusive {
+        connection.prepareStatement(
+            "SELECT seq, payload FROM journal WHERE session_id = ? AND seq > ? ORDER BY seq"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setLong(2, fromSeq)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        add(StoredEntry(rows.getLong(1), Json.parseToJsonElement(rows.getString(2)).jsonObject))
+                    }
+                }
+            }
+        }
+    }
+
     override suspend fun lookupReceipt(sessionId: String, attemptId: String, callId: String): DurableReceipt? =
         exclusive { readReceipt(sessionId, attemptId, callId) }
 
@@ -393,7 +409,10 @@ class PostgresDurableStore private constructor(
         }
         for ((requestId, submission) in transaction.submissions) {
             connection.prepareStatement(
-                "INSERT INTO submissions(session_id, request_id, payload_json) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+                """
+                INSERT INTO submissions(session_id, request_id, payload_json) VALUES (?, ?, ?)
+                ON CONFLICT (session_id, request_id) DO UPDATE SET payload_json = excluded.payload_json
+                """.trimIndent()
             ).use { statement ->
                 statement.setString(1, sessionId)
                 statement.setString(2, requestId)

@@ -35,6 +35,8 @@ data class DurableSnapshot(
     val seq: Long,
 )
 
+data class StoredEntry(val seq: Long, val entry: JsonObject)
+
 /**
  * Single-writer ownership of one session. [token] increases on every successful acquire.
  * A writer that lost the lease cannot commit, even if it still holds this object.
@@ -122,6 +124,8 @@ sealed interface ReceiptMutation {
 interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun bind(lease: SessionLease, binding: DurableBinding, header: JsonObject)
     suspend fun load(sessionId: String): DurableSnapshot?
+    /** Journal rows with seq greater than [fromSeq]. Callers can keep only the active working set. */
+    suspend fun readEntries(sessionId: String, fromSeq: Long = 0): List<StoredEntry>
     suspend fun lookupReceipt(sessionId: String, attemptId: String, callId: String): DurableReceipt?
     /**
      * Atomically reserve a missing receipt and return the previous record.

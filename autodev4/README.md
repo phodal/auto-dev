@@ -109,7 +109,8 @@ Older `mpp-*` entry points remain in the repository so existing products keep wo
 | `storage-sqlite` | JVM SQLite backend for DurableStore, receipts, and leases |
 | `storage-postgres` | JVM PostgreSQL backend for DurableStore, leases, memos, and documents |
 | `host` | Session ownership, execution location, authorization, receipts, plugin lifecycle |
-| `gateway` | Ktor session API and multiplayer `ConversationView.watch()` |
+| `gateway` | Ktor session API, snapshot/delta watch, submit, steer, and follow-up |
+| `worker` | Remote execution plane. Authorization and receipts stay on the host |
 | `cli` | JVM executable `autodev3`, including prompt mode and `acp` |
 
 Local workspace, Bash, search, and session directories currently live in `host` JVM sources. Node file and process tools live in `coding-agent` JS sources.
