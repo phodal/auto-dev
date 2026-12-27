@@ -354,6 +354,58 @@ class GatewayTest {
         host.close()
         store.close()
     }
+
+    @Test fun submitIsIdempotentForTheSameRequestId() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess1", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess1")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess1", "writer")
+        store.bind(lease, binding, header)
+        val manager = SessionManager.inMemory("/workspace", "sess1")
+        manager.attachJournal(
+            select = { leaf -> kotlinx.coroutines.runBlocking { store.commit(lease) { select(leaf) } } },
+            write = { entry ->
+                kotlinx.coroutines.runBlocking {
+                    store.commit(lease) {
+                        appendEntry(entry)
+                        select(entry["id"].toString().trim('"'))
+                    }
+                }
+            },
+        )
+        var calls = 0
+        val model = Model("fixture", "local", "test")
+        val host = ExecutionHost(
+            ExecutionBinding("owner", "sess1", "local", "/workspace"),
+            manager, model, ModelStream { _, _ ->
+                calls++
+                Message.assistant(model, listOf(textBlock("once")))
+            },
+            emptyList(), Authorizer { Permission.Allow },
+            durable = DurableRuntime(store, lease),
+        )
+        val sessions = GatewaySessions()
+        sessions.register(host)
+        application { gateway(store, sessions) }
+        val first = client.post("/sessions/sess1/submit") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"text":"hello","requestId":"req-1"}""")
+        }
+        assertEquals(HttpStatusCode.OK, first.status, first.bodyAsText())
+        val second = client.post("/sessions/sess1/submit") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"text":"hello","requestId":"req-1"}""")
+        }
+        assertEquals(HttpStatusCode.OK, second.status, second.bodyAsText())
+        assertEquals(1, calls)
+        host.close()
+        store.close()
+    }
 }
 
 private suspend fun nextSseData(channel: io.ktor.utils.io.ByteReadChannel): String = withTimeout(5_000) {
