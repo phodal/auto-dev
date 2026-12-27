@@ -4,19 +4,21 @@ The default branch is **`autodev3`**. It contains **AutoDev 3**, a **WIP (Work i
 
 ## AutoDev 3 (WIP)
 
-AutoDev 3 is a Kotlin Multiplatform coding-agent runtime decoupled from IDEs. The independent Gradle build lives in [`autodev3/`](autodev3/). It does not import the older `mpp-core`, Koog, DevIns, UI, or test modules. A machine without JetBrains products can run the same JVM CLI; editors connect as ACP clients over stdio.
+AutoDev 3 is a Kotlin Multiplatform coding agent you can run without an IDE. Start in [`autodev3/`](autodev3/): build the JVM CLI, point it at a model endpoint, and work inside a local workspace. Editors can attach later as ACP clients over stdio.
 
 ```text
-IDE / editor  -- ACP stdio -->  cli (JVM)
-CLI / ACP                   -->  host (authorization, receipts, plugins, session ownership)
-Node SDK                    -->  coding-agent JS exports
-host                        -->  coding-agent --> agent --> ai
-                                                     \-> schema
+You / editor
+    |  CLI prompt, or ACP stdio from an IDE
+    v
+cli  ->  host  ->  coding-agent  ->  agent  ->  ai
+                                      \-> schema
 ```
 
-Compile order is `schema` → `ai` → `agent` → `coding-agent` → `host` → `cli`. The host binds workspace, principal, and tool versions for each run. Writes go through authorization and receipts. Session journals stay outside the workspace.
+The host binds the workspace and permissions for each run. File writes go through authorization and receipts. Session history is stored outside the project directory.
 
-Current implementation focus is the JVM CLI/ACP host and the Node SDK. Android, iOS, and Wasm targets are declared in the KMP build; those platforms do not yet have a local workspace host or standalone CLI. JetBrains Air / AI Assistant verification is still open. Details, commands, and the current acceptance record are in [`autodev3/README.md`](autodev3/README.md) and [`autodev3/ARCHITECTURE.md`](autodev3/ARCHITECTURE.md).
+Today you can use the JVM CLI, the ACP stdio server, and the Node SDK. Android, iOS, and Wasm targets exist in the KMP build, and those platforms do not yet ship a local workspace host or standalone CLI. JetBrains Air / AI Assistant verification is still open.
+
+Install, usage, architecture, and the current acceptance record: [`autodev3/README.md`](autodev3/README.md). Design details: [`autodev3/ARCHITECTURE.md`](autodev3/ARCHITECTURE.md).
 
 ## AutoDev Xiuper and earlier products
 
