@@ -188,3 +188,63 @@ test("per-factory load freezes capability and copied SDK options cannot widen a 
   host.execCommand = fakeExec(calls);
   await assert.rejects(() => api.exec("copied", []), /not authorized/);
 });
+
+function holdUntilAbort(calls, onAbort) {
+  return async (command, args, cwd, options) => {
+    calls.push(command);
+    if (!String(command).startsWith("hold")) {
+      return { stdout: command, stderr: "", code: 0, killed: false, truncated: false };
+    }
+    await new Promise(resolve => {
+      const finish = () => {
+        onAbort(command);
+        resolve();
+      };
+      if (options?.signal?.aborted) finish();
+      else options.signal.addEventListener("abort", finish, { once: true });
+    });
+    return { stdout: "", stderr: "", code: 143, killed: true, truncated: false };
+  };
+}
+
+test("invalidate abort listeners cannot reenter a captured factory exec", { timeout: 5000 }, async () => {
+  const calls = [];
+  const runtime = jsCreateExtensionRuntime();
+  let api;
+  let nested;
+  runtime.execCommand = holdUntilAbort(calls, () => { nested = api.exec("reenter", []); });
+  await jsLoadExtensionFromFactory(pi => { api = pi; }, runtime, "<reenter>", undefined);
+  const running = api.exec("hold", []);
+  runtime.invalidate();
+  runtime.invalidate();
+  assert.equal((await running).killed, true);
+  await assert.rejects(() => nested, stale);
+  await assert.rejects(() => api.exec("late", []), stale);
+  assert.deepEqual(calls, ["hold"]);
+});
+
+test("owned reload cannot reenter captured exec while retiring the previous generation", { timeout: 5000 }, async t => {
+  const calls = [];
+  let loaderApi;
+  let factoryApi;
+  let nestedLoader;
+  let nestedFactory;
+  const execCommand = holdUntilAbort(calls, command => {
+    if (command === "hold-loader") nestedLoader = loaderApi.exec("reenter-loader", []);
+    if (command === "hold-factory") nestedFactory = factoryApi.exec("reenter-factory", []);
+  });
+  const loader = await load({ execCommand, factories: [pi => { loaderApi = pi; }] });
+  t.after(() => loader.dispose());
+  const runtime = loader.getExtensions().runtime;
+  await jsLoadExtensionFromFactory(pi => { factoryApi = pi; }, runtime, "<owned>", undefined, { execCommand });
+  const loaderHold = loaderApi.exec("hold-loader", []);
+  const factoryHold = factoryApi.exec("hold-factory", []);
+  await loader.reload();
+  assert.equal((await loaderHold).killed, true);
+  assert.equal((await factoryHold).killed, true);
+  await assert.rejects(() => nestedLoader, stale);
+  await assert.rejects(() => nestedFactory, stale);
+  assert.equal(calls.includes("reenter-loader"), false);
+  assert.equal(calls.includes("reenter-factory"), false);
+  runtime.invalidate();
+});

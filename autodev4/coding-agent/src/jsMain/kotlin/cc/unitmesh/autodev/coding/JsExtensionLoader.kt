@@ -255,9 +255,11 @@ internal class ExtensionRuntimeState {
     }
 
     fun invalidate(message: String? = null) {
+        // Mark stale before abort so abort listeners cannot reenter a captured API.
+        val first = stale == null
+        if (first) stale = message ?: STALE
         abortExec()
-        if (stale == null) {
-            stale = message ?: STALE
+        if (first) {
             for (unsubscribe in unsubscribers.toList()) {
                 try {
                     unsubscribe()

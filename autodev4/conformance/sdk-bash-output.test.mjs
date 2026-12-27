@@ -154,12 +154,14 @@ test("custom runner spills a private full log without opening a local shell", as
 test("aborted truncated bash removes the partial private log", async t => {
   const cwd = await workspace(t);
   // Other Node test workers may be spilling their own output in the system temp directory.
-  const previous = process.env.TMPDIR;
-  process.env.TMPDIR = cwd;
-  t.after(() => {
-    if (previous === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = previous;
-  });
+  for (const key of process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR"]) {
+    const previous = process.env[key];
+    process.env[key] = cwd;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
   const ready = Promise.withResolvers();
   const controller = new AbortController();
   const tool = portableBash(cwd, {
