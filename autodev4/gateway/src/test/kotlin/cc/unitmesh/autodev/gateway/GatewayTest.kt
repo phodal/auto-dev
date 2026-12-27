@@ -67,6 +67,39 @@ class GatewayTest {
         store.close()
     }
 
+    @Test fun takeoverResumesUnfinishedTasksAndReleasesTheLease() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess1", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess1")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess1", "writer")
+        store.bind(lease, binding, header)
+        store.commit(lease) {
+            putTask(
+                cc.unitmesh.autodev.durable.TaskRecord(
+                    id = "tool-1",
+                    sessionId = "sess1",
+                    kind = cc.unitmesh.autodev.durable.TaskKind.TOOL_CALL,
+                    replay = cc.unitmesh.autodev.durable.ReplayPolicy.AT_MOST_ONCE,
+                    checkpoint = buildJsonObject { put("call", "c1") },
+                    status = cc.unitmesh.autodev.durable.TaskStatus.RUNNING,
+                )
+            )
+        }
+        lease.release()
+        application { gateway(store) }
+        val takeover = client.post("/sessions/sess1/takeover?owner=node-b")
+        assertEquals(HttpStatusCode.OK, takeover.status, takeover.bodyAsText())
+        assertEquals(0, store.unfinishedTasks("sess1").size)
+        val next = client.post("/sessions/sess1/lease?owner=node-c&ttlMillis=30000")
+        assertEquals(HttpStatusCode.OK, next.status, next.bodyAsText())
+        store.close()
+    }
+
     @Test fun lateJoinSnapshotIncludesCommittedEntries() = runTest {
         val store = MemoryDurableStore { 1_000 }
         val binding = DurableBinding("owner", "sess1", "local", "/workspace")

@@ -99,11 +99,14 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
                 ?: return@post call.respond(HttpStatusCode.BadRequest, "owner required")
             try {
                 val lease = store.acquire(id, owner)
-                StoreTaskRunner(store).resumeUnfinished(lease)
-                sessions.host(id)?.resume()
-                call.respond(
-                    """{"sessionId":"${lease.sessionId}","owner":"${lease.owner}","token":${lease.token.value}}"""
-                )
+                try {
+                    StoreTaskRunner(store).resumeUnfinished(lease)
+                    call.respond(
+                        """{"sessionId":"${lease.sessionId}","owner":"${lease.owner}","token":${lease.token.value}}"""
+                    )
+                } finally {
+                    lease.release()
+                }
             } catch (failure: IllegalStateException) {
                 call.respond(HttpStatusCode.Conflict, failure.message ?: "lease held")
             }
