@@ -15,6 +15,7 @@ export * from "./process.mjs";
 export * from "./messages.mjs";
 export * from "./prompt.mjs";
 export * from "./usage.mjs";
+export * from "./json-events.mjs";
 export * from "./model-resolver.mjs";
 
 // Resolve at request time so a model switch also changes the wire protocol.

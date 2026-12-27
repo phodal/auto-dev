@@ -157,6 +157,9 @@ export const suites = {
       "suite/regressions/6019-explicit-provider-retry-message",
       "suite/regressions/6904-dns-transport-retry",
       "suite/regressions/7150-rpc-prompt-during-compaction",
+      "suite/regressions/7290-json-stream-linear",
+      "suite/regressions/7911-json-stream-usage",
+      "suite/regressions/7925-toolcall-start-metadata",
       "suite/regressions/8409-aborted-tool-auth-setup",
       "suite/regressions/9154-prompt-during-tree-navigation",
       "suite/regressions/9178-tree-during-compaction",
@@ -168,7 +171,7 @@ export const suites = {
       "coding-agent/src/core/session-cwd.ts", "coding-agent/src/core/model-runtime.ts",
       "coding-agent/src/core/sdk.ts", "coding-agent/src/core/tools/bash.ts",
       "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts",
-      "coding-agent/src/core/messages.ts"],
+      "coding-agent/src/core/messages.ts", "coding-agent/src/modes/json-event.ts"],
   },
   sessions: {
     package: "coding-agent",

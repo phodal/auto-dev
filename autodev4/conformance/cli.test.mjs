@@ -158,6 +158,12 @@ test("two real CLI processes share a journal and narrow their capabilities on re
   assert.equal(result.status, 0, result.err);
   const events = result.out.trim().split("\n").map(line => JSON.parse(line));
   assert.equal(events[0].type, "agent_start");
+  const updates = events.filter(event => event.type === "message_update");
+  assert.ok(updates.length);
+  assert.ok(updates.every(({ message, assistantMessageEvent }) => !message && !("partial" in assistantMessageEvent)));
+  const starts = updates.map(event => event.assistantMessageEvent).filter(frame => frame.type === "toolcall_start");
+  assert.deepEqual(starts.map(frame => frame.toolName), ["read", "edit"]);
+  assert.ok(starts.every(frame => typeof frame.id === "string" && frame.id));
   assert.equal(events.at(-1).type, "agent_end");
   assert.equal(events.at(-1).messages.at(-1).content[0].text, "updated");
   assert.deepEqual(events.filter(e => e.type === "tool_execution_end").map(e => [e.toolName, e.isError]),

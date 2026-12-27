@@ -3,8 +3,8 @@
 package cc.unitmesh.autodev.cli
 
 import cc.unitmesh.autodev.agent.AgentEvent
-import cc.unitmesh.autodev.agent.toJson
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.toJsonEvent
 import cc.unitmesh.autodev.host.Effect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -98,7 +98,7 @@ private class CliOutput(private val json: Boolean, private val out: PrintStream,
 
     fun event(event: AgentEvent) {
         if (json) {
-            out.println(event.toJson())
+            out.println(toJsonEvent(event))
             return
         }
         when (event) {
