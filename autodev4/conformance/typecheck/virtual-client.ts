@@ -187,7 +187,7 @@ export function checkContracts(runtime: ModelRuntime, request: ModelRouteRequest
   ModelRuntime.create({ allowModelNetwork: true });
   // @ts-expect-error Remote catalog lookup is not supported.
   ModelRuntime.create({ catalogBaseUrl: "https://catalog.test" });
-  // @ts-expect-error Disk model stores are not supported.
+  // @ts-expect-error Disk model stores require a host opener.
   ModelRuntime.create({ modelsStorePath: "/tmp/models-store.json" });
   // @ts-expect-error Credential stores must implement read, list, modify and delete.
   ModelRuntime.create({ credentials: {} });

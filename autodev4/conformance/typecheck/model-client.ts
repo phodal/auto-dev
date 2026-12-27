@@ -130,7 +130,7 @@ export function checkContracts(config: ModelConfig, runtime: ModelRuntime, servi
   ModelRuntime.create({ modelsPath: catalogPath, authPath: "/tmp/auth.json" });
   // @ts-expect-error Network catalog refresh stays disabled.
   ModelRuntime.create({ modelsPath: catalogPath, allowModelNetwork: true });
-  // @ts-expect-error Disk model stores are not supported.
+  // @ts-expect-error Disk model stores require a host opener.
   ModelRuntime.create({ modelsStorePath: "/tmp/models-store.json" });
   // @ts-expect-error Models stores need read, write and delete.
   ModelRuntime.create({ modelsStore: { async read() { return undefined; } } });
@@ -156,7 +156,7 @@ export function checkContracts(config: ModelConfig, runtime: ModelRuntime, servi
   services.apiProviders;
   // @ts-expect-error Session services do not expose a controller.
   services.controller;
-  // @ts-expect-error Disk store paths stay rejected on session services.
+  // @ts-expect-error Session services also require a host opener for disk paths.
   const diskStore: CreateAgentSessionServicesOptions = { cwd: "/tmp/session", modelsStorePath: "/tmp/models-store.json" };
   // @ts-expect-error Network discovery stays disabled on session services.
   const networked: CreateAgentSessionServicesOptions = { cwd: "/tmp/session", allowModelNetwork: true };

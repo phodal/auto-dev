@@ -1,35 +1,10 @@
-export interface ImageResizeOptions {
-  maxWidth?: number;
-  maxHeight?: number;
-  maxBytes?: number;
-  jpegQuality?: number;
-}
+import type {
+  ImageContentBlock, ImageResizeOptions, ProcessImageOptions, ProcessImageResult, ResizedImage,
+} from "./image-normalization.mjs";
 
-export interface ProcessImageOptions {
-  autoResizeImages?: boolean;
-  resizeOptions?: ImageResizeOptions;
-}
-
-export type ProcessImageResult =
-  | { ok: true; data: string; mimeType: string; hints: string[] }
-  | { ok: false; message: string };
-
-export interface ResizedImage {
-  data: string;
-  mimeType: string;
-  originalWidth: number;
-  originalHeight: number;
-  width: number;
-  height: number;
-  wasResized: boolean;
-}
-
-export interface ImageContentBlock {
-  type: string;
-  text?: string;
-  data?: string;
-  mimeType?: string;
-}
+export type {
+  ImageContentBlock, ImageResizeOptions, ProcessImageOptions, ProcessImageResult, ResizedImage,
+};
 
 export interface ImageWorker {
   processImage(
