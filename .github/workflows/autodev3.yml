@@ -1,0 +1,85 @@
+name: AutoDev 3
+
+on:
+  push:
+    branches: [ autodev3 ]
+    paths:
+      - 'autodev3/**'
+      - '.github/workflows/autodev3.yml'
+  pull_request:
+    paths:
+      - 'autodev3/**'
+      - '.github/workflows/autodev3.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jvm:
+    name: JVM / CLI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: autodev3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Gradle Wrapper Validation
+        uses: gradle/actions/wrapper-validation@v4
+        with:
+          wrapper-path: autodev3/gradle/wrapper
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: autodev3/.node-version
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Code Mode sidecar
+        run: ./gradlew :codemode:installCodemodeSidecar
+
+      - name: Test JVM modules and install CLI
+        run: >
+          ./gradlew --max-workers=2
+          :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest
+          :codemode:jvmTest :host:jvmTest :cli:test :host:installCli
+
+      - name: CLI help
+        run: ./host/build/install/autodev3/bin/autodev3 --help
+
+  js:
+    name: JS Node
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: autodev3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: autodev3/.node-version
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test JS Node host
+        run: ./gradlew --max-workers=2 :host:jsNodeTest :host:wasmJsNodeTest

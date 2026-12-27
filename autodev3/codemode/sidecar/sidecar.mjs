@@ -1,0 +1,252 @@
+#!/usr/bin/env node
+// QuickJS WASM guest runtime. The VM has no filesystem, network, process, or module loader.
+// The only way out is the JSON-lines host callback on stdin/stdout.
+import { createInterface } from "node:readline";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { JSException, MAX_STACK_SIZE, QuickJS } from "quickjs-wasi";
+
+const PRELUDE = `(function (bridge, toolsJson) {
+  "use strict";
+  const pending = new Map();
+  let nextId = 1;
+  let finished = false;
+  function request(kind, name, args) {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      bridge("call", String(id), kind, name, JSON.stringify(args === undefined ? {} : args));
+    });
+  }
+  const catalog = JSON.parse(toolsJson);
+  const tools = Object.create(null);
+  for (const tool of catalog) {
+    tools[tool.name] = (args) => request("tool", tool.name, args == null ? {} : args);
+  }
+  tools.codemode = (args) => request("tool", "codemode", args == null ? {} : args);
+  Object.freeze(tools);
+  const helpers = Object.freeze({
+    settle(id, ok, payload) {
+      const waiter = pending.get(Number(id));
+      if (!waiter) return;
+      pending.delete(Number(id));
+      if (ok) waiter.resolve(payload ? JSON.parse(payload) : undefined);
+      else waiter.reject(new Error(String(payload || "tool failed")));
+    },
+    run(fn) {
+      Promise.resolve().then(fn).then(
+        (value) => {
+          finished = true;
+          bridge("done", true, value === undefined ? "" : JSON.stringify(value));
+        },
+        (error) => {
+          finished = true;
+          const message = error && error.message ? String(error.message) : String(error);
+          const stack = error && error.stack ? String(error.stack) : message;
+          bridge("done", false, JSON.stringify({
+            name: error && error.name ? String(error.name) : "Error",
+            message,
+            stack
+          }));
+        }
+      );
+    },
+    stalled() {
+      if (!finished && pending.size === 0) {
+        finished = true;
+        bridge("done", false, JSON.stringify({
+          name: "Error",
+          message: "Script is waiting on a promise that cannot settle"
+        }));
+      }
+    }
+  });
+  globalThis.tools = tools;
+  globalThis.ALL_TOOLS = Object.freeze(catalog.map((tool) => Object.freeze({
+    name: tool.name,
+    description: tool.description || ""
+  })));
+  globalThis.text = (value) => {
+    bridge("output", "text", typeof value === "string" ? value : JSON.stringify(value));
+  };
+  const write = (...args) => globalThis.text(args.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(" "));
+  globalThis.console = Object.freeze({ log: write, info: write, warn: write, error: write, debug: write });
+  for (const name of ["api", "searchTools", "describeTool", "describeNamespace"]) {
+    globalThis[name] = (...args) => request("discover", name, args);
+  }
+  for (const name of ["std", "os", "scriptArgs"]) {
+    try { delete globalThis[name]; } catch (_) {}
+  }
+  return helpers;
+})`;
+
+function post(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+function discardOutput(memory) {
+  return {
+    fd_write(_fd, iovsPtr, iovsLen, nwrittenPtr) {
+      const view = new DataView(memory.buffer);
+      let written = 0;
+      for (let i = 0; i < iovsLen; i++) written += view.getUint32(iovsPtr + i * 8 + 4, true);
+      view.setUint32(nwrittenPtr, written, true);
+      return 0;
+    }
+  };
+}
+
+function describeException(error) {
+  if (error instanceof JSException) {
+    const head = error.message ? `${error.name}: ${error.message}` : error.name;
+    const stack = error.stack?.trimEnd();
+    return { name: error.name, message: error.message, stack: stack ? `${head}\n${stack}` : head };
+  }
+  return { name: "Error", message: error instanceof Error ? error.message : String(error), stack: error instanceof Error ? error.stack : undefined };
+}
+
+const wasmPath = createRequire(import.meta.url).resolve("quickjs-wasi/quickjs.wasm");
+const wasm = await WebAssembly.compile(await readFile(wasmPath));
+
+post({ type: "ready", pid: process.pid });
+
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const inbox = [];
+let notify = null;
+lines.on("line", (line) => {
+  inbox.push(line);
+  if (notify) {
+    const resume = notify;
+    notify = null;
+    resume();
+  }
+});
+function nextLine() {
+  if (inbox.length) return Promise.resolve(inbox.shift());
+  return new Promise((resolve) => {
+    notify = () => resolve(inbox.shift());
+  });
+}
+
+const start = JSON.parse(await nextLine());
+if (start.type !== "start") {
+  post({ type: "crash", message: "Expected start message" });
+  process.exit(1);
+}
+
+const deadline = Date.now() + (Number(start.timeoutMs) > 0 ? Number(start.timeoutMs) : 60_000);
+let interrupted = false;
+const vm = await QuickJS.create({
+  wasm,
+  memoryLimit: start.memoryLimitBytes ?? 32 * 1024 * 1024,
+  maxStackSize: MAX_STACK_SIZE,
+  interruptHandler: () => interrupted || Date.now() > deadline,
+  wasi: discardOutput,
+});
+
+let api;
+let settle;
+let stalled;
+let finished = false;
+
+function drain() {
+  vm.executePendingJobs();
+  if (!finished) vm.callFunction(stalled, api).dispose();
+}
+
+const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
+  switch (kind.toString()) {
+    case "call":
+      post({
+        type: "call",
+        id: Number(a.toString()),
+        kind: b.toString(),
+        name: c.toString(),
+        args: JSON.parse(d && !d.isUndefined ? d.toString() : "{}"),
+      });
+      break;
+    case "output":
+      post({ type: "output", text: b.toString() });
+      break;
+    case "done":
+      finished = true;
+      post({
+        type: "done",
+        ok: a.toBoolean(),
+        payload: b && !b.isUndefined ? b.toString() : "",
+      });
+      break;
+  }
+  return vm.undefined;
+});
+
+try {
+  api = vm.withScope((scope) =>
+    scope.escape(
+      vm.callFunction(
+        vm.evalCode(PRELUDE, "codemode-prelude.js"),
+        vm.undefined,
+        bridge,
+        vm.newString(JSON.stringify(start.tools ?? [])),
+      ),
+    ),
+  );
+  settle = api.getProp("settle");
+  const run = api.getProp("run");
+  stalled = api.getProp("stalled");
+  let fn;
+  try {
+    fn = vm.evalCode(`(async () => {${start.code}\n})`, "codemode.js");
+  } catch (error) {
+    finished = true;
+    post({ type: "done", ok: false, payload: JSON.stringify(describeException(error)) });
+    fn = null;
+  }
+  if (fn) {
+    vm.callFunction(run, api, fn).dispose();
+    fn.dispose();
+    drain();
+  }
+} catch (error) {
+  if (interrupted || Date.now() > deadline) {
+    finished = true;
+    post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+  } else {
+    post({ type: "crash", message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
+    process.exit(1);
+  }
+}
+
+while (!finished) {
+  const raw = await nextLine();
+  if (raw == null) break;
+  const message = JSON.parse(raw);
+  if (message.type === "abort") {
+    interrupted = true;
+    break;
+  }
+  if (message.type !== "result") continue;
+  vm.withScope(() => {
+    vm.callFunction(
+      settle,
+      api,
+      vm.newNumber(message.id),
+      message.ok ? vm.true : vm.false,
+      vm.newString(message.ok ? JSON.stringify(message.value ?? null) : String(message.error ?? "tool failed")),
+    );
+  });
+  try {
+    drain();
+  } catch (error) {
+    finished = true;
+    const timedOut = interrupted || Date.now() > deadline;
+    post({
+      type: "done",
+      ok: false,
+      payload: JSON.stringify(timedOut ? { name: "Error", message: "interrupted" } : describeException(error)),
+    });
+  }
+}
+
+vm.dispose();
+process.exit(0);

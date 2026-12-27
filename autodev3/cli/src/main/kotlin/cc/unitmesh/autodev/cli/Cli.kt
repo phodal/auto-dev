@@ -38,6 +38,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
         if ("--allow-write" in flags) add(Effect.WRITE)
         if ("--allow-shell" in flags) add(Effect.PROCESS)
     }
+    val codeMode get() = "--code-mode" in flags
 
     init {
         var index = if (acp) 1 else 0
@@ -50,7 +51,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
                 }
-                "--allow-write", "--allow-shell", "--json", "--no-resources" ->
+                "--allow-write", "--allow-shell", "--json", "--no-resources", "--code-mode" ->
                     require(flags.add(key)) { label("invalidOption") }
                 else -> throw IllegalArgumentException(label("invalidOption"))
             }
@@ -131,7 +132,8 @@ internal suspend fun runCli(
         val renderer = CliOutput(cli.json, out, err)
         LocalCodingAgent.open(
             cli.root, cli.home, model(env), sessionId = cli.session, effects = cli.effects,
-            modelOptions = options, loadProjectResources = cli.resources, retryPolicy = RetryPolicy()
+            modelOptions = options, loadProjectResources = cli.resources, retryPolicy = RetryPolicy(),
+            codeMode = cli.codeMode
         ).use { agent ->
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))

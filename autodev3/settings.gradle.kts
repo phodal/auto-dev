@@ -13,4 +13,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "autodev3"
-include("schema", "ai", "agent", "coding-agent", "host", "cli")
+include("schema", "ai", "agent", "coding-agent", "codemode", "host", "cli")

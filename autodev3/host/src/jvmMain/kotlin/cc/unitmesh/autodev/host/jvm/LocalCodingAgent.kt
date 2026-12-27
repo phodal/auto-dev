@@ -6,10 +6,17 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.OpenAIChatCompletions
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.SessionHooks
+import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
+import cc.unitmesh.autodev.codemode.CODEMODE_TOOL
+import cc.unitmesh.autodev.codemode.CodeModeBroker
+import cc.unitmesh.autodev.codemode.CodeModePolicy
+import cc.unitmesh.autodev.codemode.createCodemodeTool
+import cc.unitmesh.autodev.codemode.jvm.JvmCodeModeEngines
+import cc.unitmesh.autodev.codemode.jvm.QuickJsCodeModeEngine
 import cc.unitmesh.autodev.host.*
 import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.serialization.json.JsonObject
@@ -75,7 +82,8 @@ class LocalCodingAgent private constructor(
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
-    val diagnostics: List<ResourceDiagnostic>
+    val diagnostics: List<ResourceDiagnostic>,
+    private val codeModeEngine: QuickJsCodeModeEngine? = null
 ) : AutoCloseable {
     val sessionId get() = runtime.binding.sessionId
 
@@ -94,6 +102,7 @@ class LocalCodingAgent private constructor(
     override fun close() {
         runtime.close()
         directory.close()
+        codeModeEngine?.close()
     }
 
     companion object {
@@ -114,7 +123,8 @@ class LocalCodingAgent private constructor(
             retryPolicy: RetryPolicy? = null,
             sessionHooks: SessionHooks? = null,
             createIfMissing: Boolean = true,
-            pluginGrants: List<PluginGrant> = emptyList()
+            pluginGrants: List<PluginGrant> = emptyList(),
+            codeMode: Boolean = false
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -127,11 +137,35 @@ class LocalCodingAgent private constructor(
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
+            val engine = if (codeMode) QuickJsCodeModeEngine() else null
             try {
-                val host = ExecutionHost(
-                    binding, directory.manager, model, stream, localTools(root, effects), authorizer,
+                lateinit var host: ExecutionHost
+                val policy = CodeModePolicy(
+                    allowed = { name -> host.effectOf(name) == Effect.READ && name != CODEMODE_TOOL },
+                    denyReason = { name ->
+                        when {
+                            name == CODEMODE_TOOL -> "Code Mode cannot invoke codemode from a guest script"
+                            host.effectOf(name) == null -> "Tool $name not found"
+                            else -> "Code Mode Phase 1 rejects non-read tool $name"
+                        }
+                    }
+                )
+                val nested = if (!codeMode) null else NestedToolCallRunner(
+                    CodeModeBroker.nestedHost({ host.state.tools }, { host.state.messages }, policy)
+                )
+                val registrations = localTools(root, effects).toMutableList()
+                if (codeMode) {
+                    val broker = CodeModeBroker(checkNotNull(nested), { host.state.tools }, policy)
+                    registrations += Registration(
+                        createCodemodeTool(broker, JvmCodeModeEngines(checkNotNull(engine))),
+                        Effect.READ,
+                        "1"
+                    )
+                }
+                host = ExecutionHost(
+                    binding, directory.manager, model, stream, registrations, authorizer,
                     directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
-                    sessionHooks = sessionHooks, pluginGrants = pluginGrants,
+                    sessionHooks = sessionHooks, pluginGrants = pluginGrants, nestedCalls = nested,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
@@ -147,10 +181,12 @@ class LocalCodingAgent private constructor(
                     }
                 )
                 return LocalCodingAgent(
-                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics
+                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics,
+                    engine
                 )
             } catch (e: Throwable) {
                 directory.close()
+                engine?.close()
                 throw e
             }
         }

@@ -145,7 +145,7 @@ private class AcpHost(
             LocalCodingAgent.open(
                 root, cli.home, model, sessionId = id.value, effects = cli.effects, modelOptions = options,
                 loadProjectResources = cli.resources, authorizer = updates, createIfMissing = create,
-                retryPolicy = RetryPolicy()
+                retryPolicy = RetryPolicy(), codeMode = cli.codeMode
             )
         } catch (_: Exception) {
             acpFail(label("acpSession"))

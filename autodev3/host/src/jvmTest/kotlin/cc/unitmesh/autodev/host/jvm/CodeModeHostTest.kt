@@ -1,0 +1,209 @@
+package cc.unitmesh.autodev.host.jvm
+
+import cc.unitmesh.autodev.agent.AgentEvent
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.objects
+import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
+import cc.unitmesh.autodev.host.Authorizer
+import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.Permission
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.*
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.*
+
+class CodeModeHostTest {
+    private fun workspace(test: suspend (root: Path, home: Path) -> Unit) = runBlocking {
+        val dir = Files.createTempDirectory("autodev3-codemode-").toRealPath()
+        try {
+            withTimeout(45_000) { test(Files.createDirectory(dir.resolve("repo")), dir.resolve("sessions")) }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun sse(index: Int, tool: String?, arguments: String): String {
+        val json = buildJsonObject {
+            putJsonArray("choices") {
+                addJsonObject {
+                    put("index", 0)
+                    put("finish_reason", if (tool != null) "tool_calls" else "stop")
+                    putJsonObject("delta") {
+                        if (tool == null) put("content", "Finished")
+                        else putJsonArray("tool_calls") {
+                            addJsonObject {
+                                put("index", 0)
+                                put("id", "call-$index")
+                                put("type", "function")
+                                putJsonObject("function") {
+                                    put("name", tool)
+                                    put("arguments", arguments)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return "data: $json\n\ndata: [DONE]\n\n"
+    }
+
+    private fun serve(script: String, requests: CopyOnWriteArrayList<JsonObject>): HttpServer {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/chat/completions") { connection ->
+            connection.use { exchange ->
+                requests += Json.parseToJsonElement(exchange.requestBody.readAllBytes().decodeToString()).jsonObject
+                val payload = if (requests.size == 1) {
+                    sse(0, "codemode", buildJsonObject { put("code", script) }.toString())
+                } else sse(1, null, "")
+                val data = payload.encodeToByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, data.size.toLong())
+                exchange.responseBody.write(data)
+            }
+        }
+        server.start()
+        return server
+    }
+
+    private fun model(server: HttpServer) = Model(buildJsonObject {
+        put("baseUrl", "http://127.0.0.1:${server.address.port}/v1")
+        put("id", "loopback")
+        put("provider", "local")
+        put("api", "openai-completions")
+    })
+
+    @Test fun javascriptReadsRealWorkspaceToolsAndRecordsNestedCalls() = workspace { root, home ->
+        Files.writeString(root.resolve("notes.txt"), "alpha\nbeta needle\n")
+        Files.writeString(root.resolve("readme.md"), "workspace file\n")
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = serve(
+            """
+            const listing = await tools.ls({});
+            const found = await tools.find({ pattern: "*.txt" });
+            const matches = await tools.grep({ pattern: "needle" });
+            const body = await tools.read({ path: "notes.txt" });
+            const visible = await searchTools("read");
+            text(visible);
+            return [listing, found, matches, body].join("\n---\n");
+            """.trimIndent(),
+            requests
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-read",
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true
+            ).use { agent ->
+                val run = agent.prompt("inspect the workspace with code mode")
+                val result = run.messages.single { it.role == "toolResult" }
+                assertEquals(JsonPrimitive(false), result.fields["isError"] ?: JsonPrimitive(false))
+                assertContains(result.text, "notes.txt")
+                assertContains(result.text, "beta needle")
+                assertContains(result.text, "readme.md")
+                assertContains(result.text, "read")
+                val nested = assertNotNull(result.fields["nestedCalls"] as? JsonObject)
+                val names = nested.objects("calls").map { it.string("name") }
+                assertEquals(listOf("ls", "find", "grep", "read"), names)
+                assertTrue(nested.objects("calls").all { it.string("status") == "ok" })
+                assertTrue(requests.first().objects("tools").any {
+                    it.getValue("function").jsonObject.string("name") == "codemode"
+                })
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun unauthorizedAndNonReadToolsAreRejected() = workspace { root, home ->
+        Files.writeString(root.resolve("secret.txt"), "keep")
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val denied = serve(
+            """
+            try { await tools.read({ path: "secret.txt" }); return "leaked"; }
+            catch (error) { return String(error); }
+            """.trimIndent(),
+            requests
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(denied), sessionId = "codemode-deny",
+                authorizer = Authorizer { operation ->
+                    if (operation.toolName == "codemode") Permission.Allow else Permission.Deny("denied by host")
+                },
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true
+            ).use { agent ->
+                val result = agent.prompt("try read").messages.single { it.role == "toolResult" }
+                assertContains(result.text, "denied by host")
+                val nested = assertNotNull(result.fields["nestedCalls"] as? JsonObject)
+                assertEquals("error", nested.objects("calls").single().string("status"))
+            }
+        } finally {
+            denied.stop(0)
+        }
+
+        val writes = CopyOnWriteArrayList<JsonObject>()
+        val writeServer = serve(
+            """
+            try { await tools.write({ path: "secret.txt", content: "changed" }); return "wrote"; }
+            catch (error) { return String(error); }
+            """.trimIndent(),
+            writes
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(writeServer), sessionId = "codemode-write",
+                effects = setOf(Effect.READ, Effect.WRITE),
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true
+            ).use { agent ->
+                val result = agent.prompt("try write").messages.single { it.role == "toolResult" }
+                assertContains(result.text, "non-read tool write")
+                assertEquals("keep", Files.readString(root.resolve("secret.txt")))
+                val visible = writeServer.let { agent.runtime.state.tools.map { tool -> tool.name } }
+                assertContains(visible, "write")
+                assertFalse(result.text.contains("wrote"))
+            }
+        } finally {
+            writeServer.stop(0)
+        }
+    }
+
+    @Test fun recursiveCodemodeIsRejectedAndOutputIsTruncated() = workspace { root, home ->
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = serve(
+            """
+            try { await tools.codemode({ code: "return 1" }); }
+            catch (error) { text(String(error)); }
+            return "x".repeat(${DEFAULT_MAX_BYTES + 2048});
+            """.trimIndent(),
+            requests
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-limits",
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true
+            ).use { agent ->
+                val events = mutableListOf<AgentEvent>()
+                agent.runtime.subscribe { event, _ -> events += event }
+                val result = agent.prompt("limits").messages.single { it.role == "toolResult" }
+                assertContains(result.text, "cannot invoke")
+                assertContains(result.text, "truncated")
+                assertTrue(result.text.encodeToByteArray().size < DEFAULT_MAX_BYTES + 512)
+                val nested = assertNotNull(result.fields["nestedCalls"] as? JsonObject)
+                assertEquals("codemode", nested.objects("calls").single().string("name"))
+                assertEquals("error", nested.objects("calls").single().string("status"))
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+}

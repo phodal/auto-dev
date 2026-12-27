@@ -11,7 +11,10 @@ import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
+import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
+import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.coding.usage.combineUsage
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -37,7 +40,7 @@ class ExecutionHost(
     manager: SessionManager,
     model: Model,
     stream: ModelStream,
-    registrations: List<Registration>,
+    private val registrations: List<Registration>,
     private val authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
     systemPrompt: String? = null,
@@ -48,7 +51,8 @@ class ExecutionHost(
     systemSections: ((AgentState) -> JsonObject)? = null,
     retryPolicy: RetryPolicy? = null,
     sessionHooks: SessionHooks? = null,
-    pluginGrants: List<PluginGrant> = emptyList()
+    pluginGrants: List<PluginGrant> = emptyList(),
+    nestedCalls: NestedToolCallRunner? = null
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -71,6 +75,7 @@ class ExecutionHost(
     private val loader = PluginLoader(binding, pluginGrants, registrations.map { it.tool.name }.toSet()) {
         pluginError.value = it
     }
+    private val registeredEffects = MutableStateFlow(registrations.associate { it.tool.name to it.effect })
     private val fixedTools = registrations.map { registration ->
         registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
     }
@@ -85,7 +90,8 @@ class ExecutionHost(
         manager,
         LoopConfig(
             model, stream, thinkingLevel, options = options, hooks = hooks,
-            finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
+            finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null },
+            finalizeMessage = { message -> attachNestedCalls(message) }
         ),
         tools = fixedTools,
         systemPrompt = systemPrompt,
@@ -95,11 +101,19 @@ class ExecutionHost(
         retryPolicy = retryPolicy
     )
 
+    private val nested = nestedCalls ?: NestedToolCallRunner(AgentNestedToolCallHost(
+        context = { AgentContext(session.state.messages, session.state.tools) },
+        getTools = { session.state.tools }
+    ))
+
     init {
         if (pluginGrants.isNotEmpty()) session.subscribe { event, _ ->
             for (listener in installed.value.listeners) listener(event)
         }
     }
+
+    val nestedCalls: NestedToolCallRunner get() = nested
+    fun effectOf(name: String): Effect? = registeredEffects.value[name]
 
     /** Stage the complete graph in isolation. An active attempt keeps its original tools and subscriptions. */
     suspend fun reloadPlugins(plugins: List<HostPlugin>): PluginHandle {
@@ -139,7 +153,19 @@ class ExecutionHost(
                 checkNotNull(observed.value).id
             }
         })
+        registeredEffects.value = (registrations.associate { it.tool.name to it.effect } +
+            next.tools.associate { it.tool.name to it.effect })
         return installed.value.also { installed.value = next }
+    }
+
+    private fun attachNestedCalls(message: Message): Message {
+        if (message.role != "toolResult") return message
+        val id = message.fields.string("toolCallId") ?: return message
+        val record = nested.takeRecord(id) ?: return message
+        val fields = message.fields.toMutableMap()
+        record.calls?.let { fields["nestedCalls"] = it }
+        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
+        return Message(JsonObject(fields))
     }
 
     val state: AgentState get() = session.state
