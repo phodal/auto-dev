@@ -218,17 +218,26 @@ class SqliteSessionTest {
 }
 
 private fun crashDuringTool(home: Path, binding: ExecutionBinding, effect: String) {
-    val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+    val javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString()
     val process = ProcessBuilder(
-        java, "-cp", System.getProperty("java.class.path"),
+        javaBin, "-cp", System.getProperty("java.class.path"),
         ToolCrashWriter::class.java.name, home.toString(), binding.workspace, binding.sessionId, effect,
     ).redirectErrorStream(true).start()
+    val log = Files.createTempFile("tool-crash-", ".log")
+    val drain = Thread {
+        process.inputStream.use { input -> Files.copy(input, log, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+    }.apply { isDaemon = true; start() }
     try {
-        val output = process.inputStream.bufferedReader().readText()
-        assertTrue(process.waitFor(20, TimeUnit.SECONDS), output)
+        if (!process.waitFor(20, TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            error("child process timed out")
+        }
+        drain.join(2_000)
+        val output = Files.readString(log)
         assertTrue(output.contains("CRASHED $effect"), output)
     } finally {
         process.destroyForcibly()
+        Files.deleteIfExists(log)
     }
 }
 

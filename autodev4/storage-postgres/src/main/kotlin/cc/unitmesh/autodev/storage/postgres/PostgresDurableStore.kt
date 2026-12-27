@@ -166,7 +166,7 @@ class PostgresDurableStore private constructor(
 
     override suspend fun cursor(sessionId: String): SessionCursor? = exclusive {
         transaction {
-            val session = readSession(sessionId, lock = false) ?: return@transaction null
+            val session = readSession(sessionId, lock = true) ?: return@transaction null
             if (session.principal == null || session.header == null) return@transaction null
             SessionCursor(session.seq, session.leafId, readMaxSeq(sessionId))
         }

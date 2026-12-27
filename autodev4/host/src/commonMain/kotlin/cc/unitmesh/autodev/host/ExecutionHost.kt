@@ -62,6 +62,12 @@ data class RunResult(
     val pendingSteering: List<Message> = emptyList(), val pendingFollowUps: List<Message> = emptyList()
 )
 
+private sealed interface PromptAcceptance {
+    data object Fresh : PromptAcceptance
+    data class Completed(val requestId: String) : PromptAcceptance
+    data class Pending(val requestId: String, val stored: JsonObject) : PromptAcceptance
+}
+
 /** A host session has a fixed principal, target, model adapter, and set of registered capabilities. */
 class ExecutionHost(
     val binding: ExecutionBinding,
@@ -95,6 +101,7 @@ class ExecutionHost(
     }
 
     private val control = Mutex()
+    private val submissions = Mutex()
     private val staging = Mutex()
     private var closed = false
     private var active: Active? = null
@@ -331,21 +338,29 @@ class ExecutionHost(
 
     suspend fun prompt(text: String, requestId: String? = null): RunResult {
         awaitBackgroundCompactionIfNeeded(estimateTokens(Message.user(text).fields))
-        if (requestId != null && durable != null) {
-            durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
-                when (stored.string("status")) {
-                    "completed" -> return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
-                    "pending" -> return finishPendingSubmission(requestId, stored)
+        val accepted = submissions.withLock {
+            if (requestId != null && durable != null) {
+                durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
+                    when (stored.string("status")) {
+                        "completed" -> return@withLock PromptAcceptance.Completed(requestId)
+                        "pending" -> return@withLock PromptAcceptance.Pending(requestId, stored)
+                    }
                 }
             }
-        }
-        rejectIfBusy()
-        if (requestId != null && durable != null) {
-            durable.store.commit(durable.lease) {
-                recordSubmission(requestId, pendingSubmission(requestId, text))
+            rejectIfBusy()
+            if (requestId != null && durable != null) {
+                durable.store.commit(durable.lease) {
+                    recordSubmission(requestId, pendingSubmission(requestId, text))
+                }
             }
+            PromptAcceptance.Fresh
         }
-        return completeSubmission(text, requestId)
+        return when (accepted) {
+            is PromptAcceptance.Completed ->
+                RunResult(Attempt(binding.sessionId, accepted.requestId), sessionHistory(), aborted = false)
+            is PromptAcceptance.Pending -> finishPendingSubmission(accepted.requestId, accepted.stored)
+            PromptAcceptance.Fresh -> completeSubmission(text, requestId)
+        }
     }
 
     private suspend fun finishPendingSubmission(requestId: String, stored: JsonObject): RunResult {
@@ -447,9 +462,10 @@ class ExecutionHost(
         for (call in assistant.calls) {
             if (call.id in answered) continue
             val sameCall = receipts.filter { it.callId == call.id }
-            val stored = sameCall.lastOrNull { receiptMatches(it, call) }
-            val conflict = stored == null && sameCall.isNotEmpty()
             val registration = registrations.firstOrNull { it.tool.name == call.name }
+            val prepared = registration?.tool?.prepareArguments?.invoke(call.arguments)
+            val stored = sameCall.lastOrNull { receiptMatches(it, call, prepared) }
+            val conflict = stored == null && sameCall.isNotEmpty()
             val bound = fixedTools.firstOrNull { it.name == call.name }
             var replayFailed = false
             val result = when {
@@ -850,11 +866,15 @@ class ExecutionHost(
     )
 }
 
-private fun receiptMatches(stored: cc.unitmesh.autodev.durable.DurableReceipt, call: ToolCall): Boolean {
+private fun receiptMatches(
+    stored: cc.unitmesh.autodev.durable.DurableReceipt,
+    call: ToolCall,
+    prepared: JsonObject? = null,
+): Boolean {
     val tool = stored.intent.string("tool")
     if (tool != null && tool != call.name) return false
     val arguments = stored.intent["arguments"]
-    return arguments == null || arguments == call.arguments
+    return arguments == null || arguments == call.arguments || (prepared != null && arguments == prepared)
 }
 
 private fun Model.hasIdentity() = !fields.string("provider").isNullOrBlank() && !fields.string("id").isNullOrBlank()

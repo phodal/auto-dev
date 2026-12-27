@@ -89,7 +89,7 @@ fun Application.worker(workspace: Path) {
     val search = JvmSearchOperations(workspace)
     val process = JvmProcessOperations(workspace)
     val running = ConcurrentHashMap<String, AbortSignal>()
-    val cancelled = ConcurrentHashMap.newKeySet<String>()
+    val cancelled = ConcurrentHashMap<String, Long>()
     val processLock = Any()
     routing {
         post("/v1/files/read") {
@@ -127,7 +127,8 @@ fun Application.worker(workspace: Path) {
             val key = body.invocationId.ifBlank { body.callId }
             val signal = AbortSignal()
             synchronized(processLock) {
-                if (cancelled.remove(key)) signal.abort()
+                purgeExpiredCancellations(cancelled)
+                if (cancelled.remove(key) != null) signal.abort()
                 running[key] = signal
             }
             try {
@@ -145,33 +146,38 @@ fun Application.worker(workspace: Path) {
             val body = call.receive<CancelRequest>()
             val key = body.invocationId.ifBlank { body.callId }
             synchronized(processLock) {
+                purgeExpiredCancellations(cancelled)
                 val signal = running[key]
                 if (signal != null) signal.abort()
-                else cancelled.add(key)
+                else cancelled[key] = System.currentTimeMillis() + CANCEL_RETENTION_MILLIS
             }
             call.respond(HttpStatusCode.NoContent)
         }
     }
 }
 
-/** Keep remote process output within the same 1 MiB budget as local bash. */
+private const val CANCEL_RETENTION_MILLIS = 30_000L
+
+private fun purgeExpiredCancellations(cancelled: ConcurrentHashMap<String, Long>) {
+    val now = System.currentTimeMillis()
+    cancelled.entries.removeIf { it.value <= now }
+}
+
+/** Keep remote process output within the same 1 MiB budget as local bash, retaining the tail. */
 private class BoundedProcessOutput {
     private val buffer = StringBuilder()
     private var truncated = false
 
     fun append(chunk: String) {
-        if (truncated) return
-        val next = buffer.length + chunk.length
-        if (next <= MAX_OUTPUT_CHARS) {
-            buffer.append(chunk)
-            return
-        }
-        val remain = (MAX_OUTPUT_CHARS - buffer.length).coerceAtLeast(0)
-        if (remain > 0) buffer.append(chunk, 0, remain.coerceAtMost(chunk.length))
+        buffer.append(chunk)
+        if (buffer.length <= MAX_OUTPUT_CHARS) return
         truncated = true
+        var start = buffer.length - MAX_OUTPUT_CHARS
+        if (start > 0 && start < buffer.length && buffer[start].isLowSurrogate()) start++
+        buffer.delete(0, start)
     }
 
-    fun text(): String = if (!truncated) buffer.toString() else "$buffer\n\n[output truncated]"
+    fun text(): String = if (!truncated) buffer.toString() else "[output truncated]\n\n$buffer"
 
     private companion object {
         const val MAX_OUTPUT_CHARS = 1024 * 1024

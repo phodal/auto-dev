@@ -254,7 +254,8 @@ class SessionManager private constructor(val cwd: String) {
                 }
             }
         }
-        leafId = leaf
+        // A concurrent append may have selected a newer leaf while omitted rows were loading.
+        if (leafId == leaf) leafId = leaf
     }
 
     fun getEntries(): List<JsonObject> = log.toList()

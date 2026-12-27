@@ -232,7 +232,8 @@ class DurableRecoveryTest {
         )
         host.resume()
         val result = manager.getEntries().last { it.toString().contains("toolResult") }
-        assertTrue(result.toString().contains("\"isError\":true") || result.toString().contains("no reads"))
+        assertTrue(result.toString().contains("\"isError\":true"))
+        assertTrue(result.toString().contains("no reads"))
         host.close()
         store.close()
     }
