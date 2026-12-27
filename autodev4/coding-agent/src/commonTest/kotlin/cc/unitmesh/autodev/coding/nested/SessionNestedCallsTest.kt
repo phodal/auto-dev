@@ -6,7 +6,9 @@ import cc.unitmesh.autodev.coding.AgentSession
 import cc.unitmesh.autodev.coding.session.SessionManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -26,10 +28,15 @@ class SessionNestedCallsTest {
         history: SessionManager,
         tools: List<AgentTool>,
         hooks: ToolHooks = ToolHooks(),
+        toolExecution: ExecutionMode = ExecutionMode.PARALLEL,
         vararg turns: Message
     ): AgentSession {
         val script = ArrayDeque(turns.toList() + reply("done"))
-        return AgentSession(history, LoopConfig(model, ModelStream { _, _ -> script.removeFirst() }, hooks = hooks), tools)
+        return AgentSession(
+            history,
+            LoopConfig(model, ModelStream { _, _ -> script.removeFirst() }, toolExecution = toolExecution, hooks = hooks),
+            tools
+        )
     }
 
     @Test fun nestedAllowRecordsCallsWithoutAnExtraTranscriptEntry() = runTest {
@@ -206,6 +213,47 @@ class SessionNestedCallsTest {
         assertEquals(listOf("root/2", "root/1"), results.map { it.text })
         assertNull(results.last().fields["nestedCalls"])
         agent.dispose()
+    }
+
+    @Test fun sequentialSessionToolsDoNotOverlapConcurrentExclusiveLeaves() = runTest {
+        suspend fun jumped(toolExecution: ExecutionMode, middleMode: ExecutionMode): Boolean {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var started = 0
+            fun leaf(name: String) = AgentTool(ToolDeclaration(name, name, empty), ExecutionMode.SEQUENTIAL) { _, _, _, _ ->
+                if (++started == 1) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                ToolResult.text(name)
+            }
+            val middle = AgentTool(ToolDeclaration("middle", "middle", empty), middleMode) { _, _, _, _ ->
+                val scope = currentNestedToolScope()
+                coroutineScope {
+                    val first = async { scope.executeTool("leafA") }
+                    val second = async { scope.executeTool("leafB") }
+                    entered.await()
+                    yield()
+                    val overlap = started > 1
+                    release.complete(Unit)
+                    first.await()
+                    second.await()
+                    ToolResult.text(if (overlap) "overlap" else "serial")
+                }
+            }
+            val outer = tool("outer") { _, _, _, _ ->
+                ToolResult.text(currentNestedToolScope().executeTool("middle").message().text)
+            }
+            val agent = session(
+                SessionManager.inMemory(), listOf(outer, middle, leaf("leafA"), leaf("leafB")),
+                toolExecution = toolExecution, turns = arrayOf(use("outer"))
+            )
+            val text = agent.prompt("go").single { it.role == "toolResult" }.text
+            agent.dispose()
+            return text == "overlap"
+        }
+        assertFalse(jumped(ExecutionMode.PARALLEL, ExecutionMode.SEQUENTIAL))
+        assertFalse(jumped(ExecutionMode.SEQUENTIAL, ExecutionMode.PARALLEL))
     }
 
     @Test fun toolsWithoutNestedCallsStayUnchanged() = runTest {

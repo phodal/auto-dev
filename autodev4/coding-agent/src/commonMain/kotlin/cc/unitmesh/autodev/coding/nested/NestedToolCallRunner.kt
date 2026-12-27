@@ -45,7 +45,7 @@ class NestedToolCallRunner(
     private val host: NestedToolCallHost,
     private val reserved: (String) -> Boolean = { false }
 ) {
-    private class Scope(val recorder: NestedCallRecorder = NestedCallRecorder(), val holdsQueue: Boolean = false) {
+    private class Scope(val queue: Mutex, val recorder: NestedCallRecorder = NestedCallRecorder()) {
         val nextId = MutableStateFlow(1)
     }
 
@@ -59,7 +59,7 @@ class NestedToolCallRunner(
         signal: AbortSignal = AbortSignal(),
         onUpdate: ToolUpdate = {}
     ): ToolOutcome {
-        val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope()) }.getValue(callerId)
+        val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope(queue)) }.getValue(callerId)
         var id: String
         do {
             id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
@@ -73,18 +73,20 @@ class NestedToolCallRunner(
         val record = scope.recorder.start(call)
         host.emit(callerId, AgentEvent.ToolStart(call))
 
-        // A descendant of a sequential call already runs inside the parent's queue slot.
-        val exclusive = !scope.holdsQueue && host.isSequential(name)
-        if (exclusive) queue.lock()
+        // Parallel branches share the nearest queue. A sequential parent holds its slot
+        // while a fresh queue serializes its children without locking the parent twice.
+        val exclusive = host.isSequential(name)
+        if (exclusive) scope.queue.lock()
         val outcome = try {
-            scopes.update { it + (id to Scope(scope.recorder, scope.holdsQueue || exclusive)) }
+            val child = Scope(if (exclusive) Mutex() else scope.queue, scope.recorder)
+            scopes.update { it + (id to child) }
             host.runToolCall(call, callerId, signal) { partial ->
                 onUpdate(partial)
                 host.emit(callerId, AgentEvent.ToolUpdate(call, partial))
             }
         } finally {
             scopes.update { it - id }
-            if (exclusive) queue.unlock()
+            if (exclusive) scope.queue.unlock()
         }
 
         val error = if (!outcome.isError) "" else outcome.result.fields.objects("content")

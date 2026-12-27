@@ -109,7 +109,7 @@ internal class JsSessionToolRunner(
                             else -> js("AbortSignal").any(arrayOf(signal, child))
                         }
                         agent.values.withToolSignal(linked) { kmp ->
-                            val input = valueToJson(arguments ?: json())
+                            val input = nestedArguments(arguments)
                             val result = nested.execute(id, name, input, kmp) { partial ->
                                 if (options?.onUpdate != null) resolve(options.onUpdate(asJs(partial.fields)))
                             }
@@ -150,7 +150,7 @@ internal class JsSessionToolRunner(
         val fields = outcome.result.fields
         val event: dynamic = json(
             "type" to "tool_result", "toolName" to input.call.name, "toolCallId" to input.call.id,
-            "input" to asJs(input.arguments),
+            "input" to agent.values.argumentJs(input.arguments),
             "content" to asJs(fields["content"] ?: JsonArray(emptyList())),
             "details" to (fields["details"]?.let(::asJs) ?: undefined),
             "isError" to outcome.isError,
@@ -175,9 +175,9 @@ internal class JsSessionToolRunner(
         before = { input ->
             var args = input.arguments
             if (listening("tool_call")) {
-                val live = asJs(args)
+                val live = agent.values.argumentJs(args)
                 val response = resolve(runner.emitToolCall(callEvent(input, live, parent)))
-                args = asObject(live)
+                args = agent.values.snapshotArguments(live)
                 if (response?.block == true) {
                     BeforeTool(true, response.reason as? String, response.terminate == true, args)
                 } else {
@@ -213,3 +213,7 @@ internal class JsSessionToolRunner(
 
     fun clear() = nested.clear()
 }
+
+/** Keep JS-only argument values until schema validation; recording sanitizes a separate copy. */
+private fun nestedArguments(arguments: dynamic): JsonElement =
+    if (arguments == null || arguments === undefined) JsonObject(emptyMap()) else valueToJson(arguments)

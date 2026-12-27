@@ -88,11 +88,18 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
         if (!references.has(key).unsafeCast<Boolean>()) references.set(key, asJs(fields))
         return references.get(key)
     }
-    private fun argumentJs(arguments: JsonElement): dynamic {
+    fun argumentJs(arguments: JsonElement): dynamic {
         if (arguments.isUndefinedValue()) return undefined
         if (references.has(arguments).unsafeCast<Boolean>()) return references.get(arguments)
-        return argumentValue(arguments)
+        // Convert once per JsonElement so execute() and afterToolCall share mutations.
+        // Keys are invocation-local snapshots, not structurally equal argument values.
+        val converted = argumentValue(arguments)
+        remember(arguments, converted)
+        return converted
     }
+
+    /** Bind the post-hook snapshot to the existing invocation, without retaining it between calls. */
+    fun snapshotArguments(live: dynamic): JsonObject = remember(argumentObject(live), live)
 
     private fun rememberCall(fields: JsonObject, raw: dynamic): JsonObject {
         val args = fields["arguments"]
@@ -210,7 +217,7 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
                 // Mutating args changes the invocation. Reassigning the hook's local field does not.
                 BeforeTool(
                     result?.block == true, result?.reason as? String, result?.terminate == true,
-                    remember(argumentObject(args), args)
+                    snapshotArguments(args)
                 )
             }
         },
