@@ -338,3 +338,128 @@ test("queued register then unregister during load leaves the registry empty", as
   t.after(() => loader.dispose());
   assert.deepEqual(names(loader.getExtensions().runtime), []);
 });
+
+test("queued names that sanitize together conflict before commit", async t => {
+  const cwd = await fixture(t);
+  const caught = [];
+  const loader = await load({
+    cwd,
+    factories: [pi => {
+      pi.registerMcpServer("a-b", { url: "http://dash.invalid" });
+      pi.registerMcpServer("a-b", { url: "http://dash-again.invalid" });
+      try {
+        pi.registerMcpServer("a_b", { url: "http://under.invalid" });
+      } catch (error) {
+        caught.push(String(error));
+      }
+      pi.unregisterMcpServer("a-b");
+      pi.registerMcpServer("a_b", { url: "http://under.invalid" });
+    }],
+  });
+  t.after(() => loader.dispose());
+  assert.deepEqual(caught, ['Error: MCP server "a_b" conflicts with registered server "a-b"']);
+  assert.deepEqual(
+    loader.getExtensions().runtime.mcpServers.list().map(server => [server.name, server.config.url]),
+    [["a_b", "http://under.invalid"]],
+  );
+
+  const failed = await load({
+    cwd,
+    factories: [pi => {
+      pi.registerMcpServer("a-b", { url: "http://dash.invalid" });
+      pi.registerMcpServer("a_b", { url: "http://under.invalid" });
+    }],
+  });
+  t.after(() => failed.dispose());
+  assert.match(failed.getExtensions().errors[0].error, /MCP server "a_b" conflicts with registered server "a-b"/);
+  assert.deepEqual(names(failed.getExtensions().runtime), []);
+});
+
+test("overlapping loads cannot steal a name or a sanitized namespace", async () => {
+  const runtime = jsCreateExtensionRuntime();
+  const firstEntered = Promise.withResolvers();
+  const secondEntered = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const releaseSecond = Promise.withResolvers();
+  const first = jsLoadExtensionFromFactory(async pi => {
+    pi.registerMcpServer("docs", { url: "http://first.invalid" });
+    firstEntered.resolve();
+    await releaseFirst.promise;
+  }, runtime, "first.mjs");
+  const second = jsLoadExtensionFromFactory(async pi => {
+    pi.registerMcpServer("docs", { url: "http://second.invalid" });
+    pi.registerMcpServer("kept", { url: "http://kept.invalid" });
+    secondEntered.resolve();
+    await releaseSecond.promise;
+  }, runtime, "second.mjs");
+  await Promise.all([firstEntered.promise, secondEntered.promise]);
+  releaseFirst.resolve();
+  await first;
+  releaseSecond.resolve();
+  await assert.rejects(second, /MCP server "docs" is already registered by extension "first.mjs"/);
+  assert.deepEqual(
+    runtime.mcpServers.list().map(server => [server.name, server.config.url, server.extensionPath]),
+    [["docs", "http://first.invalid", "first.mjs"]],
+  );
+
+  const dashEntered = Promise.withResolvers();
+  const underEntered = Promise.withResolvers();
+  const releaseDash = Promise.withResolvers();
+  const releaseUnder = Promise.withResolvers();
+  const dash = jsLoadExtensionFromFactory(async pi => {
+    pi.registerMcpServer("a-b", { url: "http://dash.invalid" });
+    dashEntered.resolve();
+    await releaseDash.promise;
+  }, runtime, "dash.mjs");
+  const under = jsLoadExtensionFromFactory(async pi => {
+    pi.registerMcpServer("a_b", { url: "http://under.invalid" });
+    underEntered.resolve();
+    await releaseUnder.promise;
+  }, runtime, "under.mjs");
+  await Promise.all([dashEntered.promise, underEntered.promise]);
+  releaseDash.resolve();
+  await dash;
+  releaseUnder.resolve();
+  await assert.rejects(under, /MCP server "a_b" conflicts with registered server "a-b"/);
+  assert.deepEqual(names(runtime), ["docs", "a-b"]);
+});
+
+test("same-path unregister and stale unregister leave the live owner", async t => {
+  const cwd = await fixture(t);
+  const runtime = jsCreateExtensionRuntime();
+  let owner;
+  let sibling;
+  await jsLoadExtensionFromFactory(pi => {
+    owner = pi;
+    pi.registerMcpServer("keep", { url: "http://keep.invalid" });
+  }, runtime, "shared.mjs");
+  await jsLoadExtensionFromFactory(pi => {
+    sibling = pi;
+    pi.registerMcpServer("other", { url: "http://other.invalid" });
+  }, runtime, "shared.mjs");
+  sibling.unregisterMcpServer("keep");
+  assert.deepEqual(
+    runtime.mcpServers.list().map(server => [server.name, server.config.url]),
+    [["keep", "http://keep.invalid"], ["other", "http://other.invalid"]],
+  );
+
+  await jsLoadExtensionFromFactory(pi => {
+    pi.registerMcpServer("keep", { url: "http://next.invalid" });
+  }, runtime, "shared.mjs");
+  owner.unregisterMcpServer("keep");
+  sibling.unregisterMcpServer("keep");
+  assert.deepEqual(
+    runtime.mcpServers.list().map(server => [server.name, server.config.url]),
+    [["keep", "http://next.invalid"], ["other", "http://other.invalid"]],
+  );
+
+  const loader = await load({
+    cwd,
+    factories: [
+      { path: "shared.mjs", factory: pi => pi.registerMcpServer("keep", { url: "http://keep.invalid" }) },
+      { path: "shared.mjs", factory: pi => pi.unregisterMcpServer("keep") },
+    ],
+  });
+  t.after(() => loader.dispose());
+  assert.deepEqual(names(loader.getExtensions().runtime), ["keep"]);
+});

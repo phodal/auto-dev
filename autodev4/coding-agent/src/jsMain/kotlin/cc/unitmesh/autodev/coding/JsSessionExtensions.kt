@@ -60,8 +60,8 @@ internal class JsSessionExtensions(
     }
 
     private val models = JsSessionModelRegistry(session.modelRuntime, ::guard, session.extensionTransport, local)
-    private val commands = JsExtensionCommands(extensions, ::guard)
     private val context = guardedContext(json("modelRegistry" to models.view), ::guard, sessionContext(session, ::guard))
+    private val index = JsExtensionIndex(extensions, runtime, ::guard) { context.hasUI == true }
     private val dispatch = JsExtensionDispatch(extensions, context, ::guard, ::reportError)
     private val mcp = McpRegistrationEvents(runtime, dispatch)
 
@@ -175,9 +175,7 @@ internal class JsSessionExtensions(
         resolve(dispatch.userBash(event))
     }
 
-    private fun command(name: String): dynamic = commands.getCommand(name)
-
-    fun runner(): dynamic = json(
+    fun runner(): dynamic = js("Object").assign(json(
         "onError" to { handler: dynamic ->
             guard()
             // The constructor drains provider registrations before hosts can bind onError.
@@ -193,13 +191,11 @@ internal class JsSessionExtensions(
         "hasHandlers" to { name: String -> dispatch.hasHandlers(name) },
         "emit" to dispatch::emitCompat, "emitMessageEnd" to dispatch::messageEnd, "emitToolCall" to dispatch::emitToolCall,
         "emitUserBash" to ::userBash, "emitToolResult" to dispatch::emitToolResult, "emitBoundary" to dispatch::boundary,
-        "getActiveTools" to { check(valid) { "Extension runner is stale" }; session.getActiveToolNames() },
+        "getActiveTools" to { guard(); session.getActiveToolNames() },
         "setCommandActions" to { actions: dynamic -> guardedContext(actions, ::guard, context) },
         "setUIContext" to { ui: dynamic, mode: dynamic ->
             guardedContext(json("ui" to ui, "hasUI" to (ui != null), "mode" to (mode ?: "print")), ::guard, context)
         },
-        "getCommand" to ::command, "getRegisteredCommands" to { commands.getRegisteredCommands() },
-        "getCommandDiagnostics" to { commands.getCommandDiagnostics() },
         "createContext" to { context }, "createCommandContext" to { context },
         "createToolContext" to { id: String, signal: dynamic ->
             guard()
@@ -211,7 +207,7 @@ internal class JsSessionExtensions(
         },
         "emitContext" to dispatch::emitContext,
         "invalidate" to ::invalidate
-    )
+    ), index.api())
 }
 
 internal fun extensionErrorMessage(failure: dynamic) =

@@ -301,6 +301,34 @@ private fun registrationError(message: String): Nothing {
     throw js("new Error(message)")
 }
 
+/** Committed servers with this factory's still-queued writes overlaid. */
+private fun overlayQueued(registry: dynamic, queued: Map<String, dynamic>): List<dynamic> {
+    val visible = mutableListOf<dynamic>()
+    for (server in items(registry.list())) {
+        if (!queued.containsKey(server.name as String)) visible.add(server)
+    }
+    for (stored in queued.values) visible.add(stored)
+    return visible
+}
+
+private fun mcpConflict(path: String, servers: List<dynamic>, name: String): String? {
+    val current = servers.firstOrNull { it.name == name }
+    val owner = current?.extensionPath as? String
+    if (owner != null && owner != path) {
+        return "MCP server \"$name\" is already registered by extension \"$owner\""
+    }
+    val clash = servers.firstOrNull { server ->
+        server.name != name && mcpNamespace(server.name as String) == mcpNamespace(name)
+    }
+    if (clash != null) return "MCP server \"$name\" conflicts with registered server \"${clash.name}\""
+    return null
+}
+
+private fun rejectMcpConflict(path: String, servers: List<dynamic>, name: String) {
+    val conflict = mcpConflict(path, servers, name) ?: return
+    registrationError(conflict)
+}
+
 /** Attach Pi-shaped in-memory MCP registry and pending namespaces to a runtime. */
 internal fun installMcpRuntime(runtime: dynamic) {
     if (runtime.mcpServers == null || jsTypeOf(runtime.mcpServers.list) != "function") {
@@ -327,6 +355,8 @@ internal fun installMcpApi(
     val pending = mutableListOf<dynamic>()
     // Track committed objects from this API instance. Path-only cleanup would drop a sibling factory.
     val owned = mutableMapOf<String, dynamic>()
+    // Load-time writes stay queued, so later calls in the same factory must see them.
+    val queued = mutableMapOf<String, dynamic>()
     api.registerMcpServer = { name: dynamic, config: dynamic ->
         guard()
         val serverName = name as? String ?: ""
@@ -335,32 +365,31 @@ internal fun installMcpApi(
             registrationError("Invalid MCP server registered by extension \"$path\": $validated")
         }
         val registry = registryOf(runtime)
-        val owner = registry.get(serverName)?.extensionPath as? String
-        if (owner != null && owner != path) {
-            registrationError("MCP server \"$serverName\" is already registered by extension \"$owner\"")
-        }
-        val clash = items(registry.list()).firstOrNull { server ->
-            server.name != serverName && mcpNamespace(server.name as String) == mcpNamespace(serverName)
-        }
-        if (clash != null) {
-            registrationError("MCP server \"$serverName\" conflicts with registered server \"${clash.name}\"")
-        }
+        rejectMcpConflict(path, overlayQueued(registry, queued), serverName)
         val stored = json(
             "name" to serverName,
             "config" to cloneConfig(validated),
             "extensionPath" to path,
         )
+        queued[serverName] = stored
         applyChange {
-            registry.register(stored)
+            val live = registryOf(runtime)
+            // Another factory may have committed the same name or namespace while this load waited.
+            rejectMcpConflict(path, items(live.list()), serverName)
+            live.register(stored)
             owned[serverName] = stored
+            if (queued[serverName] === stored) queued.remove(serverName)
         }
     }
     api.unregisterMcpServer = { name: dynamic ->
         guard()
         val serverName = name as? String ?: ""
+        queued.remove(serverName)
         applyChange {
             val registry = registryOf(runtime)
-            registry.unregister(serverName, path)
+            val current = registry.get(serverName)
+            // Same path is not ownership: a sibling or later generation may hold the live object.
+            if (current != null && current === owned[serverName]) registry.unregister(serverName, path)
             if (registry.get(serverName) !== owned[serverName]) owned.remove(serverName)
         }
     }
@@ -395,6 +424,7 @@ internal fun installMcpApi(
             }
         }
         owned.clear()
+        queued.clear()
         val namespaces = runtime.pendingNamespaces
         if (namespaces != null) {
             for (entry in pending.toList()) {

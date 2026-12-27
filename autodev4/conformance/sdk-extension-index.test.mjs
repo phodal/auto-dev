@@ -3,9 +3,17 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createAgentSession } from "../coding-agent/js/index.mjs";
 import { ExtensionRunner, createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 
 const workspace = fileURLToPath(new URL("../../build/", import.meta.url));
+const model = { provider: "local", id: "demo", api: "test", contextWindow: 4096 };
+const indexMethods = [
+  "getExtensionPaths", "getAllRegisteredTools", "getToolDefinition", "resolveToolRenderers",
+  "getRegisteredCommands", "getCommand", "getCommandDiagnostics", "getShortcuts", "getShortcutDiagnostics",
+  "getMessageRenderer", "getEntryRenderer", "getMarkdownTransformers", "getFlags", "setFlagValue",
+  "getFlagValues", "getActiveTools",
+];
 const defaultKeybindings = {
   "app.interrupt": "escape",
   "app.clear": "ctrl+c",
@@ -51,6 +59,28 @@ async function open(t, factories) {
   const result = loader.getExtensions();
   const runner = new ExtensionRunner(result.extensions, result.runtime, cwd, {}, {});
   return { cwd, loader, result, runner };
+}
+
+async function openSession(t, factories) {
+  await mkdir(workspace, { recursive: true });
+  const cwd = await mkdtemp(join(workspace, "sdk-extension-index-session-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const loader = await createExtensionResourceLoader({ cwd, factories });
+  t.after(() => loader.dispose());
+  const result = loader.getExtensions();
+  const { session } = await createAgentSession({
+    cwd, model, resourceLoader: loader,
+    streamFn() { throw new Error("Unexpected model request"); },
+  });
+  t.after(() => session.dispose());
+  await session.bindExtensions({});
+  const runner = session.extensionRunner;
+  for (const method of indexMethods) {
+    if (typeof runner?.[method] !== "function") {
+      throw new Error("Production Kotlin session.extensionRunner is missing " + method);
+    }
+  }
+  return { cwd, loader, result, session, runner };
 }
 
 test("collects tools from anonymous extensions and keeps the first duplicate", async t => {
@@ -218,4 +248,102 @@ test("message, entry, markdown and tool renderers follow load order", async t =>
   assert.deepEqual(runner.resolveToolRenderers("a", () => undefined), { renderCall });
   assert.deepEqual(runner.resolveToolRenderers("b", () => undefined), { renderShell: "self" });
   assert.deepEqual(runner.resolveToolRenderers("b", () => ({ renderCall })), { renderCall });
+});
+
+test("session runner lists the same tools, commands, flags and active tools as Pi", async t => {
+  const { runner, result, session } = await openSession(t, [
+    pi => {
+      pi.registerTool(tool("tool_a"));
+      pi.registerCommand("cmd-a", { description: "A", handler() {} });
+      pi.registerFlag("shared-flag", { description: "first", type: "boolean", default: true });
+    },
+    pi => {
+      pi.registerTool(tool("shared", "second"));
+      pi.registerTool(tool("tool_b"));
+      pi.registerCommand("shared-cmd", { description: "First command", handler() {} });
+      pi.registerFlag("shared-flag", { description: "second", type: "boolean", default: false });
+      pi.registerFlag("my-flag", { description: "My flag", type: "boolean" });
+    },
+    pi => pi.registerCommand("shared-cmd", { description: "Second command", handler() {} }),
+    pi => pi.registerTool(tool("shared", "first-wins-later")),
+  ]);
+  assert.deepEqual(runner.getExtensionPaths(), ["<inline:1>", "<inline:2>", "<inline:3>", "<inline:4>"]);
+  assert.deepEqual(result.extensions.map(item => item.path), runner.getExtensionPaths());
+  const tools = runner.getAllRegisteredTools();
+  assert.deepEqual(tools.map(item => item.definition.name).sort(), ["shared", "tool_a", "tool_b"]);
+  assert.equal(tools.find(item => item.definition.name === "shared").definition.description, "second");
+  assert.equal(runner.getToolDefinition("tool_a").name, "tool_a");
+  assert.equal(runner.getToolDefinition("missing"), undefined);
+  const commands = runner.getRegisteredCommands();
+  assert.deepEqual(commands.map(item => item.invocationName), ["cmd-a", "shared-cmd:1", "shared-cmd:2"]);
+  assert.equal(runner.getCommand("cmd-a").description, "A");
+  assert.equal(runner.getCommand("shared-cmd"), undefined);
+  assert.equal(runner.getCommand("shared-cmd:2").description, "Second command");
+  assert.deepEqual(runner.getCommandDiagnostics(), []);
+  const flags = runner.getFlags();
+  assert.equal(flags.get("shared-flag").description, "first");
+  assert.equal(flags.has("my-flag"), true);
+  runner.setFlagValue("--test-flag", true);
+  assert.equal(result.runtime.flagValues.get("--test-flag"), true);
+  assert.equal(runner.getFlagValues().get("--test-flag"), true);
+  assert.equal(runner.getActiveTools().includes("tool_a"), true);
+  assert.equal(session.getActiveToolNames().includes("tool_a"), true);
+});
+
+test("session runner applies the same shortcut, renderer and markdown rules as Pi", async t => {
+  const renderCall = () => ({ render: () => [], invalidate() {} });
+  const { runner } = await openSession(t, [
+    pi => {
+      pi.registerShortcut("ctrl+c", { description: "Conflicts with built-in", handler() {} });
+      pi.registerShortcut("ctrl+shift+x", { description: "First extension", handler() {} });
+      pi.registerMessageRenderer("my-type", () => "first-message");
+      pi.registerEntryRenderer("my-entry", () => "first-entry");
+      pi.registerMarkdownTransformer(markdown => markdown + " default");
+      pi.registerToolRenderer((toolName, next) => (toolName === "a" ? { renderCall } : next()));
+    },
+    pi => {
+      pi.registerShortcut("CTRL+SHIFT+X", { description: "Second extension", handler() {} });
+      pi.registerMessageRenderer("my-type", () => "second-message");
+      pi.registerEntryRenderer("my-entry", () => "second-entry");
+      pi.registerMarkdownTransformer(markdown => markdown + " opt-in", {
+        messageTypes: ["assistant", "changelog"],
+      });
+      pi.registerToolRenderer((_toolName, next) => next() ?? { renderShell: "self" });
+    },
+  ]);
+  const shortcuts = runner.getShortcuts(defaultKeybindings);
+  assert.equal(shortcuts.has("ctrl+c"), false);
+  assert.equal(messages(runner).some(text => text.includes("conflicts with built-in")), true);
+  assert.equal(shortcuts.get("ctrl+shift+x").description, "Second extension");
+  assert.equal(runner.getMessageRenderer("my-type")(), "first-message");
+  assert.equal(runner.getEntryRenderer("my-entry")(), "first-entry");
+  const transformers = runner.getMarkdownTransformers();
+  const apply = messageType => transformers.reduce(
+    (markdown, transformer) => transformer(markdown, { messageType, isStreaming: false, availableWidth: 80 }),
+    "text",
+  );
+  assert.equal(apply("user"), "text default");
+  assert.equal(apply("assistant"), "text default opt-in");
+  assert.equal(apply("custom"), "text");
+  assert.deepEqual(runner.resolveToolRenderers("a", () => undefined), { renderCall });
+  assert.deepEqual(runner.resolveToolRenderers("b", () => undefined), { renderShell: "self" });
+});
+
+test("stale session runner cannot query index methods after reload", async t => {
+  const { session, runner } = await openSession(t, [
+    pi => {
+      pi.registerTool(tool("tool_a"));
+      pi.registerCommand("cmd-a", { description: "A", handler() {} });
+      pi.registerFlag("my-flag", { description: "My flag", type: "boolean" });
+    },
+  ]);
+  const previous = runner;
+  await session.reload();
+  await session.bindExtensions({});
+  assert.throws(() => previous.getAllRegisteredTools(), /stale/);
+  assert.throws(() => previous.getFlags(), /stale/);
+  assert.throws(() => previous.getShortcuts(defaultKeybindings), /stale/);
+  assert.throws(() => previous.getActiveTools(), /stale/);
+  assert.equal(session.extensionRunner.getToolDefinition("tool_a").name, "tool_a");
+  assert.equal(session.extensionRunner.getCommand("cmd-a").description, "A");
 });
