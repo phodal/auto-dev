@@ -155,6 +155,41 @@ class QuickJsCodeModeEngineTest {
         assertTrue(result.truncated)
     }
 
+    @Test fun streamingOutputBudgetUsesUtf8Bytes() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(GuestLanguage.JAVASCRIPT, "text('中'.repeat(20000)); return 'done';", emptyList()),
+            host,
+            AbortSignal()
+        )
+        val bytes = result.output.sumOf { it.encodeToByteArray().size + 1 }
+        assertTrue(bytes <= DEFAULT_MAX_BYTES + 64, "accumulated $bytes bytes")
+        assertTrue(result.output.joinToString("").all { it == '中' })
+        assertTrue(result.ok, result.error?.message)
+        assertTrue(result.truncated)
+        assertEquals("bytes", result.truncatedBy)
+    }
+
+    @Test fun streamingOutputCountsPhysicalLinesInsideOneMessage() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(GuestLanguage.JAVASCRIPT, "text('x\\n'.repeat(3000)); return 'done';", emptyList()),
+            host,
+            AbortSignal()
+        )
+        val lines = result.output.sumOf { physicalLineCount(it) }
+        assertTrue(lines <= 2000, "accumulated $lines lines")
+        assertTrue(result.ok, result.error?.message)
+        assertTrue(result.truncated)
+        assertEquals("lines", result.truncatedBy)
+    }
+
     @Test fun largeReturnValueIsBoundedInsteadOfFailingIpc() = runBlocking {
         val host = object : CodeModeGuestHost {
             override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
@@ -333,6 +368,15 @@ class QuickJsCodeModeEngineTest {
         assertTrue(output.truncated)
         assertEquals(listOf("中中中"), output.snapshot())
         assertEquals(9, output.snapshot().single().encodeToByteArray().size)
+        assertEquals("bytes", output.truncatedBy)
+    }
+
+    @Test fun boundedOutputKeepsPhysicalLinePrefix() {
+        val output = BoundedOutput(maxLines = 2, maxBytes = 1024)
+        output.add("a\nb\nc\nd")
+        assertTrue(output.truncated)
+        assertEquals("lines", output.truncatedBy)
+        assertEquals(listOf("a\nb"), output.snapshot())
     }
 
     @Test fun recursiveCodemodeAndUnknownToolsAreRejectedThroughTheBroker() = runBlocking {
@@ -361,7 +405,7 @@ class QuickJsCodeModeEngineTest {
                 request: CodeModeRequest,
                 host: CodeModeGuestHost,
                 signal: AbortSignal
-            ) = CodeModeResult(true, listOf("kept prefix"), truncated = true)
+            ) = CodeModeResult(true, listOf("kept prefix"), truncated = true, truncatedBy = "lines")
         }
         val tool = createCodemodeTool(broker, CodeModeEngines { fake })
         val result = tool.execute("call-1", buildJsonObject { put("code", "text('x')") }, AbortSignal()) {}
@@ -370,6 +414,7 @@ class QuickJsCodeModeEngineTest {
         assertContains(text, "truncated")
         val details = result.fields.getValue("details").jsonObject
         assertEquals(JsonPrimitive(true), details.getValue("truncation").jsonObject["truncated"])
+        assertEquals(JsonPrimitive("lines"), details.getValue("truncation").jsonObject["truncatedBy"])
         assertFalse(result.isError)
     }
 

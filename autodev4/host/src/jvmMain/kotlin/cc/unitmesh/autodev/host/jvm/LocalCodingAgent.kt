@@ -154,7 +154,12 @@ class LocalCodingAgent private constructor(
                     }
                 )
                 val nested = if (!codeMode) null else NestedToolCallRunner(
-                    CodeModeBroker.nestedHost({ host.state.tools }, { host.state.messages }, policy)
+                    CodeModeBroker.nestedHost(
+                        { host.state.tools },
+                        { host.state.messages },
+                        policy,
+                        hooks = { host.toolHooks }
+                    )
                 )
                 val registrations = localTools(root, effects).toMutableList()
                 if (codeMode) {

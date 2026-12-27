@@ -89,12 +89,15 @@ class ExecutionHost(
         }
     }
 
+    internal val toolHooks: ToolHooks =
+        if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
+        else hooks.withPlugins { installed.value.interceptors }
+
     private val session = AgentSession(
         manager,
         LoopConfig(
             model, stream, thinkingLevel, options = options,
-            hooks = if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
-                else hooks.withPlugins { installed.value.interceptors },
+            hooks = toolHooks,
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null },
             finalizeMessage = { message -> attachNestedCalls(message) }
         ),

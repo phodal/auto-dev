@@ -88,18 +88,21 @@ class QuickJsCodeModeEngine(
                             false, output.snapshot(),
                             error = CodeModeError("aborted", "Code Mode execution aborted"),
                             pid = pid,
-                            truncated = output.truncated || finished.truncated
+                            truncated = output.truncated || finished.truncated,
+                            truncatedBy = output.truncatedBy ?: finished.truncatedBy
                         )
                         timedOut.get() -> CodeModeResult(
                             false, output.snapshot(),
                             error = CodeModeError("timeout", "Code Mode execution timed out"),
                             pid = pid,
-                            truncated = output.truncated || finished.truncated
+                            truncated = output.truncated || finished.truncated,
+                            truncatedBy = output.truncatedBy ?: finished.truncatedBy
                         )
                         else -> finished.copy(
                             output = output.snapshot(),
                             pid = pid,
-                            truncated = output.truncated || finished.truncated
+                            truncated = output.truncated || finished.truncated,
+                            truncatedBy = output.truncatedBy ?: finished.truncatedBy
                         )
                     }
                 } finally {
@@ -135,7 +138,8 @@ class QuickJsCodeModeEngine(
                     return@coroutineScope CodeModeResult(
                         false, output.snapshot(),
                         error = CodeModeError("sandbox", failure.message ?: "Code Mode sidecar sent an oversized IPC line"),
-                        truncated = output.truncated
+                        truncated = output.truncated,
+                        truncatedBy = output.truncatedBy
                     )
                 }
                 throw failure
@@ -164,7 +168,8 @@ class QuickJsCodeModeEngine(
                     return@coroutineScope CodeModeResult(
                         false, output.snapshot(),
                         error = CodeModeError("aborted", "Code Mode execution aborted"),
-                        truncated = output.truncated
+                        truncated = output.truncated,
+                        truncatedBy = output.truncatedBy
                     )
                 }
                 val message = try {
@@ -177,7 +182,8 @@ class QuickJsCodeModeEngine(
                         return@coroutineScope CodeModeResult(
                             false, output.snapshot(),
                             error = CodeModeError("sandbox", failure.message ?: "Code Mode sidecar sent an oversized IPC line"),
-                            truncated = output.truncated
+                            truncated = output.truncated,
+                            truncatedBy = output.truncatedBy
                         )
                     }
                     throw failure
@@ -186,12 +192,13 @@ class QuickJsCodeModeEngine(
                         ?: CodeModeResult(
                             false, output.snapshot(),
                             error = CodeModeError("sandbox", "Code Mode sidecar exited unexpectedly"),
-                            truncated = output.truncated
+                            truncated = output.truncated,
+                            truncatedBy = output.truncatedBy
                         )
                     )
                 when (message.string("type")) {
                     "output" -> output.add(message.string("text").orEmpty())
-                    "truncated" -> output.markTruncated()
+                    "truncated" -> output.markTruncated(message.string("by"))
                     "call" -> {
                         val id = message["id"]!!.jsonPrimitive.int
                         val kind = message.string("kind")
@@ -226,19 +233,21 @@ class QuickJsCodeModeEngine(
                         val ok = message["ok"] == JsonPrimitive(true)
                         val payload = message.string("payload").orEmpty()
                         val truncated = output.truncated || message["truncated"] == JsonPrimitive(true)
+                        val truncatedBy = output.truncatedBy ?: message.string("truncatedBy")
                         return@coroutineScope if (ok) {
                             val value = payload.takeIf { it.isNotEmpty() }?.let { text ->
                                 runCatching { Json.parseToJsonElement(text) }.getOrElse { JsonPrimitive(text) }
                             }
-                            CodeModeResult(true, output.snapshot(), value, truncated = truncated)
+                            CodeModeResult(true, output.snapshot(), value, truncated = truncated, truncatedBy = truncatedBy)
                         } else {
-                            CodeModeResult(false, output.snapshot(), error = parseError(payload), truncated = truncated)
+                            CodeModeResult(false, output.snapshot(), error = parseError(payload), truncated = truncated, truncatedBy = truncatedBy)
                         }
                     }
                     "crash" -> return@coroutineScope CodeModeResult(
                         false, output.snapshot(),
                         error = CodeModeError("sandbox", message.string("message") ?: "Code Mode sidecar crashed"),
-                        truncated = output.truncated
+                        truncated = output.truncated,
+                        truncatedBy = output.truncatedBy
                     )
                 }
             }
@@ -277,39 +286,69 @@ internal class BoundedOutput(
 ) {
     private val items = mutableListOf<String>()
     private var bytes = 0
+    private var lines = 0
     var truncated: Boolean = false
+        private set
+    var truncatedBy: String? = null
         private set
 
     fun add(text: String) {
         if (truncated) return
-        if (items.size >= maxLines) {
-            truncated = true
+        val remainingLines = maxLines - lines
+        if (remainingLines <= 0) {
+            markTruncated("lines")
             return
+        }
+        var candidate = text
+        if (physicalLineCount(candidate) > remainingLines) {
+            candidate = takeLinePrefix(candidate, remainingLines)
+            markTruncated("lines")
         }
         val remaining = maxBytes - bytes
         if (remaining <= 0) {
-            truncated = true
+            markTruncated("bytes")
             return
         }
-        val size = text.encodeToByteArray().size
+        val size = candidate.encodeToByteArray().size
         if (size <= remaining) {
-            items.add(text)
-            bytes += size + 1
+            if (candidate.isNotEmpty() || text.isEmpty()) {
+                items.add(candidate)
+                bytes += size + 1
+                lines += physicalLineCount(candidate)
+            }
             return
         }
-        val prefix = utf8Prefix(text, remaining)
+        val prefix = utf8Prefix(candidate, remaining)
         if (prefix.isNotEmpty()) {
             items.add(prefix)
             bytes += prefix.encodeToByteArray().size
+            lines += physicalLineCount(prefix)
         }
-        truncated = true
+        markTruncated("bytes")
     }
 
-    fun markTruncated() {
+    fun markTruncated(by: String? = null) {
         truncated = true
+        if (truncatedBy == null) truncatedBy = by
     }
 
     fun snapshot(): List<String> = items.toList()
+}
+
+internal fun physicalLineCount(text: String): Int {
+    if (text.isEmpty()) return 0
+    return text.count { it == '\n' } + if (text.endsWith('\n')) 0 else 1
+}
+
+internal fun takeLinePrefix(text: String, maxLines: Int): String {
+    if (maxLines <= 0) return ""
+    var seen = 0
+    for (index in text.indices) {
+        if (text[index] != '\n') continue
+        seen += 1
+        if (seen >= maxLines) return text.substring(0, index)
+    }
+    return text
 }
 
 internal fun utf8Prefix(text: String, maxBytes: Int): String {
@@ -379,13 +418,15 @@ private fun classifiedStop(
         false, output.snapshot(),
         error = CodeModeError("aborted", "Code Mode execution aborted"),
         pid = pid,
-        truncated = output.truncated
+        truncated = output.truncated,
+        truncatedBy = output.truncatedBy
     )
     timedOut.get() -> CodeModeResult(
         false, output.snapshot(),
         error = CodeModeError("timeout", "Code Mode execution timed out"),
         pid = pid,
-        truncated = output.truncated
+        truncated = output.truncated,
+        truncatedBy = output.truncatedBy
     )
     else -> null
 }

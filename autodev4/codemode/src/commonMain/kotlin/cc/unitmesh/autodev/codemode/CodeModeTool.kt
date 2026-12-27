@@ -40,12 +40,13 @@ fun createCodemodeTool(
         utf8Prefix(text.substringBefore('\n'), DEFAULT_MAX_BYTES)
     } else cut.content
     val truncated = result.truncated || cut.truncated
+    val truncatedBy = cut.truncatedBy ?: result.truncatedBy
     val details = buildJsonObject {
         put("ok", result.ok)
         put("language", language.name.lowercase())
         result.pid?.let { put("pid", it) }
         if (truncated) {
-            put("truncation", truncationDetails(cut, shown))
+            put("truncation", truncationDetails(cut, shown, truncatedBy))
         }
         result.error?.let { error ->
             put("errorKind", error.kind)
@@ -121,12 +122,13 @@ private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.conte
 // TruncationResult.toJson is internal; rebuild the same fields the coding tools already record.
 private fun truncationDetails(
     cut: cc.unitmesh.autodev.coding.tools.TruncationResult,
-    shown: String
+    shown: String,
+    truncatedBy: String?
 ) = buildJsonObject {
     val outputLines = if (shown.isEmpty()) 0 else shown.count { it == '\n' } + if (shown.endsWith('\n')) 0 else 1
     put("content", shown)
     put("truncated", true)
-    put("truncatedBy", JsonPrimitive(cut.truncatedBy ?: "bytes"))
+    truncatedBy?.let { put("truncatedBy", JsonPrimitive(it)) }
     put("totalLines", cut.totalLines)
     put("totalBytes", cut.totalBytes)
     put("outputLines", outputLines)

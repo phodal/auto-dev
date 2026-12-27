@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.codemode
 import cc.unitmesh.autodev.agent.AgentContext
 import cc.unitmesh.autodev.agent.AgentEvent
 import cc.unitmesh.autodev.agent.AgentTool
+import cc.unitmesh.autodev.agent.ToolHooks
 import cc.unitmesh.autodev.agent.ToolOutcome
 import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.agent.ToolUpdate
@@ -53,6 +54,8 @@ class CodeModeBroker(
         val discovery = CodeModeDiscovery { allowedTools() }
         return object : CodeModeGuestHost {
             override suspend fun callTool(name: String, args: JsonElement): JsonElement {
+                // Nested execution already ran session before/after hooks. Select the guest
+                // payload from that overridden outcome so redaction cannot be skipped.
                 val outcome = nested.execute(parentToolCallId, name, args, signal)
                 if (outcome.isError) error(outcomeText(outcome))
                 return toolValue(outcome)
@@ -66,11 +69,13 @@ class CodeModeBroker(
         fun nestedHost(
             tools: () -> List<AgentTool>,
             messages: () -> List<Message>,
-            policy: CodeModePolicy
+            policy: CodeModePolicy,
+            hooks: (parentToolCallId: String) -> ToolHooks = { ToolHooks() }
         ): NestedToolCallHost {
             val inner = AgentNestedToolCallHost(
                 context = { AgentContext(messages(), tools()) },
-                getTools = tools
+                getTools = tools,
+                hooks = hooks
             )
             return object : NestedToolCallHost {
                 override fun isSequential(name: String) = inner.isSequential(name)

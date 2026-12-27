@@ -127,6 +127,44 @@ function clipSurrogates(text, end) {
   return clipped;
 }
 
+function utf8ByteLength(text) {
+  return Buffer.byteLength(text, "utf8");
+}
+
+function clipUtf8Bytes(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  let used = 0;
+  let end = 0;
+  for (let index = 0; index < text.length; ) {
+    const code = text.charCodeAt(index);
+    const width = code >= 0xd800 && code <= 0xdbff && index + 1 < text.length ? 2 : 1;
+    const next = text.slice(index, index + width);
+    const size = utf8ByteLength(next);
+    if (used + size > maxBytes) break;
+    used += size;
+    index += width;
+    end = index;
+  }
+  return text.slice(0, end);
+}
+
+function physicalLineCount(text) {
+  if (!text) return 0;
+  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+}
+
+function takeLinePrefix(text, maxLines) {
+  if (maxLines <= 0) return "";
+  let seen = 0;
+  for (let index = 0; index < text.length; index++) {
+    if (text.charCodeAt(index) !== 10) continue;
+    seen += 1;
+    if (seen >= maxLines) return text.slice(0, index);
+  }
+  return text;
+}
+
 function boundDonePayload(payload) {
   const original = payload == null ? "" : String(payload);
   const encode = (body, truncated) => JSON.stringify({
@@ -160,10 +198,10 @@ function boundOutputText(text) {
   return clipped;
 }
 
-function markOutputTruncated() {
+function markOutputTruncated(by) {
   if (outputTruncated) return;
   outputTruncated = true;
-  post({ type: "truncated" });
+  post({ type: "truncated", by: by || "bytes" });
 }
 
 function postDone(ok, payload) {
@@ -282,16 +320,30 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
     case "output": {
       const text = b.toString();
       if (emittedBytes >= MAX_OUTPUT_BYTES || emittedLines >= MAX_OUTPUT_LINES) {
-        markOutputTruncated();
+        markOutputTruncated(emittedLines >= MAX_OUTPUT_LINES ? "lines" : "bytes");
         break;
       }
+      let clipped = text;
+      let truncatedBy = null;
+      const remainingLines = MAX_OUTPUT_LINES - emittedLines;
+      if (physicalLineCount(clipped) > remainingLines) {
+        clipped = takeLinePrefix(clipped, remainingLines);
+        truncatedBy = "lines";
+      }
       const remaining = MAX_OUTPUT_BYTES - emittedBytes;
-      let clipped = text.length > remaining ? clipSurrogates(text, remaining) : text;
+      if (utf8ByteLength(clipped) > remaining) {
+        clipped = clipUtf8Bytes(clipped, remaining);
+        truncatedBy = truncatedBy || "bytes";
+      }
       clipped = boundOutputText(clipped);
-      emittedBytes += clipped.length + 1;
-      emittedLines += 1;
+      if (clipped.length === 0 && text.length > 0) {
+        markOutputTruncated(truncatedBy || "bytes");
+        break;
+      }
+      emittedBytes += utf8ByteLength(clipped) + 1;
+      emittedLines += physicalLineCount(clipped);
       post({ type: "output", text: clipped });
-      if (clipped.length < text.length) markOutputTruncated();
+      if (truncatedBy || clipped.length < text.length) markOutputTruncated(truncatedBy || "bytes");
       break;
     }
     case "done":

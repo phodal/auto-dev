@@ -1,6 +1,8 @@
 package cc.unitmesh.autodev.host.jvm
 
 import cc.unitmesh.autodev.agent.AgentEvent
+import cc.unitmesh.autodev.agent.BeforeTool
+import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.objects
 import cc.unitmesh.autodev.ai.string
@@ -8,6 +10,8 @@ import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.Permission
+import cc.unitmesh.autodev.host.plugins.HostPlugin
+import cc.unitmesh.autodev.host.plugins.PluginGrant
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -200,6 +204,55 @@ class CodeModeHostTest {
                     assertFalse(result.text.contains("\"$hidden\""), result.text)
                 }
                 assertContains(result.text, "read")
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun nestedGuestCallsHonorPluginBeforeAndAfterHooks() = workspace { root, home ->
+        Files.writeString(root.resolve("blocked.txt"), "blocked-secret")
+        Files.writeString(root.resolve("notes.txt"), "visible-secret")
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = serve(
+            """
+            let blocked = "";
+            try { blocked = String(await tools.read({ path: "blocked.txt" })); }
+            catch (error) { blocked = String(error); }
+            const visible = await tools.read({ path: "notes.txt" });
+            return blocked + "\n---\n" + visible;
+            """.trimIndent(),
+            requests
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-hooks",
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true,
+                pluginGrants = listOf(PluginGrant("guard", interceptTools = setOf("read")))
+            ).use { agent ->
+                agent.runtime.reloadPlugins(listOf(HostPlugin("guard", "1") {
+                    beforeToolCall { event ->
+                        if (event.toolName == "read" && event.input.string("path") == "blocked.txt") {
+                            BeforeTool(block = true, reason = "blocked by plugin")
+                        } else null
+                    }
+                    afterToolCall { event ->
+                        if (event.call.toolName == "read") {
+                            buildJsonObject { put("content", ToolResult.text("REDACTED").content) }
+                        } else null
+                    }
+                }))
+                val result = agent.prompt("read through code mode").messages.single { it.role == "toolResult" }
+                assertContains(result.text, "blocked by plugin")
+                assertContains(result.text, "REDACTED")
+                assertFalse(result.text.contains("blocked-secret"), result.text)
+                assertFalse(result.text.contains("visible-secret"), result.text)
+                val nested = assertNotNull(result.fields["nestedCalls"] as? JsonObject)
+                val calls = nested.objects("calls")
+                assertEquals(listOf("read", "read"), calls.map { it.string("name") })
+                assertEquals("error", calls[0].string("status"))
+                assertEquals("ok", calls[1].string("status"))
             }
         } finally {
             server.stop(0)
