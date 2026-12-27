@@ -6,8 +6,26 @@ import kotlinx.serialization.json.*
 import kotlin.js.Promise
 import kotlin.js.json
 
-fun asObject(value: dynamic): JsonObject = Json.parseToJsonElement(JSON.stringify(value)).jsonObject
-fun asJs(value: JsonElement): dynamic = JSON.parse<dynamic>(value.toString())
+fun asObject(value: dynamic): JsonObject = asJson(value).jsonObject
+
+// Copy containers, but reuse immutable strings. Re-escaping an entire transcript
+// for every projection makes large image blocks dominate the cost of a turn.
+fun asJs(value: JsonElement): dynamic = when (value) {
+    JsonNull -> null
+    is JsonPrimitive -> if (value.isString) value.content else JSON.parse<dynamic>(value.content)
+    is JsonArray -> {
+        val array = js("[]")
+        for (item in value) array.push(asJs(item))
+        array
+    }
+    is JsonObject -> {
+        val entries = js("[]")
+        for ((key, item) in value) entries.push(arrayOf<dynamic>(key, asJs(item)))
+        // Preserve own properties such as "__proto__" without invoking prototype setters.
+        js("Object").fromEntries(entries)
+    }
+}
+
 internal fun copyJs(value: dynamic): dynamic = js("Object.assign({}, value)")
 internal fun <T> mapJs(values: dynamic, convert: (dynamic) -> T): List<T> =
     if (values == null) emptyList() else List(values.length as Int) { convert(values[it]) }
