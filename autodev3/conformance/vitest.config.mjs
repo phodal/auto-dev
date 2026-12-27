@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
 const packages = path.resolve(project, "../build/pi-reference/packages");
-const agent = path.resolve(project, process.env.AUTODEV_SUITE === "sdk" ? "coding-agent/js/agent.mjs" : "agent/js/index.mjs");
+const sdk = ["sdk", "sdkTools", "extensionUi", "codeMode", "virtualModels", "hostModes", "oauthShutdown"].includes(process.env.AUTODEV_SUITE);
+const agent = path.resolve(project, sdk ? "coding-agent/js/agent.mjs" : "agent/js/index.mjs");
 const session = path.resolve(project, "coding-agent/js/session.mjs");
 const mapped = new Map([
   ["agent/src/agent-loop.ts", agent],
@@ -19,6 +20,25 @@ for (const unit of ["index", "utils", "branch-summarization", "compaction"]) {
   mapped.set("coding-agent/src/core/compaction/" + unit + ".ts", path.resolve(project, "conformance/compaction.mjs"));
 }
 if (path.basename(process.cwd()) === "ai") {
+  if (process.env.AUTODEV_SUITE === "faux") {
+    mapped.set("ai/src/compat.ts", path.resolve(project, "ai/js/faux.mjs"));
+  }
+  if (process.env.AUTODEV_SUITE === "identity") {
+    mapped.set("ai/src/utils/identity.ts", path.resolve(project, "conformance/identity.mjs"));
+  }
+  if (process.env.AUTODEV_SUITE === "catalog") {
+    mapped.set("ai/src/compat.ts", path.resolve(project, "conformance/catalog.mjs"));
+  }
+  mapped.set("ai/src/api/openai-responses.ts", path.resolve(project, "conformance/responses.mjs"));
+  mapped.set("ai/src/api/openai-completions.ts", path.resolve(project, "conformance/chat.mjs"));
+  mapped.set("ai/src/api/openai-completions-reasoning.ts", path.resolve(project, "ai/js/chat-reasoning.mjs"));
+  mapped.set("ai/src/api/openai-codex-responses.ts", path.resolve(project, "conformance/codex.mjs"));
+  mapped.set("ai/src/api/pi-messages.ts", path.resolve(project, "ai/js/pi-messages.mjs"));
+  mapped.set("ai/src/api/mistral-conversations.ts", path.resolve(project, "conformance/mistral.mjs"));
+  mapped.set("ai/src/api/anthropic-messages.ts", path.resolve(project, "ai/js/anthropic.mjs"));
+  for (const api of ["openai-responses-shared", "constrained-sampling"]) {
+    mapped.set("ai/src/api/" + api + ".ts", path.resolve(project, "ai/js/responses.mjs"));
+  }
   for (const unit of ["json-parse", "streaming-json"]) {
     mapped.set("ai/src/utils/" + unit + ".ts", path.resolve(project, "ai/js/streaming-json.mjs"));
   }
@@ -37,17 +57,51 @@ if (path.basename(process.cwd()) === "ai") {
 }
 mapped.set("coding-agent/src/core/usage-totals.ts", path.resolve(project, "coding-agent/js/usage.mjs"));
 mapped.set("coding-agent/src/core/messages.ts", path.resolve(project, "coding-agent/js/messages.mjs"));
-if (process.env.AUTODEV_SUITE === "sdk") {
+if (process.env.AUTODEV_SUITE === "cacheWarmer") {
+  mapped.set("coding-agent/src/core/cache-warmer.ts", path.resolve(project, "coding-agent/js/cache-warmer.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "settings") {
+  for (const unit of ["settings-manager", "settings-defaults", "settings-diagnostics"]) {
+    mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/settings.mjs"));
+  }
+}
+if (process.env.AUTODEV_SUITE === "modelProviders") {
+  mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "conformance/model-providers.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "providerComposer") {
+  for (const unit of ["model-config", "model-runtime", "provider-composer"]) {
+    mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "coding-agent/js/" + unit + ".mjs"));
+  }
+}
+if (["modelRuntime", "oauthShutdown"].includes(process.env.AUTODEV_SUITE)) {
+  mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "coding-agent/js/model-runtime.mjs"));
+}
+if (sdk) {
+  if (process.env.AUTODEV_SUITE === "virtualModels") {
+    mapped.set("ai/src/compat.ts", path.resolve(project, "ai/js/faux.mjs"));
+    mapped.set("coding-agent/src/core/virtual-models.ts", path.resolve(project, "coding-agent/js/virtual-models.mjs"));
+    mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "conformance/model-runtime.mjs"));
+  }
   mapped.set("coding-agent/src/core/model-resolver.ts", path.resolve(project, "coding-agent/js/model-resolver.mjs"));
   for (const name of ["agent-session-runtime", "session-cwd"]) {
     mapped.set("coding-agent/src/core/" + name + ".ts", path.resolve(project, "conformance/runtime.mjs"));
   }
-  for (const unit of ["agent-session", "sdk", "tools/bash"]) {
+  for (const unit of ["agent-session", "agent-session-services", "sdk", "tools/bash"]) {
     mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/sdk.mjs"));
   }
   mapped.set("coding-agent/src/core/system-prompt.ts", path.resolve(project, "conformance/prompt.mjs"));
+  if (process.env.AUTODEV_SUITE === "sdkTools") {
+    for (const unit of ["tools/index", "tools/tool-definition-wrapper"]) {
+      mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/sdk.mjs"));
+    }
+  }
 }
-if (process.env.AUTODEV_SUITE === "tools") {
+if (process.env.AUTODEV_SUITE === "loader") {
+  for (const module of ["resource-loader", "extensions/loader"]) {
+    mapped.set("coding-agent/src/core/" + module + ".ts", path.resolve(project, "conformance/extension-loader.mjs"));
+  }
+}
+if (["tools", "localTools"].includes(process.env.AUTODEV_SUITE)) {
   const adapter = name => path.resolve(project, "coding-agent/js/" + name + ".mjs");
   for (const unit of ["args", "initial-message"]) {
     mapped.set("coding-agent/src/cli/" + unit + ".ts", adapter("cli-args"));
@@ -64,6 +118,11 @@ if (process.env.AUTODEV_SUITE === "tools") {
   for (const name of ["grep", "ls", "bash"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter("process"));
   }
+  if (process.env.AUTODEV_SUITE === "localTools") {
+    for (const name of ["bash", "read"]) {
+      mapped.set("coding-agent/src/core/tools/" + name + ".ts", path.resolve(project, "conformance/local-tools.mjs"));
+    }
+  }
   for (const name of ["edit-diff", "truncate"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter(name));
   }
@@ -75,6 +134,7 @@ const source = name => path.join(packages, name);
 const upstream = process.env.AUTODEV_REFERENCE === "1";
 const trace = process.env.AUTODEV_TRACE;
 const addresses = new Map([
+  ["autodev-agent-oracle", path.resolve(process.env.AUTODEV_AGENT_ORACLE ?? packages, "agent/src/index.ts")],
   ["@earendil-works/pi-agent-core", upstream ? source("agent/src/index.ts") : agent],
   ["@mariozechner/pi-agent-core", upstream ? source("agent/src/index.ts") : agent],
   ["@earendil-works/pi-telemetry", source("telemetry/src/index.ts")],
@@ -99,7 +159,13 @@ export default {
     name: "autodev-kmp-under-test",
     enforce: "pre",
     resolveId(id, importer) {
-      if (addresses.has(id)) return addresses.get(id);
+      if (addresses.has(id)) {
+        const target = addresses.get(id);
+        const module = path.relative(packages, target);
+        const bridge = !upstream && mapped.get(module);
+        if (bridge && trace) appendFileSync(trace, JSON.stringify({ module, bridge }) + "\n");
+        return bridge || target;
+      }
       const dependency = /^@earendil-works\/pi-(ai|schema|telemetry|codemode|mcp|tui)(?:\/(.+))?$/.exec(id);
       if (dependency) {
         const base = source(dependency[1] + "/src/" + (dependency[2] ?? "index"));

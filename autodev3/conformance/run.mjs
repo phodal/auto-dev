@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync,
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, command, log, prepare, reference, revision, root, types, checkReference } from "./reference.mjs";
-import { suites } from "./suites.mjs";
+import { suites, supplementary } from "./suites.mjs";
 
 const flags = new Set(process.argv.slice(2));
 for (const flag of flags) assert(["--offline", "--no-build", "--prepare"].includes(flag), "Unknown option " + flag);
@@ -59,23 +59,24 @@ function typeCheck() {
     "--noEmit", "--strict", "--module", "preserve", "--customConditions", "source",
     "--target", "esnext", "--allowImportingTsExtensions", "--skipLibCheck", "test/" + typeTest,
   ]);
-  return { file: typeTest, sha256: sha(original), passed: true };
+  const clients = readdirSync(bridge("typecheck")).filter(file => file.endsWith("-client.ts")).sort();
+  assert(clients.includes("agent-client.ts"));
+  command(library, path.join(types, "node_modules/.bin/tsc"), [
+    "--noEmit", "--strict", "--module", "preserve", "--target", "esnext",
+    ...clients.map(file => "conformance/typecheck/" + file),
+  ]);
+  return { file: typeTest, sha256: sha(original), passed: true, clients };
 }
 
-function run(name, suite, upstream) {
-  const dir = path.join(packages, suite.package);
-  const label = name + (upstream ? "-reference" : "-kotlin");
+function runVitest(label, dir, files, overrides) {
   const json = path.join(runDirectory, label + ".json");
-  const trace = path.join(runDirectory, label + ".ndjson");
   const home = path.join(runDirectory, label + "-home");
   mkdirSync(home);
   // No credentials, developer extensions, real home directory or ambient model configuration.
   const env = {
     PATH: executablePath, HOME: home, PI_OFFLINE: "1", TZ: "UTC", LANG: "en_US.UTF-8",
-    AUTODEV_REFERENCE: upstream ? "1" : "0", AUTODEV_SUITE: name, AUTODEV_TRACE: trace,
+    ...overrides,
   };
-  if (suite.children && !upstream) env.NODE_OPTIONS = "--import=" + pathToFileURL(bridge("node-resolver.mjs")).href;
-  const files = suite.files.map(name => "test/" + name + ".test.ts");
   const invocation = spawnSync(path.join(reference, "node_modules/.bin/vitest"), [
     "run", ...files, "--config", bridge("vitest.config.mjs"), "--reporter=json", "--outputFile=" + json,
   ], {cwd: dir, encoding: "utf8", env, timeout: 300_000});
@@ -103,6 +104,58 @@ function run(name, suite, upstream) {
     }
   }
   assert.equal(results.length, report.numTotalTests);
+  return results.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+
+// Direct comparisons and companion probes for the multiplatform commonTest suites.
+// Verify a separately supplied checkout before using its source with the pinned dependencies.
+function contracts() {
+  const oracle = path.resolve(process.env.AUTODEV_PI_SOURCE ?? reference);
+  const git = (...args) => command(oracle, "git", args, {stdio: "pipe"}).trim();
+  assert.equal(git("rev-parse", "HEAD"), revision, "Unexpected Pi source revision");
+  assert.equal(git("status", "--porcelain", "--", "packages/agent/src", "packages/agent/test"), "");
+  const files = git("ls-files", "-z", "--", "packages/agent/src", "packages/agent/test").split("\0").filter(Boolean);
+  assert(files.length > 0);
+  const hashes = Object.fromEntries(files.map(file => [file, sha(path.join(oracle, file))]));
+  for (const [file, hash] of Object.entries(hashes)) assert.equal(hash, sha(path.join(reference, file)), file);
+  const tests = readdirSync(bridge("contracts")).filter(file => file.endsWith(".spec.mjs"))
+    .map(file => "contracts/" + file);
+  for (const name of ["agent-loop", "agent-state", "codex-websocket", "extension-dispatch", "extension-hooks", "extension-loader",
+    "portable-loop", "provider-costs", "provider-retries", "proxy-frames", "proxy-lifecycle", "schema-dynamic",
+    "state-enumeration", "tool-batches", "tool-errors", "tool-hooks"]) {
+    assert(tests.includes("contracts/" + name + ".spec.mjs"), "Missing contract " + name);
+  }
+  const results = runVitest("contracts", bridge("."), tests, {
+    AUTODEV_REFERENCE: "1", AUTODEV_AGENT_ORACLE: path.join(oracle, "packages"),
+  });
+  assert(results.every(([, , status]) => status === "passed"), "A contract probe was skipped");
+  const byFile = Object.fromEntries(tests.map(file => [file, results.filter(([name]) => name === file).length]));
+  console.log("Additional checks", byFile);
+  return { separateCheckout: oracle !== reference, hashes, byFile };
+}
+
+function run(name, suite, upstream) {
+  const dir = path.join(packages, suite.package);
+  const label = name + (upstream ? "-reference" : "-kotlin");
+  const trace = path.join(runDirectory, label + ".ndjson");
+  const env = {AUTODEV_REFERENCE: upstream ? "1" : "0", AUTODEV_SUITE: name, AUTODEV_TRACE: trace};
+  if (suite.children && !upstream) env.NODE_OPTIONS = "--import=" + pathToFileURL(bridge("node-resolver.mjs")).href;
+  const files = suite.files.map(name => "test/" + name + ".test.ts");
+  // Some tools construct their workspace from cwd but create fixtures in os.tmpdir().
+  // Keep those files inside the same grant on both sides, including during shell tests.
+  let temp;
+  if (suite.workspaceTemp) {
+    const parent = path.join(dir, "node_modules");
+    mkdirSync(parent, { recursive: true });
+    temp = mkdtempSync(path.join(parent, ".autodev-tools-"));
+    env.TMPDIR = env.TMP = env.TEMP = temp;
+  }
+  let results;
+  try {
+    results = runVitest(label, dir, files, env);
+  } finally {
+    if (temp) rmSync(temp, { recursive: true, force: true });
+  }
   if (!upstream) {
     const events = text(trace).trim().split("\n").map(line => JSON.parse(line));
     for (const target of suite.modules) {
@@ -115,12 +168,13 @@ function run(name, suite, upstream) {
         "Child process missed Kotlin implementation for " + file);
     }
   }
-  return results.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return results;
 }
 
-const summary = {revision, typeCheck: typeCheck(), suites: {}, coverage: {}, passed: 0, skipped: []};
+const summary = {revision, typeCheck: typeCheck(), contracts: contracts(),
+  suites: {}, coverage: {}, passed: 0, skipped: [], supplementary: { suites: {}, passed: 0, skipped: [] }};
 const selected = new Set();
-for (const [name, suite] of Object.entries(suites)) {
+function compare(name, suite, target) {
   const inventory = summary.coverage[suite.package] ??= {
     upstreamTestFiles: readdirSync(path.join(packages, suite.package, "test"), {recursive: true})
       .filter(file => file.endsWith(".test.ts")).length,
@@ -130,7 +184,8 @@ for (const [name, suite] of Object.entries(suites)) {
     const key = suite.package + "/test/" + file + ".test.ts";
     assert(!selected.has(key), "Duplicate coverage for " + key);
     selected.add(key);
-    inventory.runtimeFiles++;
+    if (target === summary) inventory.runtimeFiles++;
+    else inventory.supplementaryFiles = (inventory.supplementaryFiles ?? 0) + 1;
   }
   const expected = run(name, suite, true);
   const results = run(name, suite, false);
@@ -142,13 +197,21 @@ for (const [name, suite] of Object.entries(suites)) {
   const passed = results.filter(([, , status]) => status === "passed").length;
   const byFile = Object.fromEntries(Object.keys(hashes).map(key => [key, { passed: 0, skipped: 0 }]));
   for (const [file, , status] of results) byFile[suite.package + "/" + file][status]++;
-  summary.suites[name] = { passed, skipped: results.length - passed, hashes, byFile };
-  summary.passed += passed;
+  target.suites[name] = { passed, skipped: results.length - passed, hashes, byFile };
+  target.passed += passed;
   for (const [file, title, status] of results) {
-    if (status === "skipped") summary.skipped.push({ file: suite.package + "/" + file, title });
+    if (status === "skipped") target.skipped.push({ file: suite.package + "/" + file, title });
   }
   console.log(name, passed + " passed,", results.length - passed + " skipped");
 }
+for (const [name, suite] of Object.entries(suites)) compare(name, suite, summary);
+for (const [name, suite] of Object.entries(supplementary)) compare(name, suite, summary.supplementary);
+assert.deepEqual(summary.supplementary.skipped, [
+  "Anthropic Provider should use 1h cache TTL when PI_CACHE_RETENTION=long",
+  "Anthropic Provider should use default cache TTL (no ttl field) when PI_CACHE_RETENTION is not set",
+  "OpenAI Responses Provider should not set prompt_cache_retention when PI_CACHE_RETENTION is not set",
+  "OpenAI Responses Provider should set prompt_cache_retention to 24h when PI_CACHE_RETENTION=long",
+].map(name => ({ file: "ai/test/cache-retention.test.ts", title: "Cache Retention (PI_CACHE_RETENTION) " + name })));
 // Live-provider checks remain visible, and an accidental new skip must fail conformance.
 const liveChecks = [
   "LLM summarization should generate a compaction result for the large session",
@@ -168,4 +231,5 @@ checkReference();
 const output = path.join(runDirectory, "summary.json");
 writeFileSync(output, JSON.stringify(summary, null, 2) + "\n");
 console.log(summary.passed + " runtime cases passed, " + summary.skipped.length + " skipped, 1 type check passed");
+console.log(summary.supplementary.passed + " supplementary passed, " + summary.supplementary.skipped.length + " skipped");
 console.log(output);

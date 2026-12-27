@@ -38,7 +38,52 @@ test("the packaged CLI rejects incomplete configuration and unsafe credential en
   const bad = await run(["check"], { AUTODEV3_MODEL: "fixture", AUTODEV3_BASE_URL: "http://private:secret@example.invalid/v1" });
   assert.equal(bad.status, 2);
   assert.doesNotMatch(bad.err, /secret/);
+  const route = { AUTODEV3_BASE_URL: "https://example.invalid/v1", AUTODEV3_MODEL: "fixture" };
+  const invalid = await run(["check"], { ...route, AUTODEV3_API: "unsupported", AUTODEV3_API_KEY: "secret" });
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.err, /AUTODEV3_API/);
+  assert.doesNotMatch(invalid.err, /secret/);
+  for (const protocol of ["pi-messages", "mistral-conversations", "openai-codex-responses"]) {
+    assert(help.out.includes(protocol));
+    const missing = await run(["acp"], { ...route, AUTODEV3_API: protocol });
+    assert.equal(missing.status, 2);
+    assert.match(missing.err, /AUTODEV3_API_KEY/);
+  }
   assert.equal((await run(["--session", "--allow-write"])).status, 2);
+});
+
+test("CLI and ACP only load an explicit model file and never fall back to process credentials", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev3-model-env-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  await mkdir(project);
+  const config = join(project, ".env");
+  await writeFile(config, "AUTODEV3_MODEL=deepseek-flash\nAUTODEV3_BASE_URL=https://api.deepseek.com\nDEEPSEEK_API_KEY=\n");
+  const rejected = await run(["acp", "--workspace", project, "--env-file", config], { AUTODEV3_API_KEY: "ambient" });
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.err, /DEEPSEEK_API_KEY/);
+  assert.doesNotMatch(rejected.err, /ambient/);
+  const sent = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    sent.push({ body: JSON.parse(body), headers: request.headers });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await writeFile(config, "AUTODEV3_MODEL=local\nAUTODEV3_BASE_URL=http://127.0.0.1:" + server.address().port +
+    "/v1\nDEEPSEEK_API_KEY=fixture-secret\n");
+  const flags = ["--workspace", project, "--state-dir", join(root, "sessions")];
+  assert.equal((await run([...flags, "hello"])).status, 2);
+  const result = await run([...flags, "--env-file", config, "hello"], { AUTODEV3_API_KEY: "ambient" });
+  assert.equal(result.status, 0, result.err);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.model, "local");
+  assert.equal(sent[0].headers.authorization, undefined);
+  assert.doesNotMatch(JSON.stringify([result, sent]), /ambient|fixture-secret/);
 });
 
 test("two real CLI processes share a journal and narrow their capabilities on reopening", async t => {
