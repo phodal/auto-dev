@@ -17,7 +17,7 @@ export interface ProcessedFiles {
 export interface LoadedFileArgument {
   /** 已解析的绝对路径，写入 <file name="...">。 */
   absolutePath: string;
-  bytes: Uint8Array;
+  bytes: Uint8Array | ArrayBuffer;
 }
 
 /**
