@@ -19,6 +19,9 @@ for (const unit of ["index", "utils", "branch-summarization", "compaction"]) {
   mapped.set("coding-agent/src/core/compaction/" + unit + ".ts", path.resolve(project, "conformance/compaction.mjs"));
 }
 if (path.basename(process.cwd()) === "ai") {
+  for (const unit of ["json-parse", "streaming-json"]) {
+    mapped.set("ai/src/utils/" + unit + ".ts", path.resolve(project, "ai/js/streaming-json.mjs"));
+  }
   mapped.set("ai/src/utils/event-stream.ts", path.resolve(project, "ai/js/events.mjs"));
   mapped.set("ai/src/utils/sse.ts", path.resolve(project, "ai/js/transcript.mjs"));
   mapped.set("ai/src/api/transform-messages.ts", path.resolve(project, "ai/js/projection.mjs"));
@@ -40,6 +43,9 @@ if (process.env.AUTODEV_SUITE === "tools") {
   mapped.set("coding-agent/src/core/nested-tool-calls.ts", adapter("nested"));
   for (const name of ["edit", "read", "write", "file-mutation-queue"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter("files"));
+  }
+  for (const name of ["grep", "find", "ls", "bash"]) {
+    mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter("process"));
   }
   for (const name of ["edit-diff", "truncate"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter(name));

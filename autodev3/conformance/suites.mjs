@@ -7,9 +7,11 @@ export const suites = {
   },
   ai: {
     package: "ai",
-    files: ["text", "sse", "event-stream", "system-message-replay", "validation", "validation-probes", "retry", "clamp-max-tokens", "context-estimate",
+    files: ["json-parse", "streaming-json", "text", "sse", "event-stream", "system-message-replay",
+      "validation", "validation-probes", "retry", "clamp-max-tokens", "context-estimate",
       "overflow", "transform-messages-copilot-openai-to-anthropic", "transform-messages-cross-model-thinking"],
-    modules: ["ai/src/utils/text.ts", "ai/src/utils/sse.ts", "ai/src/utils/event-stream.ts",
+    modules: ["ai/src/utils/json-parse.ts", "ai/src/utils/streaming-json.ts", "ai/src/utils/text.ts",
+      "ai/src/utils/sse.ts", "ai/src/utils/event-stream.ts",
       "ai/src/utils/transcript.ts", "ai/src/utils/validation.ts", "ai/src/utils/retry.ts",
       "ai/src/api/simple-options.ts", "ai/src/utils/estimate.ts", "ai/src/utils/overflow.ts", "ai/src/api/transform-messages.ts"],
   },
@@ -34,12 +36,13 @@ export const suites = {
     package: "coding-agent",
     files: [
       "skills", "prompt-templates", "frontmatter", "system-prompt", "nested-tool-calls",
+      "grep-operations", "grep-abort-before-spawn",
       "file-mutation-queue", "edit-tool-legacy-input", "edit-tool-diff-before-write", "edit-diff-window",
       "read-streaming", "truncate-surrogates",
     ],
     modules: [
       ...["skills", "prompt-templates", "system-prompt", "nested-tool-calls", "source-info",
-        "tools/file-mutation-queue", "tools/edit", "tools/edit-diff", "tools/read", "tools/write", "tools/truncate"]
+        "tools/file-mutation-queue", "tools/edit", "tools/edit-diff", "tools/read", "tools/write", "tools/truncate", "tools/grep"]
         .map(name => "coding-agent/src/core/" + name + ".ts"),
       "coding-agent/src/utils/frontmatter.ts",
     ],

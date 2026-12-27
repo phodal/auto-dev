@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.ai.provider
 
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.streamjson.ToolCallArgumentsStream
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
@@ -144,8 +145,7 @@ private class Completion(private val model: Model, private val emit: suspend (As
         val raw = function?.get("arguments")
         check(raw == null || raw == JsonNull || (raw is JsonPrimitive && raw.isString))
         val piece = function?.string("arguments").orEmpty()
-        call.arguments.append(piece)
-        blocks[call.position] = call.block()
+        blocks[call.position] = call.block(piece)
         frame("toolcall_delta", call.position) { put("delta", piece) }
     }
 
@@ -155,7 +155,7 @@ private class Completion(private val model: Model, private val emit: suspend (As
         val ids = mutableSetOf<String>()
         for (call in calls) {
             check(stop == StopReason.LENGTH || (call.id.isNotBlank() && call.name.isNotBlank() && ids.add(call.id)))
-            blocks[call.position] = call.block(final = true)
+            blocks[call.position] = call.finish()
         }
         for ((index, block) in blocks.withIndex()) {
             if (index == textIndex) frame("text_end", index) { put("content", text) }
@@ -168,17 +168,15 @@ private class Completion(private val model: Model, private val emit: suspend (As
 private class PendingCall(val index: Int?, val position: Int) {
     var id = ""
     var name = ""
-    val arguments = StringBuilder()
+    private val arguments = ToolCallArgumentsStream()
 
-    fun block(final: Boolean = false): JsonObject {
-        val parsed = if (arguments.isEmpty() || (!final && arguments.last() != '}')) null else try {
-            Json.parseToJsonElement(arguments.toString()) as? JsonObject
-        } catch (_: IllegalArgumentException) {
-            null
-        }
-        val call = ToolCall(id, name, parsed ?: JsonObject(emptyMap()))
-        if (!final || parsed != null || arguments.isBlank()) return call.fields
-        return JsonObject(call.fields + ("argumentsError" to JsonPrimitive("Expected a JSON object")))
+    fun block(delta: String = "") = ToolCall(id, name, arguments.append(delta)).fields
+
+    fun finish(): JsonObject {
+        val parsed = arguments.finish()
+        val fields = ToolCall(id, name, parsed.arguments).fields
+        val error = parsed.argumentsError ?: return fields
+        return JsonObject(fields + ("argumentsError" to JsonPrimitive(error)))
     }
 }
 

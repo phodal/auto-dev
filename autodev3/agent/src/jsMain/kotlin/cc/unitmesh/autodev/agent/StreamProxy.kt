@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.agent
 
+import cc.unitmesh.autodev.ai.streamjson.JsToolCallArgumentsStream
 import kotlinx.coroutines.await
 import kotlin.js.Promise
 import kotlin.js.json
@@ -52,20 +53,8 @@ private fun proxyMessage(model: dynamic): dynamic = json(
     "timestamp" to js("Date.now()"),
 )
 
-private fun proxyObject(fields: Map<String, Any?>): Any {
-    val result = json()
-    for ((key, value) in fields) {
-        if (key == "__proto__") {
-            js("Object").defineProperty(result, key, json(
-                "value" to value, "enumerable" to true, "writable" to true, "configurable" to true,
-            ))
-        } else result[key] = value
-    }
-    return result
-}
-
 private class ProxyEvents(val message: dynamic, private val emit: (dynamic) -> Unit) {
-    private val calls = mutableMapOf<Int, ProxyArguments>()
+    private val calls = mutableMapOf<Int, JsToolCallArgumentsStream>()
     private val started: Double = js("performance.now()")
     var complete = false
         private set
@@ -112,12 +101,7 @@ private class ProxyEvents(val message: dynamic, private val emit: (dynamic) -> U
                 blocks[index] = json(
                     "type" to "toolCall", "id" to wire.id, "name" to wire.toolName, "arguments" to json(),
                 )
-                // Kotlin/JS StringBuilder exposes the underlying immutable JS string.
-                calls[index] = ProxyArguments(
-                    sharedStrings = true,
-                    objectValue = ::proxyObject,
-                    arrayValue = { it.toTypedArray() },
-                )
+                calls[index] = JsToolCallArgumentsStream()
             }
             "toolcall_delta" -> {
                 val parser = calls[index]
