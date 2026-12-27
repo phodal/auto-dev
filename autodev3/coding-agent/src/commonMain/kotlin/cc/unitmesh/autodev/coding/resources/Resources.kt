@@ -145,6 +145,16 @@ class ResourceLoader(
         return LoadSkillsResult(winners.values.toList(), scan.diagnostics)
     }
 
+    /** Match the discovery snapshot, but read the current body through the same scoped source. */
+    fun expandSkillCommand(text: String, skills: List<Skill>): String {
+        val command = parseSkillCommand(text) ?: return text
+        // Skills hidden from the system prompt remain available for explicit invocation.
+        val skill = skills.firstOrNull { it.name == command.name } ?: return text
+        return attempt({ text }) {
+            command.expand(skill.filePath, skill.baseDir, files.read(skill.filePath))
+        }
+    }
+
     fun loadPromptTemplates(
         promptPaths: List<String> = emptyList(),
         includeDefaults: Boolean = true,

@@ -20,7 +20,10 @@ import kotlin.uuid.Uuid
 
 private class LocalResources(root: Path) : ResourceSource {
     private val workspace = JvmWorkspace(root)
-    private fun checked(path: String) = workspace.resolve(path)
+    private fun checked(path: String): Path {
+        require(workspace.real.toRealPath() == workspace.real) { "Workspace root changed" }
+        return workspace.resolve(path)
+    }
 
     override val separator: Char get() = java.io.File.separatorChar
     override fun resolve(base: String, path: String): String = Path.of(base).resolve(path).normalize().toString()
@@ -38,7 +41,9 @@ private class LocalResources(root: Path) : ResourceSource {
     }
     override fun read(path: String): String {
         require(kind(path) == ResourceSource.Kind.FILE) { "Not a regular resource file" }
-        return Files.readString(checked(path))
+        return Files.newInputStream(checked(path), NOFOLLOW_LINKS).use {
+            it.readBytes().decodeToString(throwOnInvalidSequence = true)
+        }
     }
 }
 
@@ -66,12 +71,16 @@ fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
 class LocalCodingAgent private constructor(
     val runtime: ExecutionHost,
     private val directory: SessionDirectory,
+    private val resources: ResourceLoader,
+    private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
     val diagnostics: List<ResourceDiagnostic>
 ) : AutoCloseable {
     val sessionId get() = runtime.binding.sessionId
 
-    suspend fun prompt(text: String) = runtime.prompt(expandPromptTemplate(text, templates))
+    suspend fun prompt(text: String) = runtime.prompt(
+        expandPromptTemplate(resources.expandSkillCommand(text, skills), templates)
+    )
 
     override fun close() {
         runtime.close()
@@ -123,7 +132,9 @@ class LocalCodingAgent private constructor(
                         ))
                     }
                 )
-                return LocalCodingAgent(host, directory, prompts.templates, skills.diagnostics + prompts.diagnostics)
+                return LocalCodingAgent(
+                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics
+                )
             } catch (e: Throwable) {
                 directory.close()
                 throw e
