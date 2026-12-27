@@ -16,6 +16,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 class DurableSessionTest {
     private val binding = ExecutionBinding("owner", "sess1", "local", "/workspace")
@@ -92,6 +93,26 @@ class DurableSessionTest {
             assertEquals(2, second.manager.entryCount)
         }
         first.close()
+        store.close()
+    }
+
+    @Test fun workingSetRestoreCanNavigateBackToASiblingBranch() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val abandoned: String
+        val sibling: String
+        DurableSession.open(store, binding, owner = "writer-a").use { session ->
+            val firstLeaf = session.manager.appendMessage(Message.user("first").fields)
+            abandoned = session.manager.appendMessage(Message.user("second").fields)
+            session.manager.branch(firstLeaf)
+            sibling = session.manager.appendMessage(Message.user("sibling").fields)
+        }
+        DurableSession.open(store, binding, owner = "writer-b").use { session ->
+            assertEquals(sibling, session.manager.leafId)
+            assertTrue(session.manager.getEntry(abandoned) == null)
+            session.manager.hydrate(store.load(binding.sessionId)!!.entries)
+            session.manager.branch(abandoned)
+            assertEquals(abandoned, session.manager.leafId)
+        }
         store.close()
     }
 

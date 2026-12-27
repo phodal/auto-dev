@@ -372,8 +372,14 @@ class ExecutionHost(
 
     suspend fun navigateTree(entry: String, options: NavigationOptions = NavigationOptions()): NavigationResult =
         own(Active(binding.sessionId, acceptsMessages = false)) {
+            hydrateWorkingSet()
             session.navigateTree(entry, options, signal = it.signal)
         }
+
+    private suspend fun hydrateWorkingSet() {
+        val runtime = durable ?: return
+        runtime.store.load(binding.sessionId)?.entries?.let(session.manager::hydrate)
+    }
 
     suspend fun compact(instructions: String? = null): CompactionResult? =
         own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }

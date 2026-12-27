@@ -15,17 +15,20 @@ internal fun ExecutionBinding.durable() = DurableBinding(principal, sessionId, t
 
 /** Keep the selected branch in memory. Sibling branches stay in the store until navigation reloads them. */
 internal fun restoreWorkingSet(binding: ExecutionBinding, loaded: DurableSnapshot): SessionManager {
-    val full = SessionManager.inMemory(
-        binding.workspace, binding.sessionId, listOf(loaded.header) + loaded.entries
-    )
-    when (val leaf = loaded.leafId) {
-        null -> if (full.leafId != null) full.resetLeaf()
-        else -> if (full.leafId != leaf) full.branch(leaf)
+    val index = loaded.entries.associateBy { it["id"]!!.jsonPrimitive.content }
+    val branch = mutableListOf<JsonObject>()
+    val seen = mutableSetOf<String>()
+    var id = loaded.leafId
+    while (id != null && seen.add(id)) {
+        val entry = index[id] ?: break
+        branch.add(entry)
+        id = entry.optionalParentId()
     }
-    val branch = full.getBranch()
-    val labels = full.getEntries().filter { entry ->
-        entry["type"]?.toString()?.contains("label") == true &&
-            branch.any { it["id"] == entry["targetId"] }
+    branch.reverse()
+    val branchIds = branch.map { it["id"]!!.jsonPrimitive.content }.toSet()
+    val labels = loaded.entries.filter { entry ->
+        entry["type"]?.jsonPrimitive?.content == "label" &&
+            entry["targetId"]?.jsonPrimitive?.content in branchIds
     }
     return SessionManager.inMemory(
         binding.workspace, binding.sessionId, listOf(loaded.header) + branch + labels

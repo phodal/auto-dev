@@ -221,6 +221,15 @@ class SessionManager private constructor(val cwd: String) {
 
     private fun requireEntry(id: String) = requireNotNull(index[id]) { "Entry $id not found" }
 
+    /** Load journal rows that are not yet in the working set, without moving the active leaf. */
+    fun hydrate(entries: List<JsonObject>) {
+        val leaf = leafId
+        for (entry in entries) {
+            if (entry.entryId !in index) record(entry)
+        }
+        leafId = leaf
+    }
+
     fun getEntries(): List<JsonObject> = log.toList()
     fun getEntry(id: String): JsonObject? = index[id]
     fun getChildren(parentId: String?): List<JsonObject> = log.filter { it.text("parentId") == parentId }
