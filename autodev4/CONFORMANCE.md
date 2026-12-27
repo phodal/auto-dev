@@ -12,7 +12,7 @@
 | `coding-agent` | 主组 153 + 补充 23 / 上游 389 | 计入下两行 |
 | 主组 `suites` | `agent` + `ai` + `coding-agent` 已选运行时 | 2514 通过，4 跳过 |
 | 补充 `supplementary` | 依赖包元数据、缓存、TUI/RPC 或混合夹具 | 666 通过，5 跳过 |
-| 独立直接差分 `contracts` | 18 份 `*.spec.mjs` | 308 条通过 |
+| 行为对照与契约测试 `contracts` | 18 份 `*.spec.mjs` | 308 条通过 |
 
 未跑真实付费模型、真机和 IDE。
 
@@ -89,11 +89,15 @@ Kotlin 侧由 [Vitest 映射](conformance/vitest.config.mjs)替换被测模块�
 
 `ai` 仍有 140 份、`coding-agent` 仍有 213 份上游 `*.test.ts` 未进入上述清单。
 
-## 独立直接差分
+## 行为对照与契约测试
 
-[contracts](conformance/contracts) 在同一进程里对 Pi 与 Kotlin 施加相同输入，比较轨迹、状态或校验结果。[运行器](conformance/run.mjs)逐一核对必需文件，再运行目录内全部 `*.spec.mjs`。例如 [tool-arguments-raw.spec.mjs](conformance/contracts/tool-arguments-raw.spec.mjs) 验证准备、解析和参数校验的错误优先级。[argument-values.spec.mjs](conformance/contracts/argument-values.spec.mjs) 检查内存传入的 `NaN`、`undefined` 等值在校验前是否被意外转换。任一条被跳过即失败。
+[运行器](conformance/run.mjs)逐一核对必需文件，再运行 [contracts](conformance/contracts) 内全部 `*.spec.mjs`。所有用例都必须执行。这组测试分三类。
 
-[`portable-loop.spec.mjs`](conformance/contracts/portable-loop.spec.mjs) 在 Pi 侧跑 15 个共享场景，同一组数据由各目标的 [`PiPortableLoopTest`](agent/src/commonTest/kotlin/cc/unitmesh/autodev/agent/PiPortableLoopTest.kt) 直接驱动 Kotlin。其他 TypeScript 原测的通过数不外推到 JVM、Wasm 和移动端。差分、相同断言分别执行、以及 AutoDev 宿主策略测试记在 `contracts.byFile`，不并入原测通过数。
+- **直接对照**会在同一进程里对 Pi 与 Kotlin 施加相同输入，比较轨迹、状态或校验结果。例如 [tool-arguments-raw.spec.mjs](conformance/contracts/tool-arguments-raw.spec.mjs) 验证准备、解析和参数校验的错误优先级。[argument-values.spec.mjs](conformance/contracts/argument-values.spec.mjs) 检查内存传入的 `NaN`、`undefined` 等值在校验前是否被意外转换。
+- **跨平台共享场景**由 [`portable-loop.spec.mjs`](conformance/contracts/portable-loop.spec.mjs) 在 Pi 侧跑 15 个共享场景，同一组数据由各目标的 [`PiPortableLoopTest`](agent/src/commonTest/kotlin/cc/unitmesh/autodev/agent/PiPortableLoopTest.kt) 直接驱动 Kotlin。
+- **AutoDev 专项测试**直接验证宿主或协议实现。例如 [`codex-websocket.spec.mjs`](conformance/contracts/codex-websocket.spec.mjs) 使用本地替身检查 AutoDev 的 WebSocket 连接和清理行为。
+
+三类结果都记在 `contracts.byFile`，不并入上游原测通过数。其他 TypeScript 原测的通过数不外推到 JVM、Wasm 和移动端。
 
 ## 怎样读结果
 
@@ -103,7 +107,7 @@ Kotlin 侧由 [Vitest 映射](conformance/vitest.config.mjs)替换被测模块�
 - `schema` 记录语料与 schema 运行结果，含跳过列表。
 - `typeCheck` 检查 agent 和 schema 的类型文件，以及 [typecheck](conformance/typecheck) 下各 `*-client.ts`。
 - `supplementary` 记录补充组结果。
-- `contracts` 记录各文件的独立差分结果。
+- `contracts` 记录以上三类行为对照与契约测试的逐文件结果。
 
 独立 Node 测试会启动 JVM CLI、ACP 子进程、Java 插件、临时文件与回环服务。浏览器测试单列，使用临时 Chrome 配置和受信模块表。查看日志中的跳过数，确认浏览器是否实际启动。
 

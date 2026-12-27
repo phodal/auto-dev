@@ -14,7 +14,9 @@ KMP `ExecutionHost` 在进程内加载受信插件。`PluginGrant` 在创建时�
 | SDK `resourceLoader` | 提示词 `/name args` 立即执行 | Pi 风格工具、命令、flag、provider、虚拟模型和会话事件 |
 | `trusted-extensions.mjs` | 由调用方交给 SDK 会话 | 显式路径，或扫描 `cwd/.pi/extensions` 与 `agentDir/extensions` |
 
-宿主命令只作为宿主能力存在。把 `/echo ping` 交给 CLI `prompt` 会进入模型回合，未配置模型时退出码为 2。SDK 会话把同一文本当作扩展命令，返回 `handled`。三条入口里，只有显式调用 `discoverAndLoadExtensions` 才会扫描目录。`createExtensionResourceLoader`、`loadExtensions` 和 `ExtensionHost` 都不扫描工作区。
+宿主命令只作为宿主能力存在。把 `/echo ping` 交给 CLI `prompt` 会进入模型回合，未配置模型时退出码为 2。SDK 会话把同一文本当作扩展命令，返回 `handled`。
+
+`createExtensionResourceLoader`、`loadExtensions` 和 `ExtensionHost` 只使用显式配置。`discoverAndLoadExtensions` 扫描项目与用户的扩展目录。[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 也会自动发现资源，默认扫描 `agentDir/extensions`，信任项目后还会扫描 `cwd/.pi/extensions`。
 
 ## 授权、生命周期与停止
 
@@ -64,11 +66,17 @@ Java 观察回调按顺序在 IO 线程执行。停止会尝试中断可协作�
 | 路由器拿不到的内容 | 消息、端点、headers、凭据、`HostModelTarget` 本身 | 目录里的 headers 与凭据 |
 | 选择结果 | `{model:{provider,id}, thinkingLevel?}`，必须落在批准目标内 | 返回物理 `model`，可带 `thinkingLevel` 与 `state` |
 
-`HostModelTarget` 由宿主创建，内含物理模型、流和选项。插件只返回 provider 与 id。每个 JS `modelTargets` 项自带 `model` 与 `streamFn`，可另给 `getApiKey` 和 `modelOptions`。虚拟模型缺少目标时，宿主拒绝创建。路由失败时助手消息为 `Virtual model routing failed`，`lastPluginError` 记为同一句，不回显路由器异常文本。
+`HostModelTarget` 由宿主创建，内含物理模型、流和选项。插件只返回 provider 与 id。每个 JS `modelTargets` 项自带 `model` 与 `streamFn`，可另给 `getApiKey` 和 `modelOptions`。虚拟模型缺少目标时，宿主拒绝创建。路由失败时助手消息为 `Virtual model routing failed`，`lastPluginError` 记为 `virtual model routing failed`，不回显路由器异常文本。
 
 CLI 与 ACP 共用清单里的 `routing`。顶层允许 `plugins` 与 `routing`。`routing` 需要 `provider` `id` `targets`，可选 `thinkingLevel`，默认 `off`。`targets` 只写物理模型 id，必须非空且不重复。物理模型的 provider、协议、地址和已校验选项从调用方模型继承，只替换 id。会话模型换成 `routing` 指定的虚拟模型。`routing` 指向的键必须出现在某条 `virtualModels` 授权中，否则退出码为 2，提示授权与路由不匹配。只写 `virtualModels` 而不写 `routing` 时，CLI 仍使用调用方物理模型。离线 `--command` 不启用虚拟模型，只注册路由器的 JAR 会以 `Virtual models are not enabled` 失败。
 
 ## 可复制的离线命令
+
+从 `autodev4/` 目录执行以下命令。三个 Node 示例都先使用 [.node-version](.node-version) 指定的版本，并构建 Kotlin/JS 库。
+
+```sh
+./gradlew jsNodeDevelopmentLibraryDistribution
+```
 
 SDK 虚拟模型示例使用内存 faux provider，不访问外部服务。
 
@@ -135,7 +143,9 @@ ACP 同样接受 `--plugins`。写入工具还须同时满足启动时的 `--all
 
 `pi.exec(command, args, options)` 默认拒绝执行。受信宿主可以把 [execCommand](coding-agent/js/exec.mjs) 传给加载器，也可以传入限制命令和参数的函数。加载器的生命周期和调用方的取消信号都会传给它。授予进程能力前需评估插件本身，进程内模块可以自行导入 Node API。
 
-[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它优先检查本地缓存，核对 npm 包名、版本范围和清单路径。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
+[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它核对 npm 包名、版本范围和清单路径。对指定 Git 引用的包，还会在本地核对 `HEAD` 与分支、标签或提交号。未找到引用、无法在包目录内核对引用或版本不匹配时，都按缺失处理。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
+
+宿主提供自定义安装目录时，返回绝对路径。包管理器在当前实例内按来源、版本与作用域记录该目录，后续解析先核对它，再检查默认缓存。`getInstalledPath` 与 Pi 一样可以返回已存在的目录，是否能加载其中的扩展以 `resolve` 校验为准。内置 `SettingsManager` 在锁内读取最新的包列表并应用变更，写回失败会抛错。自定义存储如需支持并发编辑，应提供同步的 `editPackages`，仅提供读取和设置方法时由宿主管理并发。
 
 浏览器由构造参数 `importer` 提供打包映射。未授权 id 会在调用 importer 之前被拒绝。
 
@@ -160,8 +170,8 @@ catalog.sources("""["commands@1.0"]""")
 
 | 主题 | Pi | AutoDev 4 |
 |---|---|---|
-| 发现 | CLI 默认扫描项目与全局 `extensions/`，`agentDir` 可缺省 | 宿主、CLI、ACP、`resourceLoader` 不扫描。显式的受信扩展和资源加载器可以扫描，须给出 `cwd` 与 `agentDir` |
-| 加载 | jiti 加载 `.ts` 与 `.js` | 宿主与 `resourceLoader` 只接受 `.mjs` `.js`。`trusted-extensions.mjs` 发现 `.ts` `.js` `.mjs`，用 Node 原生导入，不用 jiti |
+| 发现 | CLI 默认扫描项目与全局 `extensions/`，`agentDir` 可缺省 | `DefaultResourceLoader` 和 `discoverAndLoadExtensions` 可以扫描。`createExtensionResourceLoader`、宿主、CLI、ACP 使用显式配置 |
+| 加载 | jiti 加载 `.ts` 与 `.js` | 宿主与 `createExtensionResourceLoader` 只接受 `.mjs` `.js`。`trusted-extensions.mjs` 发现 `.ts` `.js` `.mjs`，用 Node 原生导入，不用 jiti |
 | Pi 包名 | 扩展直接导入 `@earendil-works/pi-coding-agent` | 仅 `sdkImport: true` 时为入口模块提供别名 |
 | 命令 | `/name` 调度，重名加序号 | 宿主命令只由宿主调用，重名失败。SDK 会话与 Pi 相同 |
 | 虚拟模型 | 路由器看到消息、原因、失败请求和可存储状态，目标来自目录 | SDK 会话对齐该请求面。宿主路由器只能在批准目标中选择，看不到消息和凭据 |

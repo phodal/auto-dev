@@ -232,7 +232,7 @@ Mainline dual-run against Pi 1.12.0 `295ba95efc37a1096fe9aea1f6ee518447968008`. 
 | `coding-agent` | 176 of 389 upstream files, including 23 supplementary files |
 | Main runtime group | 2514 passed, 4 skipped |
 | Supplementary | 666 passed, 5 skipped |
-| Independent direct differential | 308 passed |
+| Direct comparisons, shared scenarios and AutoDev contract tests | 308 passed |
 
 Live model providers, physical devices and JetBrains IDE clients still need separate verification.
 
