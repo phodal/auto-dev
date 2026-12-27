@@ -145,8 +145,9 @@ internal suspend fun executeBatch(
     suspend fun record(outcome: ToolOutcome) {
         val message = outcome.message()
         emit(AgentEvent.MessageStart(message))
-        emit(AgentEvent.MessageEnd(message))
-        messages.add(message)
+        val final = config.finalizeMessage(message)
+        emit(AgentEvent.MessageEnd(final))
+        messages.add(final)
     }
     val results = if (serial) {
         calls.map { call -> finish(start(call)).also { record(it) } }

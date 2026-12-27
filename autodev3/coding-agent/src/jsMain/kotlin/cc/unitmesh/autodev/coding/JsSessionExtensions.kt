@@ -8,6 +8,7 @@ import kotlin.js.json
 internal class JsSessionExtensions(private val session: JsAgentSession, loaded: dynamic) {
     private val extensions = loaded.extensions.unsafeCast<Array<dynamic>>()
     private val runtime: dynamic = loaded.runtime
+    private val errors = mutableSetOf<dynamic>()
     private val context: dynamic = json(
         "cwd" to session.cwd,
         "sessionManager" to session.sessionManager,
@@ -21,10 +22,15 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     init {
         runtime.createContext = { context }
         runtime.getActiveTools = { session.getActiveToolNames() }
+        runtime.getAllTools = { session.getAllTools() }
+        runtime.getSettings = { session.settingsManager?.getSettings() ?: json() }
+        runtime.setActiveTools = { names: Array<String> -> session.setActiveToolsByName(names) }
+        runtime.refreshTools = { session.refreshTools() }
         runtime.getSessionName = { session.sessionManager.getSessionName() }
         runtime.setSessionName = { name: String -> session.sessionManager.appendSessionInfo(name) }
         runtime.appendEntry = { name: String, data: dynamic -> session.sessionManager.appendCustomEntry(name, data) }
         runtime.setLabel = { id: String, name: dynamic -> session.sessionManager.appendLabelChange(id, name) }
+        runtime.sendMessage = { message: dynamic, options: dynamic -> session.sendCustomMessage(message, options) }
         runtime.sendUserMessage = { content: dynamic, options: dynamic ->
             val parts = if (content is String) emptyList() else content.unsafeCast<Array<dynamic>>().toList()
             val text = content as? String ?: parts.filter { it.type == "text" }.joinToString("\n") { it.text as String }
@@ -63,6 +69,35 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
 
     private fun emit(event: dynamic) = startPromise { fire(event) }
 
+    private fun command(name: String): dynamic {
+        for (extension in extensions) {
+            val value = extension.commands?.get(name)
+            if (value != null) return value
+        }
+        return undefined
+    }
+
+    private fun messageEnd(event: dynamic) = startPromise {
+        var replacement: dynamic = undefined
+        for (handler in handlers("message_end")) {
+            val result = resolve(handler(event, context))
+            if (result?.message != null) {
+                replacement = result.message
+                event.message = replacement
+            }
+        }
+        replacement
+    }
+
+    private fun emitContext(messages: dynamic) = startPromise {
+        val event = json("type" to "context", "messages" to messages).asDynamic()
+        for (handler in handlers("context")) {
+            val result = resolve(handler(event, context))
+            if (result?.messages != null) event.messages = result.messages
+        }
+        event.messages
+    }
+
     private fun input(text: String, images: dynamic, source: String, delivery: dynamic) = startPromise {
         val event = json("type" to "input", "text" to text, "images" to images,
             "source" to source, "streamingBehavior" to delivery).asDynamic()
@@ -74,6 +109,7 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         val additions = js("[]")
         val event = js("Object").assign(json("type" to "before_agent_start", "systemPromptOptions" to system), trigger)
         for (handler in handlers("before_agent_start")) {
+            event.systemPrompt = session.renderPrompt(event.systemPromptOptions)
             val result = resolve(handler(event, context))
             if (result?.message != null) additions.push(result.message)
             if (result?.systemPromptOptions != null) event.systemPromptOptions = result.systemPromptOptions
@@ -83,9 +119,16 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     }
 
     fun runner(): dynamic = json(
+        "onError" to { handler: dynamic ->
+            errors.add(handler)
+            val unsubscribe: () -> Unit = { errors.remove(handler) }
+            unsubscribe
+        },
+        "emitError" to { event: dynamic -> for (handler in errors.toList()) handler(event) },
         "hasHandlers" to { name: String -> handlers(name).isNotEmpty() },
-        "emit" to ::emit, "emitMessageEnd" to ::emit, "emitToolCall" to ::emit,
-        "emitInput" to ::input, "emitBeforeAgentStart" to ::beforeAgentStart,
+        "emit" to ::emit, "emitMessageEnd" to ::messageEnd, "emitToolCall" to ::emit,
+        "getCommand" to ::command, "createContext" to { context },
+        "emitInput" to ::input, "emitBeforeAgentStart" to ::beforeAgentStart, "emitContext" to ::emitContext,
         "invalidate" to { if (runtime.invalidate != null) runtime.invalidate() }
     )
 }

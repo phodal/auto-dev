@@ -58,6 +58,18 @@ object Transcript {
     fun collapse(messages: List<Message>): List<Message> =
         listOfNotNull(currentSystem(messages)) + messages.filter { it.role != "system" }
 
+    /** Replace the prompt for one provider request without modifying the replayable section history. */
+    fun withSystemPrompt(messages: List<Message>, prompt: String): List<Message> {
+        val current = currentSystem(messages)?.fields
+        val head = Message(buildJsonObject {
+            put("role", "system")
+            put("content", prompt)
+            current?.get("toolsAdded")?.let { put("toolsAdded", it) }
+            put("timestamp", current?.get("timestamp") ?: JsonPrimitive(nowMs()))
+        })
+        return listOf(head) + messages.filter { it.role != "system" }
+    }
+
     fun renderUpdate(message: Message): String = buildList {
         if (message.text.isNotEmpty()) add(message.text)
         for ((name, text) in (message.fields["sections"] as? JsonObject).orEmpty()) {

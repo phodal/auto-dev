@@ -86,6 +86,59 @@ class AgentSessionTest {
         assertFailsWith<IllegalStateException> { history.newSession() }
     }
 
+    @Test fun existingObserversCannotSeeACommitRejectedByTheJournal() = runTest {
+        val config = LoopConfig(model, ModelStream { _, _ -> reply("answer") })
+        val agent = Agent(config)
+        val visible = mutableListOf<String>()
+        agent.subscribe { event, _ -> if (event is AgentEvent.MessageEnd) visible.add(event.message.role) }
+        val first = AgentSession(history, config, existingAgent = agent)
+        val other = SessionManager.inMemory()
+        assertFailsWith<IllegalStateException> { AgentSession(other, config, existingAgent = agent) }
+        history.attachJournal { entry ->
+            assertEquals(history.entryCount, agent.state.messages.size)
+            if (entry.getValue("message").jsonObject.string("role") == "assistant") error("storage unavailable")
+        }
+        assertFailsWith<IllegalStateException> { first.prompt("start") }
+        assertEquals(listOf("user"), visible)
+        assertEquals(1, history.entryCount)
+        first.dispose()
+        agent.followUp(Message.user("private input"))
+        val next = AgentSession(other, config, existingAgent = agent)
+        assertTrue(next.state.messages.isEmpty())
+        assertFalse(next.hasQueuedMessages())
+        next.prompt("next")
+        assertEquals(2, other.entryCount)
+        assertEquals(1, history.entryCount)
+    }
+
+    @Test fun requestPromptOverridePreservesToolsAndNeverEntersTheJournal() = runTest {
+        val requests = mutableListOf<List<Message>>()
+        var forced: String? = null
+        var mode = false
+        val session = AgentSession(history, LoopConfig(model, ModelStream { request, _ ->
+            requests.add(request.messages)
+            reply("ok")
+        }), listOf(tool("read")), systemSections = {
+            buildJsonObject {
+                put("preamble", "instructions")
+                if (mode) put("plan", "plan only")
+            }
+        }, forceSystemPrompt = { forced })
+        session.prompt("one")
+        forced = "for one request only"
+        mode = true
+        session.prompt("two")
+        forced = null
+        mode = false
+        session.prompt("three")
+        assertEquals(listOf(1, 1, 3), requests.map { list -> list.count { it.role == "system" } })
+        assertEquals("for one request only", Transcript.systemPrompt(requests[1]))
+        assertEquals("instructions", Transcript.systemPrompt(requests.last()))
+        assertEquals(requests.first().first().fields["timestamp"], requests[1].first().fields["timestamp"])
+        assertEquals(setOf("read"), Transcript.tools(requests[1]).keys)
+        assertFalse(history.getEntries().toString().contains("for one request only"))
+    }
+
     @Test fun retriesOnlyFromTheLastResultAndOmitsTheFailedMessageFromTheProjection() = runTest {
         var writes = 0
         var requests = 0

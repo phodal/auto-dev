@@ -101,7 +101,8 @@ data class LoopConfig(
     val prepareNextTurn: suspend (Turn, AbortSignal) -> TurnUpdate? = { _, _ -> null },
     val finishTurn: suspend (Turn, AbortSignal) -> TurnAction? = { _, _ -> null },
     val steering: suspend () -> List<Message> = { emptyList() },
-    val followUp: suspend () -> List<Message> = { emptyList() }
+    val followUp: suspend () -> List<Message> = { emptyList() },
+    val finalizeMessage: suspend (Message) -> Message = { it }
 ) {
     override fun toString() = "LoopConfig(model=$model, thinkingLevel=$thinkingLevel, toolExecution=$toolExecution)"
 }

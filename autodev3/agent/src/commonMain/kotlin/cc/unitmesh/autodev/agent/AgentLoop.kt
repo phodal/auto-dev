@@ -54,11 +54,13 @@ private class Loop(
 
     private suspend fun input(pending: List<Message>) {
         val declared = Transcript.declare(context.messages, pending, context.tools.map { it.declaration })
-        for (message in declared) {
+        val committed = declared.map { message ->
             emit(AgentEvent.MessageStart(message))
-            emit(AgentEvent.MessageEnd(message))
+            val final = config.finalizeMessage(message)
+            emit(AgentEvent.MessageEnd(final))
+            final
         }
-        append(declared)
+        append(committed)
     }
 
     suspend fun run(prompts: List<Message>?): List<Message> {
@@ -118,7 +120,8 @@ private class Loop(
         }
         val message = Message(JsonObject(answer.fields + ("thinkingLevel" to JsonPrimitive(level))))
         if (!started) emit(AgentEvent.MessageStart(message))
-        emit(AgentEvent.MessageEnd(message))
-        return message
+        val final = config.finalizeMessage(message)
+        emit(AgentEvent.MessageEnd(final))
+        return final
     }
 }

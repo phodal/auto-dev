@@ -35,6 +35,9 @@ if (path.basename(process.cwd()) === "ai") {
 }
 mapped.set("coding-agent/src/core/usage-totals.ts", path.resolve(project, "coding-agent/js/usage.mjs"));
 if (process.env.AUTODEV_SUITE === "sdk") {
+  for (const unit of ["agent-session", "sdk", "tools/bash"]) {
+    mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/sdk.mjs"));
+  }
   mapped.set("coding-agent/src/core/system-prompt.ts", path.resolve(project, "conformance/prompt.mjs"));
 }
 if (process.env.AUTODEV_SUITE === "tools") {

@@ -13,11 +13,21 @@ internal class NodeCall(val workspace: Workspace, val options: dynamic, val ctx:
     val host: dynamic = workspace.node.host
     val ops: dynamic = workspace.ops
 
-    fun environment(): dynamic {
+    fun environment(session: Boolean = false): dynamic {
         val env: dynamic = json()
         for (name in listOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")) {
             val value = host.process.env[name]
             if (value != null) env[name] = value
+        }
+        if (session && ctx?.sessionManager != null) {
+            env.PI_SESSION_ID = ctx.sessionManager.getSessionId()
+            val file = ctx.sessionManager.getSessionFile()
+            if (file != null) env.PI_SESSION_FILE = file
+            if (ctx.model != null) {
+                env.PI_PROVIDER = ctx.model.provider
+                env.PI_MODEL = ctx.model.id
+            }
+            if (ctx.thinkingLevel != null) env.PI_REASONING_LEVEL = ctx.thinkingLevel
         }
         return env
     }
@@ -58,6 +68,11 @@ fun jsNodeProcessTools(host: dynamic): dynamic {
             fun tool(ctx: dynamic) = bind(NodeCall(workspace, options, ctx))
             val definition = asJs(tool(null).declaration.toJson())
             definition.label = definition.name
+            if (definition.name == "bash" && options?.exposeSessionEnvironment != false) {
+                definition.promptGuidelines = arrayOf(
+                    "You can inspect PI_* environment variables for current model and session details."
+                )
+            }
             definition.constrainedSampling = json("type" to "json_schema", "strict" to "prefer")
             definition.execute = { id: String, args: dynamic, signal: dynamic, update: dynamic, ctx: dynamic ->
                 startPromise { execute(tool(ctx), id, args, signal, update) }

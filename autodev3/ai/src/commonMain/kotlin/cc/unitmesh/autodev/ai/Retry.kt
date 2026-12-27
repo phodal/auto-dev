@@ -13,6 +13,9 @@ data class RetryPolicy(
 ) {
     init { require(maxRetries >= 0 && baseDelayMs >= 0 && maxAgentDelayMs >= 0) }
 
+    fun shouldRetry(message: Message, attempt: Int): Boolean =
+        enabled && attempt < maxRetries && !isContextOverflow(message) && isRetryableAssistantError(message)
+
     fun delayMs(attempt: Int): Long {
         var delay = baseDelayMs.coerceAtMost(maxAgentDelayMs)
         if (delay == 0L) return 0
@@ -81,7 +84,11 @@ suspend fun retryAssistantCall(
     while (true) {
         val reply = produce()
         val error = reply.fields.string("errorMessage")
-        if (attempt >= policy.maxRetries || isContextOverflow(reply) || !isRetryableAssistantError(reply)) {
+        if (signal.aborted && attempt > 0) {
+            onEvent(RetryEvent.Finished(false, attempt, error))
+            return reply
+        }
+        if (!policy.shouldRetry(reply, attempt)) {
             if (attempt > 0) {
                 val failed = reply.stopReason == StopReason.ERROR
                 onEvent(RetryEvent.Finished(!failed && reply.stopReason != StopReason.ABORTED, attempt, error.takeIf { failed }))

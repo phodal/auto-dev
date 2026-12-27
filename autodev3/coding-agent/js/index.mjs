@@ -11,7 +11,7 @@ export * from "./usage.mjs";
 
 // Explicit tool registration lets the embedding host choose its own file and process capabilities.
 export async function createAgentSession(options = {}) {
-  const cwd = options.cwd ?? process.cwd();
+  const cwd = options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd();
   const sessionManager = options.sessionManager ?? SessionManager.inMemory(cwd);
   if (!options.agent && !options.model) throw new TypeError("A model or a configured agent is required");
   const agent = options.agent ?? new Agent({

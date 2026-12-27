@@ -20,7 +20,7 @@ internal class NodeBash(private val call: NodeCall) : ProcessOperations {
             val cwd = workspace.checked(workspace.candidates(".", call.ctx, false).first())
             val prefix = options?.commandPrefix as? String
             val input = if (prefix.isNullOrEmpty()) command else "$prefix\n$command"
-            val base = json("command" to input, "cwd" to cwd, "env" to call.environment())
+            val base = json("command" to input, "cwd" to cwd, "env" to call.environment(options?.exposeSessionEnvironment != false))
             val spec: dynamic = if (options?.spawnHook == null) base else awaitNode(options.spawnHook(base))
             context.checkActive()
             require(spec?.command is String && spec.cwd is String && spec.env != null && jsTypeOf(spec.env) == "object") {

@@ -55,20 +55,24 @@ class Agent(
         val idle = CompletableDeferred<Unit>()
     }
     private val active = MutableStateFlow<Run?>(null)
+    private val journal = MutableStateFlow<((Message) -> Unit)?>(null)
     private val listeners = MutableStateFlow<Set<AgentListener>>(emptySet())
     private val eventLock = Mutex()
     private val steering = InputQueue(steeringMode)
     private val followUps = InputQueue(followUpMode)
     private val settings = MutableStateFlow(config)
+    private val bootstrap = Transcript.initial(systemPrompt, tools.map { it.declaration })
     private val current = MutableStateFlow(AgentState(
         config.model,
         config.thinkingLevel,
         tools.toList(),
         if (messages.firstOrNull()?.role == "system") messages.toList()
-        else listOfNotNull(Transcript.initial(systemPrompt, tools.map { it.declaration })) + messages
+        else listOfNotNull(bootstrap) + messages
     ))
     val states: StateFlow<AgentState> = current.asStateFlow()
     val state: AgentState get() = states.value
+    /** An untouched constructor declaration may seed the first request. Never adopt a previous conversation. */
+    val initialSystem: Message? get() = bootstrap?.takeIf { state.messages.singleOrNull() === it }
     val signal: AbortSignal? get() = active.value?.signal
     var steeringMode: QueueMode
         get() = steering.mode
@@ -87,6 +91,12 @@ class Agent(
     fun subscribe(listener: AgentListener): () -> Unit {
         listeners.update { it + listener }
         return { listeners.update { it - listener } }
+    }
+
+    /** A session owns this sink. A completed message must be durable before observers can see it in state. */
+    fun attachJournal(write: (Message) -> Unit): () -> Unit {
+        check(journal.compareAndSet(null, write)) { "Agent is already bound to a journal" }
+        return { journal.compareAndSet(write, null) }
     }
 
     fun steer(message: Message) = steering.add(message)
@@ -183,8 +193,15 @@ class Agent(
         }
     }
 
-    // Persistence listeners must complete before idle. A listener failure is not a model response.
+    // Persistence and observer failures are not model responses.
     private suspend fun publish(event: AgentEvent, signal: AbortSignal) = eventLock.withLock {
+        if (event is AgentEvent.MessageEnd) {
+            try {
+                journal.value?.invoke(event.message)
+            } catch (e: Exception) {
+                throw ListenerFailure(e)
+            }
+        }
         current.update { state ->
             when (event) {
                 is AgentEvent.MessageStart -> state.copy(streamingMessage = event.message)

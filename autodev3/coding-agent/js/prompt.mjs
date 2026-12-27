@@ -3,6 +3,7 @@ import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.
 function promptApi(defaultTools, presentation) {
   const loadout = input => input.selectedTools == null ? { ...input, selectedTools: defaultTools } : input;
   return {
+    presentation,
     buildSystemPrompt: input => sdk.jsBuildSystemPrompt(loadout(input), presentation),
     buildSystemPromptState: input => sdk.jsBuildSystemPromptState(loadout(input), presentation),
     buildSystemPromptSections: input => sdk.jsBuildSystemPromptSections(loadout(input), presentation),

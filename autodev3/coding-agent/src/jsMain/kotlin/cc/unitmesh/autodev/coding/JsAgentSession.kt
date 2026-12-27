@@ -7,7 +7,9 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.compaction.modelSummarizer
 import cc.unitmesh.autodev.coding.compaction.settings
+import cc.unitmesh.autodev.coding.prompt.jsBuildSystemPrompt
 import cc.unitmesh.autodev.coding.prompt.jsBuildSystemPromptSections
+import cc.unitmesh.autodev.coding.tools.hideToolDeclarations
 import cc.unitmesh.autodev.coding.session.JsSessionManager
 import cc.unitmesh.autodev.coding.usage.jsGetContextUsage
 import cc.unitmesh.autodev.coding.usage.jsGetSessionStats
@@ -53,38 +55,51 @@ class JsAgentSession(private val options: dynamic) {
     val sessionId: String get() = sessionManager.getSessionId()
     val sessionFile: dynamic get() = sessionManager.getSessionFile()
     private val loader: dynamic = options.resourceLoader
+    private val loaded: dynamic = if (loader?.getExtensions != null) loader.getExtensions() else null
+    private val tools = JsSessionTools(options, loaded)
+    private val presentation: dynamic = options.promptPresentation
     var _extensionRunner: dynamic = options.extensionRunner
     private var promptOptions: dynamic = undefined
     private val listeners = mutableSetOf<dynamic>()
     private var disposed = false
     private var preparing = false
+    private var abortRequested = false
+    private var queuedCount = 0
+    private val nextTurn = mutableListOf<Message>()
     private val session: AgentSession
+    private val calls: JsSessionToolRunner
+    val extensionRunner: dynamic get() = _extensionRunner
     private val releaseAgent: () -> Unit
     private val releaseRetry: () -> Unit
     private val releaseCompaction: () -> Unit
 
     init {
-        if (_extensionRunner == null && loader?.getExtensions != null) {
-            _extensionRunner = JsSessionExtensions(this, loader.getExtensions()).runner()
+        if (_extensionRunner == null && loaded != null) {
+            _extensionRunner = JsSessionExtensions(this, loaded).runner()
         }
-        if (options.baseToolsOverride != null) agent.state.tools = js("Object").values(options.baseToolsOverride)
+        if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
+        agent.options.sessionId = sessionId
         val config = agent.sessionConfig()
-        val hooks = config.hooks.copy(before = { input ->
-            val decision = config.hooks.before(input)
-            if (decision?.block == true || (_extensionRunner?.hasHandlers != null && _extensionRunner.hasHandlers("tool_call") == false)) decision
-            else if (_extensionRunner?.emitToolCall == null) decision
-            else {
-                val arguments = asJs(decision?.arguments ?: input.arguments)
-                val response = resolve(_extensionRunner.emitToolCall(json(
-                    "type" to "tool_call", "toolName" to input.call.name,
-                    "toolCallId" to input.call.id, "input" to arguments
-                )))
-                BeforeTool(response?.block == true, response?.reason as? String, response?.terminate == true, asObject(arguments))
-            }
-        })
+        calls = JsSessionToolRunner(this, tools, config) { event ->
+            resolve(_emitExtensionEvent(event))
+            emit(event)
+        }
+        agent.state.tools = calls.bind(tools.refresh(initial = true))
         session = AgentSession(
-            sessionManager.current(), config.copy(hooks = hooks), agent.values.tools(agent.state.tools),
-            systemSections = { asObject(jsBuildSystemPromptSections(promptOptions ?: baseOptions())) },
+            sessionManager.current(), config.copy(hooks = calls.hooks(), transformContext = { messages, signal ->
+                hideToolDeclarations(config.transformContext(messages, signal), tools.hidden)
+            }, finalizeMessage = { original ->
+                val message = calls.withNestedCalls(config.finalizeMessage(original))
+                val raw = agent.values.event(AgentEvent.MessageEnd(message))
+                val replacement = resolve(_emitExtensionEvent(raw))
+                if (replacement?.role == null) message else {
+                    require(replacement.role == message.role) { "An extension cannot change a message role" }
+                    if (replacement.content == null) replacement.content = js("[]")
+                    agent.values.message(replacement)
+                }
+            }), agent.values.tools(agent.state.tools),
+            systemSections = { asObject(jsBuildSystemPromptSections(promptOptions ?: baseOptions(), presentation)) },
+            forceSystemPrompt = { promptOptions?.forceSystemPrompt as? String },
             retryPolicy = if (settingsManager == null) null else retryPolicy(settingsManager.getRetrySettings()),
             compaction = compactionPolicy(),
             existingAgent = agent.core
@@ -92,9 +107,13 @@ class JsAgentSession(private val options: dynamic) {
         agent.state.messages = agent.values.exports(session.state.messages)
         releaseAgent = session.subscribe { event, _ ->
             val raw = agent.values.event(event)
-            resolve(_emitExtensionEvent(raw))
+            if (event is AgentEvent.MessageStart && queuedCount != pendingMessageCount) queueChanged()
+            if (event !is AgentEvent.MessageEnd) resolve(_emitExtensionEvent(raw))
+            if (event is AgentEvent.AgentEnd) {
+                calls.clear()
+                raw.willRetry = session.willRetry(event.messages)
+            }
             emit(raw)
-            if (event is AgentEvent.MessageEnd && event.message.role == "user") queueChanged()
         }
         releaseRetry = session.subscribeRetry { event ->
             val raw = retryEvent(event)
@@ -106,13 +125,14 @@ class JsAgentSession(private val options: dynamic) {
     private fun baseOptions(): dynamic {
         val snippets = js("Object.create(null)")
         val guidelines = js("Object.create(null)")
-        for (tool in agent.state.tools.unsafeCast<Array<dynamic>>()) {
+        for (tool in tools.info()) {
             if (tool.promptSnippet != null) snippets[tool.name] = tool.promptSnippet
             if (tool.promptGuidelines != null) guidelines[tool.name] = tool.promptGuidelines
         }
         return json(
             "cwd" to cwd, "model" to model, "selectedTools" to getActiveToolNames(),
-            "toolSnippets" to snippets, "toolGuidelines" to guidelines,
+            "toolSnippets" to snippets, "toolGuidelines" to guidelines, "sections" to js("Object.create(null)"),
+            "hiddenTools" to tools.hidden.toTypedArray(), "promptGuidelines" to js("[]"),
             "customPrompt" to loader?.getSystemPrompt(),
             "appendSystemPrompt" to loader?.getAppendSystemPrompt()?.join("\n\n"),
             "contextFiles" to loader?.getAgentsFiles()?.agentsFiles, "skills" to loader?.getSkills()?.skills
@@ -122,7 +142,7 @@ class JsAgentSession(private val options: dynamic) {
     fun _emitExtensionEvent(event: dynamic): Promise<dynamic> = startPromise {
         val runner = _extensionRunner
         if (runner != null) {
-            if (event.type == "message_end" && runner.emitMessageEnd != null) resolve(runner.emitMessageEnd(event))
+            if (event.type == "message_end" && runner.emitMessageEnd != null) return@startPromise resolve(runner.emitMessageEnd(event))
             else if (runner.emit != null) resolve(runner.emit(event))
         }
         undefined
@@ -133,8 +153,44 @@ class JsAgentSession(private val options: dynamic) {
     val retryAttempt get() = session.retryAttempt
     val pendingMessageCount get() = getSteeringMessages().size + getFollowUpMessages().size
     val messages: dynamic get() = agent.state.messages
-    val systemPrompt get() = agent.state.systemPrompt
-    fun getActiveToolNames(): Array<String> = agent.state.tools.unsafeCast<Array<dynamic>>().map { it.name as String }.toTypedArray()
+    val systemPrompt get() = renderPrompt(promptOptions ?: baseOptions())
+    val thinkingLevel get() = agent.state.thinkingLevel
+    internal fun renderPrompt(input: dynamic) = jsBuildSystemPrompt(input, presentation)
+    fun getActiveToolNames(): Array<String> = tools.active.toTypedArray()
+    fun getCallableToolNames(): Array<String> = tools.callable.toTypedArray()
+    fun getAllTools(): Array<dynamic> = tools.info()
+    fun getToolDefinition(name: String): dynamic = tools.definition(name)
+
+    private fun install(update: () -> Array<dynamic>) {
+        check(!disposed && !session.isBusy) { "Cannot change tools during a run" }
+        val selected = calls.bind(update())
+        session.setTools(agent.values.tools(selected))
+        agent.state.tools = selected
+    }
+
+    fun setActiveToolsByName(names: Array<String>) = install { tools.select(names.toList()) }
+    internal fun refreshTools() = install { tools.refresh(initial = false) }
+
+    fun setModel(next: dynamic): Promise<dynamic> = startPromise {
+        val previous = model
+        session.setModel(agent.values.model(next))
+        agent.state.model = next
+        val event = json("type" to "model_select", "model" to next, "previousModel" to previous, "source" to "set")
+        resolve(_emitExtensionEvent(event))
+        undefined
+    }
+
+    fun setSteeringMode(mode: String) { agent.steeringMode = mode }
+    fun setFollowUpMode(mode: String) { agent.followUpMode = mode }
+    fun abortRetry() { if (isRetrying) session.abort() }
+    fun bindExtensions(bindings: dynamic = undefined): Promise<dynamic> = startPromise {
+        check(!disposed) { "Session has been disposed" }
+        if (bindings?.uiContext != null && _extensionRunner?.setUIContext != null) {
+            _extensionRunner.setUIContext(bindings.uiContext)
+        }
+        resolve(_emitExtensionEvent(json("type" to "session_start", "reason" to "startup")))
+        undefined
+    }
     fun getSteeringMessages() = session.steeringMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
     fun getFollowUpMessages() = session.followUpMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
     fun getContextUsage(): dynamic = jsGetContextUsage(sessionManager, model.contextWindow as? Int)
@@ -187,9 +243,15 @@ class JsAgentSession(private val options: dynamic) {
         for (listener in listeners.toList()) resolve(listener(event))
     }
 
-    private suspend fun queueChanged() = emit(json(
-        "type" to "queue_update", "steering" to getSteeringMessages(), "followUp" to getFollowUpMessages()
-    ))
+    private suspend fun queueChanged() {
+        queuedCount = pendingMessageCount
+        emit(json("type" to "queue_update", "steering" to getSteeringMessages(), "followUp" to getFollowUpMessages()))
+    }
+
+    private fun command(text: String): dynamic {
+        if (!text.startsWith("/") || _extensionRunner?.getCommand == null) return undefined
+        return _extensionRunner.getCommand(text.drop(1).substringBefore(' '))
+    }
 
     private suspend fun accept(text: String, images: dynamic, source: String, delivery: String?): Message? {
         check(!disposed) { "Session has been disposed" }
@@ -201,18 +263,51 @@ class JsAgentSession(private val options: dynamic) {
     }
 
     private suspend fun enqueue(text: String, images: dynamic, source: String, delivery: String): String {
+        if (command(text) != null) {
+            error("Extension command \"${text.substringBefore(' ')}\" cannot be queued. Use prompt() or execute the command when not streaming.")
+        }
         val input = accept(text, images, source, delivery) ?: return "handled"
         if (delivery == "steer") session.steer(input) else session.followUp(input)
         queueChanged()
         return "queued"
     }
 
-    fun steer(text: String, images: dynamic = undefined): Promise<String> = startPromise {
-        enqueue(text, images, "interactive", "steer")
+    fun steer(text: String, images: dynamic = undefined, options: dynamic = undefined): Promise<String> = startPromise {
+        enqueue(text, images, options?.source as? String ?: "interactive", "steer")
     }
 
-    fun followUp(text: String, images: dynamic = undefined): Promise<String> = startPromise {
-        enqueue(text, images, "interactive", "followUp")
+    fun followUp(text: String, images: dynamic = undefined, options: dynamic = undefined): Promise<String> = startPromise {
+        enqueue(text, images, options?.source as? String ?: "interactive", "followUp")
+    }
+
+    private fun custom(extra: dynamic) = agent.values.message(json(
+        "role" to "custom", "customType" to extra.customType, "content" to (extra.content ?: js("[]")),
+        "display" to extra.display, "details" to extra.details, "timestamp" to nowMs().toDouble()
+    ))
+
+    fun sendCustomMessage(extra: dynamic, options: dynamic = undefined): Promise<dynamic> = startPromise {
+        check(!disposed) { "Session has been disposed" }
+        val message = custom(extra)
+        when {
+            options?.deliverAs == "nextTurn" -> nextTurn.add(message)
+            session.isBusy || preparing -> if (options?.deliverAs == "followUp") session.followUp(message) else session.steer(message)
+            options?.triggerTurn == true -> runPrompt(listOf(message))
+            else -> {
+                session.appendCustomMessage(message)
+                agent.state.messages = agent.values.exports(session.state.messages)
+            }
+        }
+        undefined
+    }
+
+    private suspend fun runPrompt(inputs: List<Message>) {
+        agent.managed { signal ->
+            if (abortRequested) agent.abort()
+            session.prompt(inputs, signal)
+        }
+        val event = json("type" to "agent_settled", "aborted" to abortRequested)
+        resolve(_emitExtensionEvent(event))
+        emit(event)
     }
 
     fun prompt(text: String, params: dynamic = undefined): Promise<String> = startPromise {
@@ -220,6 +315,13 @@ class JsAgentSession(private val options: dynamic) {
         val source = params?.source as? String ?: "interactive"
         val images = params?.images
         val preflight = params?.preflightResult
+        check(!disposed) { "Session has been disposed" }
+        val action = command(text)
+        if (action != null) {
+            resolve(action.handler(text.substringAfter(' ', "").trim(), _extensionRunner.createContext()))
+            if (preflight != null) preflight("handled")
+            return@startPromise "handled"
+        }
         if (preparing || session.isBusy) {
             check(delivery == "steer" || delivery == "followUp") { CONCURRENT }
             val outcome = enqueue(text, images, source, checkNotNull(delivery))
@@ -227,6 +329,7 @@ class JsAgentSession(private val options: dynamic) {
             return@startPromise outcome
         }
         preparing = true
+        abortRequested = false
         try {
             val input = accept(text, images, source, delivery)
             if (input == null) {
@@ -235,20 +338,22 @@ class JsAgentSession(private val options: dynamic) {
             }
             val trigger = json("messageType" to "user", "prompt" to input.text, "images" to images)
             promptOptions = baseOptions()
+            val previous = getActiveToolNames().toList()
             val response = if (_extensionRunner?.emitBeforeAgentStart == null) null else
                 resolve(_extensionRunner.emitBeforeAgentStart(trigger, promptOptions))
             if (response?.systemPromptOptions != null) promptOptions = response.systemPromptOptions
+            val requested = toolNames(promptOptions.selectedTools)
+            if (requested != null && requested != previous) setActiveToolsByName(requested.toTypedArray())
+            promptOptions.selectedTools = getActiveToolNames()
+            promptOptions.hiddenTools = tools.hidden.toTypedArray()
+            promptOptions.model = model
             val added = response?.messages
-            val inputs = listOf(input) + List(added?.length as? Int ?: 0) { index ->
-                val extra = added[index]
-                agent.values.message(json("role" to "custom", "customType" to extra.customType,
-                    "content" to (extra.content ?: js("[]")), "display" to extra.display,
-                    "details" to extra.details, "timestamp" to nowMs().toDouble()))
-            }
+            val inputs = listOf(input) + nextTurn + List(added?.length as? Int ?: 0) { custom(added[it]) }
             check(!disposed && sessionManager.current() === session.manager) { "Session was replaced" }
             session.setCompactionPolicy(compactionPolicy())
             if (preflight != null) preflight("started")
-            agent.managed { signal -> session.prompt(inputs, signal) }
+            nextTurn.clear()
+            runPrompt(inputs)
             "started"
         } finally {
             preparing = false
@@ -257,6 +362,7 @@ class JsAgentSession(private val options: dynamic) {
     }
 
     fun abort(): Promise<dynamic> = startPromise {
+        abortRequested = true
         session.abort()
         agent.abort()
         session.waitForIdle()
@@ -272,6 +378,9 @@ class JsAgentSession(private val options: dynamic) {
         releaseRetry()
         releaseCompaction()
         listeners.clear()
+        if (options.extensionRunnerRef?.current === _extensionRunner && options.extensionRunnerRef != null) {
+            options.extensionRunnerRef.current = undefined
+        }
         if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
     }
 }

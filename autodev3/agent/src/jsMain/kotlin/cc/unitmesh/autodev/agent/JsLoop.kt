@@ -57,6 +57,14 @@ private fun JsValues.stream(options: dynamic, provider: dynamic) = ModelStream {
         val item = next.value
         if (item.type == "done" || item.type == "error") break
         if (item.partial != null) {
+            // A push-based provider can buffer more deltas than a suspending observer has consumed.
+            // Honor cancellation before forwarding any more of that buffered content.
+            if (request.signal.aborted && item.type != "start") {
+                if (iterator["return"] != null) resolve(iterator["return"]())
+                return@ModelStream message(js("Object").assign(json(), item.partial, json(
+                    "stopReason" to "aborted", "errorMessage" to "Request aborted"
+                )))
+            }
             emit(AssistantFrame(item.type as String, Message(asObject(item.partial)), asObject(item)))
         }
     }

@@ -26,7 +26,8 @@ class AgentSession(
     followUpMode: QueueMode = QueueMode.ONE_AT_A_TIME,
     private val systemSections: ((AgentState) -> JsonObject)? = null,
     private val retryPolicy: RetryPolicy? = null,
-    existingAgent: Agent? = null
+    existingAgent: Agent? = null,
+    private val forceSystemPrompt: (() -> String?)? = null
 ) {
     private class Work(val signal: AbortSignal) {
         val idle = CompletableDeferred<Unit>()
@@ -45,21 +46,31 @@ class AgentSession(
     private val retryListeners = MutableStateFlow<Set<suspend (RetryEvent) -> Unit>>(emptySet())
     private val retry = MutableStateFlow(0)
     private var lastAssistantId: String? = null
+    private var endedByHost = false
+
+    private val unsubscribe: () -> Unit
 
     init {
         check(!agent.state.isStreaming) { "Cannot bind a running agent" }
-        if (existingAgent != null) agent.configure(sessionConfig(config))
-        agent.replaceTools(uniqueTools(tools))
+        val initialTools = uniqueTools(tools)
         val restored = history()
-        if (restored.isNotEmpty() || existingAgent == null) agent.replaceMessages(restored)
-    }
-
-    // The first prompt commits the loadout. Merely opening an empty session never changes its journal.
-    private val unsubscribe = agent.subscribe { event, _ ->
-        if (event is AgentEvent.MessageEnd) {
-            val entry = manager.appendMessage(event.message.fields)
-            if (event.message.role == "assistant") lastAssistantId = entry
+        unsubscribe = agent.attachJournal { message ->
+            check(session == manager.sessionId) { "Session was replaced. Bind a new AgentSession." }
+            val entry = if (message.role == "custom") {
+                manager.appendCustomMessageEntry(
+                    requireNotNull(message.fields.string("customType")), message.content,
+                    message.fields["display"] == JsonPrimitive(true), message.fields["details"]
+                )
+            } else manager.appendMessage(message.fields)
+            if (message.role == "assistant") lastAssistantId = entry
         }
+        if (existingAgent != null) {
+            agent.configure(sessionConfig(config))
+            agent.clearAllQueues()
+        }
+        agent.replaceTools(initialTools)
+        // The session is authoritative even when a reused agent still holds another conversation.
+        agent.replaceMessages(restored.ifEmpty { listOfNotNull(existingAgent?.initialSystem) })
     }
 
     val state: AgentState get() = agent.state
@@ -69,6 +80,10 @@ class AgentSession(
     val isBusy get() = active.value != null
     val isRetrying get() = retry.value > 0
     val retryAttempt get() = retry.value
+    fun willRetry(messages: List<Message>): Boolean {
+        val last = messages.lastOrNull { it.role == "assistant" } ?: return false
+        return signal?.aborted == false && retryPolicy?.shouldRetry(last, retryAttempt) == true
+    }
     private val contextWindow get() = recovery.contextWindow
     fun contextUsage() = getContextUsage(manager, contextWindow)
     fun stats(sessionFile: String? = null) = getSessionStats(manager, contextWindow, sessionFile)
@@ -97,7 +112,15 @@ class AgentSession(
 
     private fun sessionConfig(config: LoopConfig): LoopConfig = config.copy(
         sessionId = session,
+        transformContext = { messages, signal ->
+            val transformed = config.transformContext(messages, signal)
+            val forced = forceSystemPrompt?.invoke()
+            if (forced == null) transformed else Transcript.withSystemPrompt(transformed, forced)
+        },
         convertToLlm = { messages -> config.convertToLlm(codingMessages(messages)) },
+        finishTurn = { turn, signal ->
+            config.finishTurn(turn, signal).also { endedByHost = it == TurnAction.END }
+        },
         prepareNextTurn = { turn, signal ->
             recovery.beforeRequest(signal)
             // Rebuild from committed entries, including context edits made by session-bound extensions.
@@ -171,7 +194,10 @@ class AgentSession(
                     agent.replaceMessages(history())
                 }
                 if (event is RetryEvent.Finished) retry.value = 0
-                for (listener in retryListeners.value) listener(event)
+                val outgoing = if (event is RetryEvent.Finished && signal.aborted) {
+                    event.copy(success = false, error = "Retry cancelled")
+                } else event
+                for (listener in retryListeners.value) listener(outgoing)
             }) {
                 val update = if (pending != null || state.messages.lastOrNull()?.role in listOf("user", "toolResult")) {
                     systemUpdate()
@@ -189,7 +215,9 @@ class AgentSession(
                 val resume = recovery.check(answer, state.messages) { reason, willRetry ->
                     recovery.compact(reason, willRetry, signal) != null && (willRetry || agent.hasQueuedMessages())
                 }
-            } while (resume && !signal.aborted)
+                // agent_end handlers may have queued new input after the loop last checked its queues.
+                val lateInput = !endedByHost && answer.stopReason == StopReason.STOP && agent.hasQueuedMessages()
+            } while ((resume || lateInput) && !signal.aborted)
             return messages
         } catch (failure: Throwable) {
             // A failed durable append must never leak an uncommitted message into the next request.
@@ -202,6 +230,15 @@ class AgentSession(
 
     fun setTools(tools: List<AgentTool>) = exclusive { agent.replaceTools(uniqueTools(tools)) }
     fun setCompactionPolicy(policy: CompactionPolicy?) = exclusive { compactionPolicy = policy }
+
+    fun appendCustomMessage(message: Message) = exclusive {
+        require(message.role == "custom")
+        manager.appendCustomMessageEntry(
+            requireNotNull(message.fields.string("customType")), message.content,
+            message.fields["display"] == JsonPrimitive(true), message.fields["details"]
+        )
+        agent.replaceMessages(history())
+    }
 
     fun setModel(model: Model, thinkingLevel: String = state.thinkingLevel) = exclusive {
         if (state.model != model) manager.appendModelChange(model.provider, model.id)

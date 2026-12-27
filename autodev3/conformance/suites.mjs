@@ -17,8 +17,14 @@ export const suites = {
   },
   sdk: {
     package: "coding-agent",
-    files: ["agent-session-concurrent", "agent-session-stats", "agent-session-retry", "agent-session-auto-compaction-queue"],
+    files: [
+      "agent-session-concurrent", "agent-session-stats", "agent-session-retry", "agent-session-auto-compaction-queue",
+      "agent-session-dynamic-tools", "sdk-session-manager", "system-prompt-updates",
+      "suite/agent-session-retry-events", "suite/agent-session-queue", "suite/lax-message-content",
+      "suite/agent-session-tool-orchestration",
+    ],
     modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/session-manager.ts",
+      "coding-agent/src/core/sdk.ts", "coding-agent/src/core/tools/bash.ts",
       "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts"],
   },
   sessions: {
