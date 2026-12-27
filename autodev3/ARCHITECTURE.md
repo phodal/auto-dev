@@ -2,7 +2,7 @@
 
 ## 决策
 
-以 Kotlin Multiplatform 重写 Pi 的执行模型。独立构建位于 `autodev3/`，仅借用仓库的 Gradle Wrapper。模块不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。已有产品入口继续工作，在新内核通过行为验收后按端接入。这里描述目标边界，实际覆盖范围以 [验收记录](README.md) 为准。
+以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev3/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。五个 KMP 模块与一个 JVM 可执行模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
 
 对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](NOTICE.md)。
 
@@ -10,7 +10,8 @@
 flowchart TD
   IDE["IDE / 编辑器"] -. ACP stdio .-> ACP["JVM ACP 适配器"]
   ACP --> Host
-  UI["CLI / Compose / Web"] --> Host
+  CLI["JVM CLI"] --> Host
+  UI["Compose / Web / Mobile"] -. 后续接入 .-> Host
   SDK["coding-agent · AgentSession"]
   SDK --> Agent["agent · Agent / AgentLoop / runToolCall"]
   Agent --> AI["ai · Model / Transcript / Stream"]
@@ -18,13 +19,16 @@ flowchart TD
   SDK --> Ops["Workspace / Process / SessionStore"]
   Host["host · 授权 / 位置 / 操作回执"] --> SDK
   Host --> Ops
+  Sources["JVM ServiceLoader / JS ESM / 内置插件"] --> Registry["host · 插件装载和授权"]
+  Registry --> Host
+  Factories["JS SDK · 显式扩展工厂"] --> SDK
   Provider["模型适配器"] --> AI
   Bridge["Kotlin/JS 导出"] --> Agent
   Bridge --> SDK
   Upstream["Pi 原始测试"] -.-> Bridge
 ```
 
-实线表示编译依赖。Host 在组装时注入能力。core 中没有工作目录、网络、账号、审批 UI、工具名称白名单或平台任务状态。JS 负责 Promise、异步迭代器、回调和对象转换，其他端走同一份 commonMain。
+实线表示现有调用方向。Host 在组装时注入能力。Agent 循环只接收已解析的模型、消息、工具和回调。工作目录、网络、凭据、审批和执行目标由外部提供。JS 适配 Promise、异步迭代器和对象转换。不同端使用同一份 commonMain，文件、进程与 HTTP 由平台实现或宿主注入。
 
 ## 模块与不变量
 
@@ -35,6 +39,7 @@ flowchart TD
 | `agent` | 无状态循环、工具批次、钩子和有状态 Agent | Agent 持有队列和正在运行的状态。工具执行只认结构化 toolCall，任意文本均不触发工具或结束任务 |
 | `coding-agent` | AgentSession、会话树、压缩、项目资源、内置工具、扩展 | 工作区和进程操作通过可替换端口执行。按父节点恢复分支，不从历史重新执行写入 |
 | `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对 |
+| `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
 
 ### 一个回合如何执行
@@ -49,6 +54,20 @@ flowchart TD
 ### 独立宿主与编辑器
 
 AutoDev 3 在没有 IDEA 的机器上也应完成同一任务。JVM 通过 ACP stdio 提供独立入口，协议类型只在 JVM 适配层出现。编辑器提供提示、展示结果、请求取消和回应单次授权。Host 固定磁盘工作区和执行策略，拒绝切换目录或转交 MCP 服务。IDEA MCP、PSI、Jewel 和 IntelliJ SDK 均不进入构建图。具体取舍见[编辑器解耦设计](IDE-INDEPENDENCE.md)。
+
+### 运行中如何更换会话和插件
+
+- [AgentSessionRuntime](coding-agent/src/commonMain/kotlin/cc/unitmesh/autodev/coding/AgentSessionRuntime.kt) 负责切换和销毁会话。旧会话先结束当前响应，候选会话创建成功后再释放旧实例、绑定新事件。这个顺序与 Pi 有意保留一点差异，候选工厂失败时可以回到原会话。旧引用不能操作新会话。
+- [ExecutionHost](host/src/commonMain/kotlin/cc/unitmesh/autodev/host/ExecutionHost.kt) 将不可变执行绑定与每次尝试的 ID 分开。授权在前置钩子修改参数后进行。把模型、工具和文件系统分成三个边界，模型可以请求操作，宿主决定是否授权，平台端口执行文件访问和进程操作。
+- [HostPlugin](host/src/commonMain/kotlin/cc/unitmesh/autodev/host/plugins/HostPlugin.kt) 通过服务依赖图和作用域组织受信插件。构建候选时拒绝未授权工具、重复名称、缺失服务和循环依赖。加载失败按逆序清理。活动请求在结束前保留原订阅和工具版本，下次请求才使用新版本。插件没有跨会话的全局注册表。
+
+### 动态能力放在哪一层
+
+所有宿主都能在运行中启停插件、替换工具、发布命令和订阅事件。`commonMain` 决定注册、授权和注销的顺序。平台端决定代码从哪里来。JVM 读取显式选择的 JAR，用独立类加载器和 Java SPI 激活。Node 动态导入 ESM，浏览器也可交给预先批准的模块表。Android、iOS 和 Wasm 从编译进应用的工厂表中按版本选择。实现和可运行示例见[插件指南](PLUGINS.md)。
+
+宿主先检查声明、依赖和授权，再调用导入器。工具调用经过拦截器后再次校验参数，授权和回执使用最终参数。宿主拒绝的操作不能由结果钩子改写为成功。命令通过 `invokeCommand` 显式执行，模型给出的斜杠文本不会触发命令。插件运行在本机进程，类加载器和模块表不提供代码沙箱。
+
+Pi 兼容的 JS SDK 允许应用传入 `resourceLoader` 和工厂，提供 `pi.registerTool`、`pi.on`、`pi.registerCommand` 等接口。此处保留 Pi 的会话命令分派与单个工厂出错后继续加载的行为。宿主需要逐项授权或整组回滚时使用 `ExecutionHost`。两条路径都不自动执行仓库中的脚本。
 
 ### 从 AiWorkforce Platform 吸收的约束
 

@@ -43,6 +43,17 @@ Gradle 的 `--parallel` 在常规模式下允许跨项目执行。配置缓存�
 
 Kotlin 2.5.0 提供实验性的 **Node.js toolchain build service**，能在机器上按平台及版本复用安装，延迟到任务需要时获取，并替代旧的根项目 Node/Ivy 配置。本提交 JS 和 Wasm 仍通过根项目插件读取 `.node-version`。若试迁移，可使用 `org.jetbrains.kotlin.ecosystem` settings 插件注册 toolchain，并显式用 `kotlin.defaultNodeJsVersion=26.15.1` 或受控安装路径保留版本。新工具链忽略原 `NodeJsEnvSpec.version`，应验证 JS 和 Wasm 实际使用的可执行文件。该工具链解决 Node 提供方式，Web 产物路径和 npm 工作空间仍需单独检查。Kotlin 2.5 已默认给 JS、Wasm、metadata 使用 Build Tools API 并在单次会话保留编译器缓存，拆成多次本地调用会失去这部分复用。 [Kotlin 2.5.0 发布说明](https://kotlinlang.org/docs/whatsnew25.html)
 
+### 后续复测
+
+在独立副本里把根项目的跨项目配置移到约定插件，安装任务改用 CLI 发布的构建产物。严格项目隔离仍报五处错误，分别来自 `schema`、`ai`、`agent`、`coding-agent` 和 `host` 应用的 `NpmResolverPlugin` 读取根项目 `Project.extensions`。改用 [Kotlin 2.5 的 Node 工具链](https://kotlinlang.org/docs/whatsnew25.html)，固定 `kotlin.defaultNodeJsVersion=26.15.1` 重跑，五处错误仍在。工程保留现有配置，暂不启用 [Isolated Projects](https://docs.gradle.org/current/userguide/isolated_projects.html)。
+
+加入 Java 与 JS 动态插件后，保留 Build Cache，使用 `--max-workers=2 --configuration-cache` 连续运行同一命令两次。计时包含 Wrapper 启动。第二次没有改源码，配置缓存和任务输出都可复用。两次时间差不能单独归因于配置缓存。
+
+| 任务 | 首次存储 | 不改代码直接重跑 |
+|---|---|---|
+| 五个模块的 JVM 测试、`:cli:test :host:installCli` | 7.54 s，24 个执行、7 个最新 | 0.45 s，5 个执行、26 个最新 |
+| `build jsNodeDevelopmentLibraryDistribution :host:installCli --continue` | 89.15 s，293 个执行、14 个缓存、185 个最新 | 1.97 s，37 个执行、455 个最新 |
+
 ## 各目标的验证范围
 
 每个入口均使用严格 Configuration Cache。Android、iOS、JS Node 和 Wasm Node 的首次调用使用已有任务缓存，所以首次耗时包含部分输出恢复。复用列是紧接着同命令的热构建，包含 up-to-date 检查。各测试目标覆盖 `:host` 和其编译依赖，未遍历各模块的所有非 JVM 测试。
@@ -73,6 +84,14 @@ Native 的编译及链接包含 JVM 堆以外的消耗。Web 侧还有 Kotlin �
 这台共享机器的起点是重任务每个构建 1–2 workers，同时安排至多一个完整 Native 或 Web 重任务构建。单任务性能以相同目标、相同缓存命中状态重复测量。增加 workers 前记录整机内存压力、swap、任务耗时和 CPU，并单独比较 Release link。开发和预提交优先 Debug simulator 与 Dev 包，必要的 Production / iOS Release 在独立 job 执行。Kotlin 官方提到 Native Release 的 LTO、实验性的 Release binary cache，以及配置缓存下多 link 并行的内存压力。这些 Release 选项未在本次试验验证。 [Kotlin/Native 编译性能](https://kotlinlang.org/docs/native-improving-compilation-time.html)
 
 ## 多 Agent 和可复用缓存
+
+从仓库根目录运行 [autodev3-agent-check.sh](../docs/test-scripts/autodev3-agent-check.sh)。脚本需要 Git、Python 3 和本机已缓存的 Gradle 工具链。每次用独立临时目录复制当前源码，包含工作区里尚未提交的代码，跳过符号链接、构建输出、`.env` 和依赖目录。脚本保留副本供检查，改动需人工审阅合入。源码快照只用于隔离构建输出，不能限制进程访问其它文件。
+
+```sh
+docs/test-scripts/autodev3-agent-check.sh
+docs/test-scripts/autodev3-agent-check.sh :host:jsNodeTest :host:wasmJsNodeTest
+work=$(docs/test-scripts/autodev3-agent-check.sh --snapshot-only)
+```
 
 第二份同提交归档拥有全新的项目目录。第一份以 `--build-cache --rerun-tasks` 执行 31 个 JVM/CLI 任务后，第二份使用共享 Gradle 用户缓存，在 2.32 s 完成相同入口，**16 个任务 FROM-CACHE，15 个实际执行**。命中覆盖 5 个模块的 JVM 主/测试编译、5 个 JVM 测试任务和 CLI 编译。CLI 安装、归档与部分装配仍执行。公共任务缓存预先已有内容，因此证据是跨绝对路径可恢复，无法归因每个条目都由该次 seed 新写入。两份副本随后各以 1 worker 同时发起有暖输出的相同入口，均成功，分别 0.79 s 和 1.99 s。这个并发探针验证目录隔离下可同时调用，吞吐和重负载扩展仍需验证。
 
