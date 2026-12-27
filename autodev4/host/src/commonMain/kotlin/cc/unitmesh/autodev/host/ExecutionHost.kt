@@ -13,6 +13,9 @@ import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
+import cc.unitmesh.autodev.coding.compaction.Summarizer
+import cc.unitmesh.autodev.coding.compaction.modelSummarizer
 import cc.unitmesh.autodev.coding.findLatestResponse
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.models.ModelKey
@@ -54,7 +57,8 @@ class ExecutionHost(
     retryPolicy: RetryPolicy? = null,
     sessionHooks: SessionHooks? = null,
     pluginGrants: List<PluginGrant> = emptyList(),
-    modelTargets: List<HostModelTarget> = emptyList()
+    modelTargets: List<HostModelTarget> = emptyList(),
+    automaticCompaction: CompactionSettings? = null,
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -62,6 +66,7 @@ class ExecutionHost(
         val done = CompletableDeferred<Unit>()
         var steering = emptyList<Message>()
         var followUps = emptyList<Message>()
+        var approvedRoute: Pair<HostModelTarget, String>? = null
     }
 
     private val control = Mutex()
@@ -90,6 +95,7 @@ class ExecutionHost(
     }
 
     init {
+        require(compaction == null || automaticCompaction == null) { "Specify one compaction policy" }
         require(binding.sessionId == manager.sessionId && binding.workspace == manager.cwd) {
             "Session does not belong to the bound execution target"
         }
@@ -100,7 +106,7 @@ class ExecutionHost(
     } else ModelStream { request, emit ->
         dispatchVirtual(model, request, emit)
     }
-    private val session = AgentSession(
+    private val session: AgentSession = AgentSession(
         manager,
         LoopConfig(
             model, routedStream, thinkingLevel, options = options,
@@ -113,7 +119,9 @@ class ExecutionHost(
         ),
         tools = fixedTools,
         systemPrompt = systemPrompt,
-        compaction = compaction,
+        compaction = compaction ?: automaticCompaction?.let { settings ->
+            CompactionPolicy(hostSummarizer(model, options), settings)
+        },
         hooks = sessionHooks,
         systemSections = systemSections,
         retryPolicy = retryPolicy,
@@ -306,12 +314,32 @@ class ExecutionHost(
         }
     }
 
+    // A summary shares the approved stream, options, level and cancellation of this attempt.
+    // On resume there is no live route. Ask the installed router before sending any history.
+    private fun hostSummarizer(selected: Model, options: JsonObject) = Summarizer { prompt, signal ->
+        val run = checkNotNull(active) { "Summarization requires an active attempt" }
+        if (signal.aborted) throw kotlinx.coroutines.CancellationException("Summarization aborted")
+        val level = session.state.thinkingLevel
+        val summary = if (virtualKey == null) {
+            modelSummarizer(selected, routedStream, level, binding.sessionId, options)
+        } else {
+            val route = run.approvedRoute ?: resolveVirtual(level, session.state.messages, signal)
+                ?: return@Summarizer virtualStop(selected, aborted = signal.aborted)
+            run.approvedRoute = route
+            val (target, thinking) = route
+            modelSummarizer(target.model, target.stream, thinking, binding.sessionId, target.options)
+        }
+        summary.summarize(prompt, signal)
+    }
+
     // Route once per request so the loop records the physical model and clamped thinking level.
     private suspend fun prepareVirtual(context: AgentContext, signal: AbortSignal): TurnUpdate? {
         if (virtualKey == null) return null
         val selected = session.state
         // Reset the loop model on failure so a previous turn's route cannot be reused.
         val choice = if (signal.aborted) null else resolveVirtual(selected.thinkingLevel, context.messages, signal)
+        // Compaction can run during prepareRoutedContext, before the first provider byte.
+        checkNotNull(active).approvedRoute = choice
         return TurnUpdate(
             context = choice?.let { session.prepareRoutedContext(context, it.first.model, signal) },
             model = choice?.first?.model ?: selected.model,

@@ -36,6 +36,9 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
         ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
     val session: String by lazy { values["--session"] ?: Uuid.generateV7().toString() }
+    val contextWindow: Int?
+    val reserveTokens: Int?
+    val keepRecentTokens: Int?
     val effects get() = buildSet {
         add(Effect.READ)
         if ("--allow-write" in flags) add(Effect.WRITE)
@@ -52,7 +55,8 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     literals = true
                     break
                 }
-                "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command" -> {
+                "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command",
+                "--context-window", "--reserve-tokens", "--keep-recent-tokens" -> {
                     val value = args.getOrNull(index++)
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
@@ -67,7 +71,8 @@ internal class Arguments(args: List<String>, input: InputStream) {
         commandArgs = rest.joinToString(" ")
         if (commandMode) {
             require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
-            require("--env-file" !in values && "--session" !in values && "--state-dir" !in values) {
+            require("--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
+                "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values) {
                 label("offlineSession")
             }
             require(!(listCommands && command != null)) { label("commandUsage") }
@@ -80,6 +85,9 @@ internal class Arguments(args: List<String>, input: InputStream) {
             prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
             require(prompt.isNotBlank()) { label("missingPrompt") }
         }
+        contextWindow = values["--context-window"]?.let(::parseContextWindow)
+        reserveTokens = values["--reserve-tokens"]?.let(::parseReserveTokens)
+        keepRecentTokens = values["--keep-recent-tokens"]?.let(::parseKeepRecentTokens)
     }
 }
 
@@ -127,14 +135,15 @@ internal suspend fun runCli(
         val cli = Arguments(args, input)
         if (cli.commandMode) return runPluginCommands(cli, out, err, shutdown)
         val config = modelConfig(env, cli.configFile)
+        val limits = config.limits
         val selected = config.model
         val options = config.options
         if (cli.acp) {
-            serveAcp(cli, selected, options, input, out, shutdown)
+            serveAcp(cli, selected, options, limits, input, out, shutdown)
             return 0
         }
         val renderer = CliOutput(cli.json, out, err)
-        val agent = cli.openAgent(cli.root, cli.session, selected, options)
+        val agent = cli.openAgent(cli.root, cli.session, selected, options, limits = limits)
         shutdown.hold(agent.cliShutdownTarget()).use {
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))

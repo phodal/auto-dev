@@ -5,6 +5,7 @@ package cc.unitmesh.autodev.host.jvm
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
@@ -118,7 +119,8 @@ class LocalCodingAgent private constructor(
             createIfMissing: Boolean = true,
             pluginGrants: List<PluginGrant> = emptyList(),
             modelTargets: List<HostModelTarget> = emptyList(),
-            thinkingLevel: String = "off"
+            thinkingLevel: String = "off",
+            automaticCompaction: CompactionSettings? = null,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -135,7 +137,7 @@ class LocalCodingAgent private constructor(
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
-                    compaction = compaction, retryPolicy = retryPolicy,
+                    compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(

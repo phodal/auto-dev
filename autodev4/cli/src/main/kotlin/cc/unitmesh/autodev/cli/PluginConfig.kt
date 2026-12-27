@@ -96,14 +96,18 @@ internal fun readPlugins(path: Path, effects: Set<Effect>): PluginConfig {
 internal suspend fun Arguments.openAgent(
     workspace: Path, sessionId: String, model: Model, options: JsonObject,
     authorizer: Authorizer = Authorizer { Permission.Allow }, create: Boolean = true,
+    limits: CompactionLimits? = null,
 ): LocalCodingAgent {
+    val resolved = resolveLimits(model, limits ?: CompactionLimits())
+    val stamped = resolved.contextWindow?.let(model::withContextWindow) ?: model
     val routing = plugins?.routing
-    val bound = routing?.let { bindPluginRouting(it, model, options) }
+    val bound = routing?.let { bindPluginRouting(it, stamped, options) }
     val local = LocalCodingAgent.open(
-        workspace, home, bound?.model ?: model, sessionId = sessionId, effects = effects, modelOptions = options,
+        workspace, home, bound?.model ?: stamped, sessionId = sessionId, effects = effects, modelOptions = options,
         loadProjectResources = resources, authorizer = authorizer, createIfMissing = create,
         retryPolicy = RetryPolicy(), pluginGrants = plugins?.grants.orEmpty(),
-        modelTargets = bound?.targets.orEmpty(), thinkingLevel = bound?.thinkingLevel ?: "off"
+        modelTargets = bound?.targets.orEmpty(), thinkingLevel = bound?.thinkingLevel ?: "off",
+        automaticCompaction = resolved.settings(),
     )
     return try {
         plugins?.let { local.runtime.reloadSources(it.sources) }

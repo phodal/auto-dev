@@ -110,7 +110,8 @@ private class AcpSession(
 }
 
 private class AcpHost(
-    private val cli: Arguments, private val model: Model, private val options: JsonObject
+    private val cli: Arguments, private val model: Model, private val options: JsonObject,
+    private val limits: CompactionLimits,
 ) : AgentSupport, CliShutdownTarget {
     private val root = cli.root.toRealPath()
     private val initialized = AtomicBoolean(false)
@@ -142,7 +143,7 @@ private class AcpHost(
         if (sessions.containsKey(id)) acpFail(label("acpBusy"))
         val updates = AcpUpdates()
         val local = try {
-            cli.openAgent(root, id.value, model, options, authorizer = updates, create = create)
+            cli.openAgent(root, id.value, model, options, authorizer = updates, create = create, limits = limits)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -168,9 +169,10 @@ private class AcpHost(
 }
 
 internal suspend fun serveAcp(
-    args: Arguments, model: Model, options: JsonObject, input: InputStream, out: PrintStream, shutdown: CliShutdown,
+    args: Arguments, model: Model, options: JsonObject, limits: CompactionLimits,
+    input: InputStream, out: PrintStream, shutdown: CliShutdown,
 ) = supervisorScope {
-    val host = AcpHost(args, model, options)
+    val host = AcpHost(args, model, options, limits)
     shutdown.hold(host).use {
         val transport = StdioTransport(
             this, Dispatchers.IO,
