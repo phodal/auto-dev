@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const project = fileURLToPath(new URL("../", import.meta.url));
 const packages = path.resolve(project, "../build/pi-reference/packages");
-const sdk = ["sdk", "sdkTools", "extensionUi", "codeMode", "virtualModels", "hostModes", "oauthShutdown"].includes(process.env.AUTODEV_SUITE);
+const sdk = ["sdk", "sdkTools", "extensionUi", "codeMode", "virtualModels", "hostModes", "oauthShutdown", "mcp"].includes(process.env.AUTODEV_SUITE);
 const agent = path.resolve(project, sdk ? "coding-agent/js/agent.mjs" : "agent/js/index.mjs");
 const session = path.resolve(project, "coding-agent/js/session.mjs");
 const mapped = new Map([
@@ -68,11 +68,14 @@ if (["settings", "fileArguments"].includes(process.env.AUTODEV_SUITE)) {
     mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/settings.mjs"));
   }
 }
-if (["modelProviders", "sdk", "sdkTools", "hostModes", "codeMode", "extensionUi"].includes(process.env.AUTODEV_SUITE)) {
+if (["modelProviders", "sdk", "sdkTools", "hostModes", "codeMode", "extensionUi", "mcp"].includes(process.env.AUTODEV_SUITE)) {
   mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "conformance/model-providers.mjs"));
 }
 if (process.env.AUTODEV_SUITE === "configValues") {
   mapped.set("coding-agent/src/core/resolve-config-value.ts", path.resolve(project, "conformance/config-values.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "authStorage") {
+  mapped.set("coding-agent/src/core/auth-storage.ts", path.resolve(project, "conformance/auth-storage.mjs"));
 }
 if (process.env.AUTODEV_SUITE === "modelRegistry") {
   for (const unit of ["model-runtime", "model-registry"]) {
@@ -114,12 +117,12 @@ if (sdk) {
     }
   }
 }
-if (process.env.AUTODEV_SUITE === "loader") {
+if (["loader", "resources"].includes(process.env.AUTODEV_SUITE)) {
   for (const module of ["resource-loader", "extensions/loader"]) {
     mapped.set("coding-agent/src/core/" + module + ".ts", path.resolve(project, "conformance/extension-loader.mjs"));
   }
 }
-if (process.env.AUTODEV_SUITE === "extensionRunner") {
+if (["extensionRunner", "resources", "mcp"].includes(process.env.AUTODEV_SUITE)) {
   mapped.set("coding-agent/src/core/extensions/loader.ts", path.resolve(project, "conformance/extension-loader.mjs"));
   mapped.set("coding-agent/src/core/extensions/runner.ts", path.resolve(project, "coding-agent/js/extensions.mjs"));
 }

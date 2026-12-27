@@ -62,7 +62,8 @@ export const suites = {
   },
   loader: {
     package: "coding-agent",
-    files: ["suite/regressions/6260-inline-extension-naming", "suite/regressions/8423-extension-factory-failure"],
+    files: ["suite/regressions/6260-inline-extension-naming", "suite/regressions/8423-extension-factory-failure",
+      "suite/regressions/extension-factory-cache"],
     modules: ["coding-agent/src/core/resource-loader.ts", "coding-agent/src/core/extensions/loader.ts"],
   },
   fileArguments: {
@@ -155,6 +156,8 @@ export const suites = {
       "suite/regressions/3982-message-end-cost-override",
       "suite/regressions/6019-explicit-provider-retry-message",
       "suite/regressions/6904-dns-transport-retry",
+      "suite/regressions/7150-rpc-prompt-during-compaction",
+      "suite/regressions/8409-aborted-tool-auth-setup",
       "suite/regressions/9154-prompt-during-tree-navigation",
       "suite/regressions/9178-tree-during-compaction",
       "suite/regressions/9789-context-handler-system-messages",
@@ -210,6 +213,19 @@ export const suites = {
 // These files also assert Pi package metadata, the host extension or catalog fixtures.
 // Report them separately so their mixed coverage does not increase the primary count.
 export const supplementary = {
+  // The upstream MCP extension and local transports drive the Kotlin session and registry.
+  mcp: {
+    package: "coding-agent",
+    files: ["suite/agent-session-mcp", "suite/agent-session-mcp-oauth"],
+    modules: ["agent-session", "model-runtime", "session-manager", "extensions/loader", "sdk"]
+      .map(name => "coding-agent/src/core/" + name + ".ts"),
+  },
+  // Pi supplies the shell transport, lockfile package and model fixture.
+  authStorage: {
+    package: "coding-agent",
+    files: ["auth-storage"],
+    modules: ["coding-agent/src/core/auth-storage.ts"],
+  },
   // Pi supplies the OS-specific shell transport and the fixture credential and model stores.
   configValues: {
     package: "coding-agent",
@@ -221,10 +237,16 @@ export const supplementary = {
     files: ["model-registry"],
     modules: ["coding-agent/src/core/model-runtime.ts", "coding-agent/src/core/model-registry.ts"],
   },
+  resources: {
+    package: "coding-agent",
+    files: ["resource-loader"],
+    modules: ["coding-agent/src/core/resource-loader.ts", "coding-agent/src/core/extensions/runner.ts"],
+  },
   // The host supplies TypeBox. Extension discovery and dispatch use the Kotlin SDK.
   extensionRunner: {
     package: "coding-agent",
-    files: ["extensions-runner", "extensions-input-event", "extensions-discovery"],
+    files: ["extensions-runner", "extensions-input-event", "extensions-discovery",
+      "suite/regressions/8092-extension-realpath-jiti"],
     modules: ["coding-agent/src/core/extensions/runner.ts", "coding-agent/src/core/extensions/loader.ts",
       "coding-agent/src/core/session-manager.ts"],
   },
@@ -239,7 +261,7 @@ export const supplementary = {
   modelProviders: {
     package: "coding-agent",
     files: ["model-runtime-auth-options", "model-runtime-cloudflare-compat", "model-runtime-images",
-      "model-runtime-classifiers"],
+      "model-runtime-classifiers", "suite/regressions/7301-stalled-availability-refresh"],
     modules: ["coding-agent/src/core/model-runtime.ts"],
   },
   // Pi owns the print and RPC drivers. These exercise the mapped session lifecycle.

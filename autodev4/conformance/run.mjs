@@ -209,12 +209,20 @@ function compare(name, suite, target) {
 }
 for (const [name, suite] of Object.entries(suites)) compare(name, suite, summary);
 for (const [name, suite] of Object.entries(supplementary)) compare(name, suite, summary.supplementary);
-assert.deepEqual(summary.supplementary.skipped, [
+const resourceSkips = process.platform === "win32" ? [
+  "creates new auth files with owner-only permissions", "preserves the mode of an existing auth file",
+].map(name => ({ file: "coding-agent/test/auth-storage.test.ts", title: "AuthStorage " + name })) : [{
+  file: "coding-agent/test/resource-loader.test.ts",
+  title: "DefaultResourceLoader loadProjectContextFiles - same file through different paths " +
+    "should load the global context once when the agent dir differs from disk only in casing",
+}];
+const retentionSkips = [
   "Anthropic Provider should use 1h cache TTL when PI_CACHE_RETENTION=long",
   "Anthropic Provider should use default cache TTL (no ttl field) when PI_CACHE_RETENTION is not set",
   "OpenAI Responses Provider should not set prompt_cache_retention when PI_CACHE_RETENTION is not set",
   "OpenAI Responses Provider should set prompt_cache_retention to 24h when PI_CACHE_RETENTION=long",
-].map(name => ({ file: "ai/test/cache-retention.test.ts", title: "Cache Retention (PI_CACHE_RETENTION) " + name })));
+].map(name => ({ file: "ai/test/cache-retention.test.ts", title: "Cache Retention (PI_CACHE_RETENTION) " + name }));
+assert.deepEqual(summary.supplementary.skipped, [...resourceSkips, ...retentionSkips]);
 // Live-provider checks remain visible, and an accidental new skip must fail conformance.
 const liveChecks = [
   "LLM summarization should generate a compaction result for the large session",

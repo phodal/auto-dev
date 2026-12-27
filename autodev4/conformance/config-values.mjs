@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { ConfigValues } from "../coding-agent/js/config-values.mjs";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "../../build/pi-reference/packages/coding-agent/src/utils/shell.ts";
 
-if (process.env.PI_OFFLINE !== "1" || !["configValues", "modelRegistry"].includes(process.env.AUTODEV_SUITE)) {
+if (process.env.PI_OFFLINE !== "1" || !["configValues", "modelRegistry", "authStorage"].includes(process.env.AUTODEV_SUITE)) {
   throw new Error("This host is reserved for offline Pi config tests");
 }
 
