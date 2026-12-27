@@ -108,7 +108,7 @@ internal fun Registration.bind(
     authorizer: Authorizer,
     receipts: ReceiptStore,
     currentAttempt: () -> String
-): AgentTool = AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
+): AgentTool = AgentTool(tool.declaration, tool.executionMode, tool.prepareRaw) { id, args, signal, update ->
     val attempt = currentAttempt()
     val operation = Operation(binding, OperationKey(binding.sessionId, attempt, id), tool.name, version, effect, args)
     val permission = try {

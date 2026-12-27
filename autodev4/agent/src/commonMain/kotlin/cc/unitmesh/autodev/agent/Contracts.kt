@@ -27,11 +27,14 @@ typealias ToolUpdate = suspend (ToolResult) -> Unit
 class AgentTool(
     val declaration: ToolDeclaration,
     val executionMode: ExecutionMode = ExecutionMode.PARALLEL,
-    val prepareArguments: (JsonElement) -> JsonObject = {
-        it as? JsonObject ?: error("Expected object arguments for ${declaration.name}")
-    },
+    prepareArguments: (JsonElement) -> JsonElement = { it },
     val execute: suspend (id: String, arguments: JsonObject, signal: AbortSignal, update: ToolUpdate) -> ToolResult
 ) {
+    // The loop validates the prepared value after checking a provider's parse error.
+    val prepareRaw = prepareArguments
+    val prepareArguments: (JsonElement) -> JsonObject = { raw ->
+        prepareRaw(raw) as? JsonObject ?: error("Expected object arguments for ${declaration.name}")
+    }
     val name: String get() = declaration.name
 }
 

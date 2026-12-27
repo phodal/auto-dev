@@ -1,6 +1,8 @@
 package cc.unitmesh.autodev.agent
 
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.isUndefinedValue
+import cc.unitmesh.autodev.schema.undefinedValue
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import kotlin.js.Promise
@@ -105,9 +107,11 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
             if (raw.constrainedSampling == null) null else Json.parseToJsonElement(JSON.stringify(raw.constrainedSampling))
         )
         val tool = AgentTool(declaration, executionMode(raw.executionMode), { arguments ->
-            if (raw.prepareArguments == null) {
-                arguments as? JsonObject ?: error("Expected object arguments for ${declaration.name}")
-            } else asObject(hostCall { raw.prepareArguments(references.get(arguments) ?: asJs(arguments)) })
+            if (raw.prepareArguments == null) arguments else {
+                val original = if (arguments.isUndefinedValue()) undefined else references.get(arguments) ?: asJs(arguments)
+                val prepared = hostCall { raw.prepareArguments(original) }
+                if (prepared === undefined) undefinedValue() else asJson(prepared)
+            }
         }) { id, arguments, _, update ->
             supervisorScope {
                 var accepting = true

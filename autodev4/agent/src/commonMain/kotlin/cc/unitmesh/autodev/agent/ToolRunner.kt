@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.agent
 
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.undefinedValue
 import cc.unitmesh.autodev.schema.validateToolArguments
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -42,7 +43,7 @@ private suspend fun prepare(
     val tool = tools.find { it.name == call.name }
         ?: return reject(hooks.missing(call) ?: "Tool ${call.name} not found")
     return try {
-        val raw = tool.prepareArguments(call.fields["arguments"] ?: JsonNull)
+        val raw = tool.prepareRaw(call.fields["arguments"] ?: undefinedValue())
         call.fields.string("argumentsError")?.takeIf { it.isNotEmpty() }?.let {
             return reject("Invalid arguments for tool \"${call.name}\": $it")
         }
