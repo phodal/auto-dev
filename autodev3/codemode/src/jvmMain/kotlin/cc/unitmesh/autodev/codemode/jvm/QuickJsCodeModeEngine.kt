@@ -125,7 +125,21 @@ class QuickJsCodeModeEngine(
     ): CodeModeResult = coroutineScope {
         val calls = mutableListOf<Job>()
         try {
-            val ready = readLine(reader)
+            val ready = try {
+                readLine(reader)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                classifiedStop(signal, timedOut, output)?.let { return@coroutineScope it }
+                if (failure.message.orEmpty().contains("oversized IPC line")) {
+                    return@coroutineScope CodeModeResult(
+                        false, output.snapshot(),
+                        error = CodeModeError("sandbox", failure.message ?: "Code Mode sidecar sent an oversized IPC line"),
+                        truncated = output.truncated
+                    )
+                }
+                throw failure
+            }
             if (ready == null) {
                 classifiedStop(signal, timedOut, output)?.let { return@coroutineScope it }
                 error("Code Mode sidecar exited before ready")
@@ -153,7 +167,21 @@ class QuickJsCodeModeEngine(
                         truncated = output.truncated
                     )
                 }
-                val message = readLine(reader) ?: return@coroutineScope (
+                val message = try {
+                    readLine(reader)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    classifiedStop(signal, timedOut, output)?.let { return@coroutineScope it }
+                    if (failure.message.orEmpty().contains("oversized IPC line")) {
+                        return@coroutineScope CodeModeResult(
+                            false, output.snapshot(),
+                            error = CodeModeError("sandbox", failure.message ?: "Code Mode sidecar sent an oversized IPC line"),
+                            truncated = output.truncated
+                        )
+                    }
+                    throw failure
+                } ?: return@coroutineScope (
                     classifiedStop(signal, timedOut, output)
                         ?: CodeModeResult(
                             false, output.snapshot(),
@@ -163,6 +191,7 @@ class QuickJsCodeModeEngine(
                     )
                 when (message.string("type")) {
                     "output" -> output.add(message.string("text").orEmpty())
+                    "truncated" -> output.markTruncated()
                     "call" -> {
                         val id = message["id"]!!.jsonPrimitive.int
                         val kind = message.string("kind")
@@ -276,6 +305,10 @@ internal class BoundedOutput(
         truncated = true
     }
 
+    fun markTruncated() {
+        truncated = true
+    }
+
     fun snapshot(): List<String> = items.toList()
 }
 
@@ -312,10 +345,10 @@ object SidecarHome {
         val candidates = listOfNotNull(
             System.getProperty("autodev3.codemode.home"),
             System.getenv("AUTODEV3_CODEMODE_HOME"),
+            installHome()?.resolve("codemode")?.toString(),
             Path.of("").toAbsolutePath().resolve("codemode/sidecar").toString(),
             Path.of("").toAbsolutePath().resolve("codemode").toString(),
-            Path.of("").toAbsolutePath().resolve("autodev3/codemode/sidecar").toString(),
-            installHome()?.resolve("codemode")?.toString()
+            Path.of("").toAbsolutePath().resolve("autodev3/codemode/sidecar").toString()
         )
         for (candidate in candidates) {
             val path = Path.of(candidate).toAbsolutePath().normalize()

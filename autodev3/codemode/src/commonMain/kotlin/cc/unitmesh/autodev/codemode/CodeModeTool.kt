@@ -36,6 +36,9 @@ fun createCodemodeTool(
     )
     val text = formatCodeModeResult(result)
     val cut = truncateHead(text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    val shown = if (cut.firstLineExceedsLimit && cut.content.isEmpty()) {
+        utf8Prefix(text.substringBefore('\n'), DEFAULT_MAX_BYTES)
+    } else cut.content
     val truncated = result.truncated || cut.truncated
     val details = buildJsonObject {
         put("ok", result.ok)
@@ -44,7 +47,7 @@ fun createCodemodeTool(
         if (truncated) {
             put("truncation", if (cut.truncated) cut.toJson() else buildJsonObject {
                 put("truncated", true)
-                put("content", cut.content)
+                put("content", shown)
             })
         }
         result.error?.let { error ->
@@ -53,8 +56,8 @@ fun createCodemodeTool(
     }
     ToolResult(buildJsonObject {
         put("content", JsonArray(listOf(textBlock(if (truncated) {
-            cut.content + "\n\n[Output truncated to ${cut.maxLines} lines or ${cut.maxBytes} bytes.]"
-        } else cut.content))))
+            shown + "\n\n[Output truncated to ${cut.maxLines} lines or ${cut.maxBytes} bytes.]"
+        } else shown))))
         put("details", details)
         if (!result.ok) put("isError", true)
     })
@@ -97,6 +100,23 @@ private fun codeModeParameters() = buildJsonObject {
     }
     put("required", JsonArray(listOf(JsonPrimitive("code"))))
     put("additionalProperties", false)
+}
+
+internal fun utf8Prefix(text: String, maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var used = 0
+    var end = 0
+    var index = 0
+    while (index < text.length) {
+        val width = if (text[index].isHighSurrogate() && index + 1 < text.length && text[index + 1].isLowSurrogate()) 2 else 1
+        val next = text.substring(index, index + width)
+        val size = next.encodeToByteArray().size
+        if (used + size > maxBytes) break
+        used += size
+        index += width
+        end = index
+    }
+    return text.substring(0, end)
 }
 
 private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull

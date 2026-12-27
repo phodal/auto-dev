@@ -27,4 +27,10 @@ class CodeModeToolTest {
         )
         assertEquals("boom\n    at guest.js:1", text)
     }
+
+    @Test fun utf8PrefixKeepsCompleteCharacters() {
+        assertEquals("中中", utf8Prefix("中中中", 6))
+        assertEquals("", utf8Prefix("😀", 3))
+        assertEquals("😀", utf8Prefix("😀x", 4))
+    }
 }

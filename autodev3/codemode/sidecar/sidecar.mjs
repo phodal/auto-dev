@@ -119,6 +119,14 @@ async function exitAfterFlush(code) {
   process.exit(code);
 }
 
+function clipSurrogates(text, end) {
+  let clipped = text.slice(0, Math.max(0, end));
+  if (clipped.length > 0 && clipped.charCodeAt(clipped.length - 1) >= 0xd800 && clipped.charCodeAt(clipped.length - 1) <= 0xdbff) {
+    clipped = clipped.slice(0, -1);
+  }
+  return clipped;
+}
+
 function boundDonePayload(payload) {
   const original = payload == null ? "" : String(payload);
   const encode = (body, truncated) => JSON.stringify({
@@ -137,10 +145,25 @@ function boundDonePayload(payload) {
   } catch (_) {}
   let truncatedPayload = JSON.stringify(clipped);
   while (clipped.length > 0 && encode(truncatedPayload, true).length > MAX_DONE_FRAME_CHARS) {
-    clipped = clipped.slice(0, Math.max(0, Math.floor(clipped.length * 0.8)));
+    clipped = clipSurrogates(clipped, Math.floor(clipped.length * 0.8));
     truncatedPayload = JSON.stringify(clipped);
   }
   return { payload: truncatedPayload, truncated: true };
+}
+
+function boundOutputText(text) {
+  let clipped = text;
+  const frame = (value) => JSON.stringify({ type: "output", text: value });
+  while (clipped.length > 0 && frame(clipped).length > MAX_DONE_FRAME_CHARS) {
+    clipped = clipSurrogates(clipped, Math.floor(clipped.length * 0.8));
+  }
+  return clipped;
+}
+
+function markOutputTruncated() {
+  if (outputTruncated) return;
+  outputTruncated = true;
+  post({ type: "truncated" });
 }
 
 function postDone(ok, payload) {
@@ -236,27 +259,35 @@ function drain() {
 
 const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
   switch (kind.toString()) {
-    case "call":
-      post({
+    case "call": {
+      const frame = {
         type: "call",
         id: Number(a.toString()),
         kind: b.toString(),
         name: c.toString(),
         args: JSON.parse(d && !d.isUndefined ? d.toString() : "{}"),
-      });
+      };
+      if (JSON.stringify(frame).length > MAX_DONE_FRAME_CHARS) {
+        finished = true;
+        postDone(false, JSON.stringify({ name: "Error", message: "Code Mode call exceeded the IPC limit" }));
+        break;
+      }
+      post(frame);
       break;
+    }
     case "output": {
       const text = b.toString();
       if (emittedBytes >= MAX_OUTPUT_BYTES || emittedLines >= MAX_OUTPUT_LINES) {
-        outputTruncated = true;
+        markOutputTruncated();
         break;
       }
       const remaining = MAX_OUTPUT_BYTES - emittedBytes;
-      const clipped = text.length > remaining ? text.slice(0, remaining) : text;
-      if (clipped.length < text.length) outputTruncated = true;
+      let clipped = text.length > remaining ? clipSurrogates(text, remaining) : text;
+      clipped = boundOutputText(clipped);
       emittedBytes += clipped.length + 1;
       emittedLines += 1;
       post({ type: "output", text: clipped });
+      if (clipped.length < text.length) markOutputTruncated();
       break;
     }
     case "done":
