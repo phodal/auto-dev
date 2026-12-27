@@ -1,0 +1,3 @@
+# Kotlin/JS compares these locks even in a fully offline build.
+!/kotlin-js-store/package-lock.json
+!/kotlin-js-store/wasm/package-lock.json

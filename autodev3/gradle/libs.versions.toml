@@ -1,0 +1,20 @@
+[versions]
+kotlin = "2.5.0"
+android = "9.4.1"
+coroutines = "1.11.0"
+serialization = "1.13.0"
+acp = "0.37.0"
+slf4j = "2.0.20"
+
+[plugins]
+multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+android-multiplatform = { id = "com.android.kotlin.multiplatform.library", version.ref = "android" }
+
+[libraries]
+coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
+acp-sdk = { module = "com.agentclientprotocol:acp", version.ref = "acp" }
+acp-model = { module = "com.agentclientprotocol:acp-model", version.ref = "acp" }
+slf4j-nop = { module = "org.slf4j:slf4j-nop", version.ref = "slf4j" }

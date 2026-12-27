@@ -119,7 +119,8 @@ class JvmSearchOperations(root: Path) : SearchOperations {
             if (inherited.ignored(parent, parent != target || directory)) return
         }
         if (!directory) {
-            visit(target.fileName, false)
+            // A single file has no following sibling to skip.
+            val _ = visit(target.fileName, false)
             return
         }
 

@@ -38,7 +38,7 @@ class FetchChatHttpTransport internal constructor(private val client: FetchClien
         } finally {
             // The receiver may stop at [DONE] or reject the status before reading.
             reader?.let {
-                it.cancel().catch<JsAny?> { null }
+                val _ = it.cancel().catch<JsAny?> { null }
                 it.releaseLock()
             }
             controller.abort()
@@ -51,7 +51,7 @@ private suspend fun <T : JsAny> awaitFetch(start: () -> Promise<T>): T =
     suspendCancellableCoroutine { continuation ->
         fun fail() = continuation.resumeWithException(IllegalStateException("Chat completion transport failed"))
         try {
-            start().then<JsAny?>({ continuation.resume(it); null }, { fail(); null })
+            val _ = start().then<JsAny?>({ continuation.resume(it); null }, { fail(); null })
         } catch (_: Throwable) {
             fail()
         }

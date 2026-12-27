@@ -78,7 +78,8 @@ internal class BashOutput(
     private fun discardLog() {
         val file = log ?: return
         log = null
-        runCatching { file.close(false) }
+        // Discard is best-effort. Preserve the original failure if closing also fails.
+        val _ = runCatching { file.close(false) }
     }
 
     fun discard() {
