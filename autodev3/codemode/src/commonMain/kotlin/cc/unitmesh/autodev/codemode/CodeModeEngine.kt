@@ -41,7 +41,8 @@ data class CodeModeResult(
     val output: List<String>,
     val value: JsonElement? = null,
     val error: CodeModeError? = null,
-    val pid: Long? = null
+    val pid: Long? = null,
+    val truncated: Boolean = false
 )
 
 /**

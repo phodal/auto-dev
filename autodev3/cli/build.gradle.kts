@@ -36,4 +36,6 @@ tasks.named<JavaExec>("run") {
     dependsOn(":codemode:installCodemodeSidecar")
     environment("AUTODEV3_CODEMODE_HOME", project(":codemode").layout.projectDirectory.dir("sidecar").asFile.absolutePath)
 }
-tasks.named("installDist") { dependsOn(":codemode:installCodemodeSidecar") }
+listOf("installDist", "distZip", "distTar").forEach { taskName ->
+    tasks.named(taskName) { dependsOn(":codemode:installCodemodeSidecar") }
+}

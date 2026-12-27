@@ -92,8 +92,65 @@ const PRELUDE = `(function (bridge, toolsJson) {
   return helpers;
 })`;
 
+// Stay under the host's 256 KiB IPC line cap while leaving room for CodeModeTool's 50 KB truncation.
+const MAX_DONE_FRAME_CHARS = 240 * 1024;
+let pendingWrites = 0;
+const writeWaiters = [];
+let outputTruncated = false;
+
 function post(message) {
-  process.stdout.write(JSON.stringify(message) + "\n");
+  pendingWrites += 1;
+  process.stdout.write(JSON.stringify(message) + "\n", () => {
+    pendingWrites -= 1;
+    if (pendingWrites === 0) {
+      const waiters = writeWaiters.splice(0, writeWaiters.length);
+      for (const resolve of waiters) resolve();
+    }
+  });
+}
+
+function flushStdout() {
+  if (pendingWrites === 0) return Promise.resolve();
+  return new Promise((resolve) => writeWaiters.push(resolve));
+}
+
+async function exitAfterFlush(code) {
+  await flushStdout();
+  process.exit(code);
+}
+
+function boundDonePayload(payload) {
+  const original = payload == null ? "" : String(payload);
+  const encode = (body, truncated) => JSON.stringify({
+    type: "done",
+    ok: true,
+    payload: body,
+    truncated,
+  });
+  if (encode(original, false).length <= MAX_DONE_FRAME_CHARS) {
+    return { payload: original, truncated: false };
+  }
+  let clipped = original;
+  try {
+    const parsed = JSON.parse(original);
+    if (typeof parsed === "string") clipped = parsed;
+  } catch (_) {}
+  let truncatedPayload = JSON.stringify(clipped);
+  while (clipped.length > 0 && encode(truncatedPayload, true).length > MAX_DONE_FRAME_CHARS) {
+    clipped = clipped.slice(0, Math.max(0, Math.floor(clipped.length * 0.8)));
+    truncatedPayload = JSON.stringify(clipped);
+  }
+  return { payload: truncatedPayload, truncated: true };
+}
+
+function postDone(ok, payload) {
+  const bounded = boundDonePayload(payload);
+  post({
+    type: "done",
+    ok,
+    payload: bounded.payload,
+    truncated: bounded.truncated || outputTruncated,
+  });
 }
 
 function discardOutput(memory) {
@@ -143,7 +200,7 @@ function nextLine() {
 const start = JSON.parse(await nextLine());
 if (start.type !== "start") {
   post({ type: "crash", message: "Expected start message" });
-  process.exit(1);
+  await exitAfterFlush(1);
 }
 
 const deadline = Date.now() + (Number(start.timeoutMs) > 0 ? Number(start.timeoutMs) : 60_000);
@@ -153,8 +210,8 @@ const deadlineWatch = setInterval(() => {
   if (finished || Date.now() <= deadline) return;
   interrupted = true;
   finished = true;
-  post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
-  process.exit(0);
+  postDone(false, JSON.stringify({ name: "Error", message: "interrupted" }));
+  void exitAfterFlush(0);
 }, 25);
 const vm = await QuickJS.create({
   wasm,
@@ -190,9 +247,13 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
       break;
     case "output": {
       const text = b.toString();
-      if (emittedBytes >= MAX_OUTPUT_BYTES || emittedLines >= MAX_OUTPUT_LINES) break;
+      if (emittedBytes >= MAX_OUTPUT_BYTES || emittedLines >= MAX_OUTPUT_LINES) {
+        outputTruncated = true;
+        break;
+      }
       const remaining = MAX_OUTPUT_BYTES - emittedBytes;
       const clipped = text.length > remaining ? text.slice(0, remaining) : text;
+      if (clipped.length < text.length) outputTruncated = true;
       emittedBytes += clipped.length + 1;
       emittedLines += 1;
       post({ type: "output", text: clipped });
@@ -200,11 +261,7 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
     }
     case "done":
       finished = true;
-      post({
-        type: "done",
-        ok: a.toBoolean(),
-        payload: b && !b.isUndefined ? b.toString() : "",
-      });
+      postDone(a.toBoolean(), b && !b.isUndefined ? b.toString() : "");
       break;
   }
   return vm.undefined;
@@ -229,7 +286,7 @@ try {
     fn = vm.evalCode(`(async () => {${start.code}\n})`, "codemode.js");
   } catch (error) {
     finished = true;
-    post({ type: "done", ok: false, payload: JSON.stringify(describeException(error)) });
+    postDone(false, JSON.stringify(describeException(error)));
     fn = null;
   }
   if (fn) {
@@ -240,10 +297,10 @@ try {
 } catch (error) {
   if (interrupted || Date.now() > deadline) {
     finished = true;
-    post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+    postDone(false, JSON.stringify({ name: "Error", message: "interrupted" }));
   } else {
     post({ type: "crash", message: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
-    process.exit(1);
+    await exitAfterFlush(1);
   }
 }
 
@@ -251,7 +308,7 @@ while (!finished) {
   if (Date.now() > deadline) {
     interrupted = true;
     finished = true;
-    post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+    postDone(false, JSON.stringify({ name: "Error", message: "interrupted" }));
     break;
   }
   const raw = await Promise.race([
@@ -262,7 +319,7 @@ while (!finished) {
     if (!finished && Date.now() > deadline) {
       interrupted = true;
       finished = true;
-      post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+      postDone(false, JSON.stringify({ name: "Error", message: "interrupted" }));
     }
     break;
   }
@@ -286,14 +343,10 @@ while (!finished) {
   } catch (error) {
     finished = true;
     const timedOut = interrupted || Date.now() > deadline;
-    post({
-      type: "done",
-      ok: false,
-      payload: JSON.stringify(timedOut ? { name: "Error", message: "interrupted" } : describeException(error)),
-    });
+    postDone(false, JSON.stringify(timedOut ? { name: "Error", message: "interrupted" } : describeException(error)));
   }
 }
 
 clearInterval(deadlineWatch);
 vm.dispose();
-process.exit(0);
+await exitAfterFlush(0);

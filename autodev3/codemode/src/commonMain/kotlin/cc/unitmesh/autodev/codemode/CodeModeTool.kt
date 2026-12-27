@@ -36,17 +36,23 @@ fun createCodemodeTool(
     )
     val text = formatCodeModeResult(result)
     val cut = truncateHead(text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    val truncated = result.truncated || cut.truncated
     val details = buildJsonObject {
         put("ok", result.ok)
         put("language", language.name.lowercase())
         result.pid?.let { put("pid", it) }
-        if (cut.truncated) put("truncation", cut.toJson())
+        if (truncated) {
+            put("truncation", if (cut.truncated) cut.toJson() else buildJsonObject {
+                put("truncated", true)
+                put("content", cut.content)
+            })
+        }
         result.error?.let { error ->
             put("errorKind", error.kind)
         }
     }
     ToolResult(buildJsonObject {
-        put("content", JsonArray(listOf(textBlock(if (cut.truncated) {
+        put("content", JsonArray(listOf(textBlock(if (truncated) {
             cut.content + "\n\n[Output truncated to ${cut.maxLines} lines or ${cut.maxBytes} bytes.]"
         } else cut.content))))
         put("details", details)
@@ -62,7 +68,17 @@ internal fun formatCodeModeResult(result: CodeModeResult): String {
     }
     if (!result.ok) {
         val error = result.error
-        parts.add(error?.stack ?: error?.message ?: "Code Mode execution failed")
+        val message = error?.message?.takeIf { it.isNotBlank() }
+        val stack = error?.stack?.takeIf { it.isNotBlank() }
+        when {
+            message != null && stack != null && !stack.contains(message) -> {
+                parts.add(message)
+                parts.add(stack)
+            }
+            stack != null -> parts.add(stack)
+            message != null -> parts.add(message)
+            else -> parts.add("Code Mode execution failed")
+        }
     }
     return parts.joinToString("\n").ifBlank { if (result.ok) "" else "Code Mode execution failed" }
 }

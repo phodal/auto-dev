@@ -236,4 +236,42 @@ class CodeModeHostTest {
             server.stop(0)
         }
     }
+
+    @Test fun missingSidecarConstructorStillReleasesSessionLock() = workspace { root, home ->
+        val previous = LocalCodingAgent.codeModeEngineFactory
+        LocalCodingAgent.codeModeEngineFactory = { error("Code Mode sidecar was not found") }
+        try {
+            val failure = assertFails {
+                LocalCodingAgent.open(
+                    root, home, Model(buildJsonObject {
+                        put("baseUrl", "http://127.0.0.1:9/v1")
+                        put("id", "loopback")
+                        put("provider", "local")
+                        put("api", "openai-completions")
+                    }),
+                    sessionId = "codemode-lock",
+                    modelOptions = buildJsonObject { put("apiKey", "test") },
+                    loadProjectResources = false,
+                    codeMode = true
+                )
+            }
+            assertContains(failure.message.orEmpty(), "sidecar")
+        } finally {
+            LocalCodingAgent.codeModeEngineFactory = previous
+        }
+        LocalCodingAgent.open(
+            root, home, Model(buildJsonObject {
+                put("baseUrl", "http://127.0.0.1:9/v1")
+                put("id", "loopback")
+                put("provider", "local")
+                put("api", "openai-completions")
+            }),
+            sessionId = "codemode-lock",
+            modelOptions = buildJsonObject { put("apiKey", "test") },
+            loadProjectResources = false,
+            codeMode = true
+        ).use { agent ->
+            assertEquals("codemode-lock", agent.sessionId)
+        }
+    }
 }

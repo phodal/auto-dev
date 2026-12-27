@@ -4,16 +4,24 @@ import cc.unitmesh.autodev.agent.AgentTool
 import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.ai.ToolDeclaration
+import cc.unitmesh.autodev.ai.contentText
 import cc.unitmesh.autodev.codemode.*
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.*
 import kotlin.time.TimeSource
 
@@ -143,6 +151,134 @@ class QuickJsCodeModeEngineTest {
         assertTrue(bytes <= DEFAULT_MAX_BYTES + 64, "accumulated $bytes bytes")
         assertTrue(result.output.size <= 2000)
         assertTrue(result.ok, result.error?.message)
+        assertTrue(result.truncated)
+    }
+
+    @Test fun largeReturnValueIsBoundedInsteadOfFailingIpc() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(GuestLanguage.JAVASCRIPT, "return \"x\".repeat(300000);", emptyList()),
+            host,
+            AbortSignal()
+        )
+        assertTrue(result.ok, result.error?.stack ?: result.error?.message)
+        assertTrue(result.truncated)
+        val value = (result.value as JsonPrimitive).content
+        assertTrue(value.length < 300000)
+        assertTrue(value.isNotEmpty())
+        assertFalse(QuickJsCodeModeEngine.alive(result.pid!!))
+    }
+
+    @Test fun multibyteOutputKeepsUtf8PrefixWithinBudget() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(
+                GuestLanguage.JAVASCRIPT,
+                "text(\"\\u4e2d\".repeat(20000)); return \"ok\";",
+                emptyList()
+            ),
+            host,
+            AbortSignal()
+        )
+        assertTrue(result.ok, result.error?.message)
+        assertTrue(result.truncated)
+        val output = result.output.joinToString("")
+        assertTrue(output.isNotEmpty(), "expected a retained UTF-8 prefix")
+        assertTrue(output.all { it == '\u4e2d' })
+        assertTrue(output.encodeToByteArray().size <= DEFAULT_MAX_BYTES)
+    }
+
+    @Test fun coroutineCancellationStopsSidecarWithoutAbortSignal() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val job = async {
+            engine.execute(
+                CodeModeRequest(GuestLanguage.JAVASCRIPT, "while (true) {}", emptyList(), CodeModeLimits(timeoutMs = 30_000)),
+                host,
+                AbortSignal()
+            )
+        }
+        delay(250)
+        val started = TimeSource.Monotonic.markNow()
+        job.cancelAndJoin()
+        assertTrue(started.elapsedNow().inWholeMilliseconds < 5_000)
+        assertTrue(job.isCancelled)
+    }
+
+    @Test fun timeoutDuringStartupReturnsTimeoutResult() = runBlocking {
+        val sleeper = Files.createTempFile("codemode-sleep-", ".sh")
+        Files.writeString(sleeper, "#!/bin/sh\nsleep 30\n")
+        sleeper.toFile().setExecutable(true)
+        try {
+            val slow = QuickJsCodeModeEngine(nodeBinary = sleeper.toAbsolutePath().toString())
+            val host = object : CodeModeGuestHost {
+                override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+                override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            }
+            val result = slow.execute(
+                CodeModeRequest(GuestLanguage.JAVASCRIPT, "return 1;", emptyList(), CodeModeLimits(timeoutMs = 300)),
+                host,
+                AbortSignal()
+            )
+            assertEquals("timeout", result.error?.kind)
+            assertFalse(QuickJsCodeModeEngine.alive(result.pid!!))
+        } finally {
+            Files.deleteIfExists(sleeper)
+        }
+    }
+
+    @Test fun oversizedIpcLineIsRejectedWithoutBufferingTheWholeFrame() = runBlocking {
+        val noisy = Files.createTempFile("codemode-noisy-", ".sh")
+        Files.writeString(noisy, "#!/bin/sh\npython3 -c 'print(\"x\" * 300000)'\n")
+        noisy.toFile().setExecutable(true)
+        try {
+            val engine = QuickJsCodeModeEngine(nodeBinary = noisy.toAbsolutePath().toString())
+            val host = object : CodeModeGuestHost {
+                override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+                override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            }
+            val failure = assertFails {
+                engine.execute(
+                    CodeModeRequest(GuestLanguage.JAVASCRIPT, "return 1;", emptyList(), CodeModeLimits(timeoutMs = 5_000)),
+                    host,
+                    AbortSignal()
+                )
+            }
+            assertContains(failure.message.orEmpty(), "oversized IPC line")
+        } finally {
+            Files.deleteIfExists(noisy)
+        }
+    }
+
+    @Test fun sidecarHomeNormalizesRelativePaths() {
+        val sidecar = Path.of(System.getProperty("autodev3.codemode.home")).toAbsolutePath().normalize()
+        val relative = Path.of("").toAbsolutePath().relativize(sidecar)
+        val previous = System.getProperty("autodev3.codemode.home")
+        try {
+            System.setProperty("autodev3.codemode.home", relative.toString())
+            val resolved = SidecarHome.resolve()
+            assertTrue(resolved.isAbsolute)
+            assertEquals(sidecar, resolved)
+        } finally {
+            if (previous != null) System.setProperty("autodev3.codemode.home", previous)
+            else System.clearProperty("autodev3.codemode.home")
+        }
+    }
+
+    @Test fun boundedOutputClipsMultibyteTextAtCharacterBoundary() {
+        val output = BoundedOutput(maxLines = 10, maxBytes = 10)
+        output.add("中中中中")
+        assertTrue(output.truncated)
+        assertEquals(listOf("中中中"), output.snapshot())
+        assertEquals(9, output.snapshot().single().encodeToByteArray().size)
     }
 
     @Test fun recursiveCodemodeAndUnknownToolsAreRejectedThroughTheBroker() = runBlocking {
@@ -156,5 +292,30 @@ class QuickJsCodeModeEngineTest {
         val broker = CodeModeBroker(runner, { listOf(echo) }, policy)
         assertEquals(listOf("echo"), broker.allowedTools().map { it.name })
         assertFalse(broker.allowedTools().any { it.name == CODEMODE_TOOL })
+    }
+
+    @Test fun toolReportsEngineTruncationEvenWhenFormattedTextFits() = runBlocking {
+        val echo = AgentTool(ToolDeclaration("echo", "echo", JsonObject(emptyMap()))) { _, _, _, _ ->
+            ToolResult.text("pong")
+        }
+        val policy = CodeModePolicy(allowed = { it == "echo" })
+        val runner = NestedToolCallRunner(CodeModeBroker.nestedHost({ listOf(echo) }, { emptyList() }, policy))
+        val broker = CodeModeBroker(runner, { listOf(echo) }, policy)
+        val fake = object : CodeModeEngine {
+            override val language = GuestLanguage.JAVASCRIPT
+            override suspend fun execute(
+                request: CodeModeRequest,
+                host: CodeModeGuestHost,
+                signal: AbortSignal
+            ) = CodeModeResult(true, listOf("kept prefix"), truncated = true)
+        }
+        val tool = createCodemodeTool(broker, CodeModeEngines { fake })
+        val result = tool.execute("call-1", buildJsonObject { put("code", "text('x')") }, AbortSignal()) {}
+        val text = contentText(result.content)
+        assertContains(text, "kept prefix")
+        assertContains(text, "truncated")
+        val details = result.fields.getValue("details").jsonObject
+        assertEquals(JsonPrimitive(true), details.getValue("truncation").jsonObject["truncated"])
+        assertFalse(result.isError)
     }
 }

@@ -34,8 +34,11 @@ class CodeModeDiscovery(private val tools: () -> List<GuestToolSpec>) {
     }
 
     fun describeNamespace(name: String): String {
-        val prefix = normalize(name)
-        val members = tools().filter { namespaceOf(it.name) == prefix || normalize(it.name).startsWith("${prefix}__") }
+        val prefix = normalize(namespaceOf(name).ifEmpty { name })
+        val members = tools().filter { tool ->
+            val namespace = namespaceOf(tool.name)
+            namespace.isNotEmpty() && normalize(namespace) == prefix
+        }
         if (members.isEmpty()) return "Namespace $name is not available in this session."
         return members.joinToString("\n") { "${it.name}: ${it.description.lineSequence().firstOrNull().orEmpty()}" }
     }
@@ -91,9 +94,13 @@ class CodeModeDiscovery(private val tools: () -> List<GuestToolSpec>) {
     }
 
     private fun find(name: String): GuestToolSpec? {
+        tools().firstOrNull { it.name == name }?.let { return it }
         val needle = normalize(name)
         return tools().firstOrNull { normalize(it.name) == needle }
-            ?: tools().firstOrNull { normalize(it.name).endsWith("__$needle") }
+            ?: tools().firstOrNull { tool ->
+                val shortName = tool.name.substringAfter("__", missingDelimiterValue = tool.name)
+                normalize(shortName) == needle
+            }
     }
 
     private fun queryOf(args: JsonElement) = when (args) {

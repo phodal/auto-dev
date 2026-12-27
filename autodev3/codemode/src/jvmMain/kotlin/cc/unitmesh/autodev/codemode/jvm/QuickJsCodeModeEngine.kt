@@ -4,11 +4,14 @@ import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.codemode.*
 import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
 import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_LINES
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -19,7 +22,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
 
 /**
  * JavaScript engine that runs guest code in QuickJS compiled to WASM.
@@ -53,12 +55,18 @@ class QuickJsCodeModeEngine(
         val writes = Mutex()
         val output = BoundedOutput()
         val timedOut = AtomicBoolean(false)
-        drainStderr(process)
         try {
             coroutineScope {
                 val abortWatch = launch {
                     while (!signal.aborted && process.isAlive) delay(20)
                     if (signal.aborted) stop(process)
+                }
+                val cancelWatch = launch {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        stop(process)
+                    }
                 }
                 val deadlineWatch = launch {
                     delay(request.limits.timeoutMs)
@@ -68,19 +76,36 @@ class QuickJsCodeModeEngine(
                     }
                 }
                 try {
-                    val finished = pump(reader, writer, writes, request, host, signal, output)
+                    val finished = try {
+                        pump(reader, writer, writes, request, host, signal, output, timedOut)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        classifiedStop(signal, timedOut, output, pid) ?: throw failure
+                    }
                     when {
                         signal.aborted -> CodeModeResult(
-                            false, output.snapshot(), error = CodeModeError("aborted", "Code Mode execution aborted"), pid = pid
+                            false, output.snapshot(),
+                            error = CodeModeError("aborted", "Code Mode execution aborted"),
+                            pid = pid,
+                            truncated = output.truncated || finished.truncated
                         )
                         timedOut.get() -> CodeModeResult(
-                            false, output.snapshot(), error = CodeModeError("timeout", "Code Mode execution timed out"), pid = pid
+                            false, output.snapshot(),
+                            error = CodeModeError("timeout", "Code Mode execution timed out"),
+                            pid = pid,
+                            truncated = output.truncated || finished.truncated
                         )
-                        else -> finished.copy(output = output.snapshot(), pid = pid)
+                        else -> finished.copy(
+                            output = output.snapshot(),
+                            pid = pid,
+                            truncated = output.truncated || finished.truncated
+                        )
                     }
                 } finally {
                     abortWatch.cancel()
                     deadlineWatch.cancel()
+                    cancelWatch.cancel()
                 }
             }
         } finally {
@@ -95,11 +120,16 @@ class QuickJsCodeModeEngine(
         request: CodeModeRequest,
         host: CodeModeGuestHost,
         signal: AbortSignal,
-        output: BoundedOutput
+        output: BoundedOutput,
+        timedOut: AtomicBoolean
     ): CodeModeResult = coroutineScope {
         val calls = mutableListOf<Job>()
         try {
-            val ready = readLine(reader) ?: error("Code Mode sidecar exited before ready")
+            val ready = readLine(reader)
+            if (ready == null) {
+                classifiedStop(signal, timedOut, output)?.let { return@coroutineScope it }
+                error("Code Mode sidecar exited before ready")
+            }
             check(ready.string("type") == "ready") { "Code Mode sidecar did not become ready" }
             writes.withLock {
                 writeLine(writer, buildJsonObject {
@@ -118,12 +148,19 @@ class QuickJsCodeModeEngine(
             while (true) {
                 if (signal.aborted) {
                     return@coroutineScope CodeModeResult(
-                        false, output.snapshot(), error = CodeModeError("aborted", "Code Mode execution aborted")
+                        false, output.snapshot(),
+                        error = CodeModeError("aborted", "Code Mode execution aborted"),
+                        truncated = output.truncated
                     )
                 }
-                val message = readLine(reader) ?: return@coroutineScope CodeModeResult(
-                    false, output.snapshot(), error = CodeModeError("sandbox", "Code Mode sidecar exited unexpectedly")
-                )
+                val message = readLine(reader) ?: return@coroutineScope (
+                    classifiedStop(signal, timedOut, output)
+                        ?: CodeModeResult(
+                            false, output.snapshot(),
+                            error = CodeModeError("sandbox", "Code Mode sidecar exited unexpectedly"),
+                            truncated = output.truncated
+                        )
+                    )
                 when (message.string("type")) {
                     "output" -> output.add(message.string("text").orEmpty())
                     "call" -> {
@@ -140,7 +177,7 @@ class QuickJsCodeModeEngine(
                                     put("ok", true)
                                     put("value", value)
                                 }
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
                                 buildJsonObject {
@@ -159,16 +196,20 @@ class QuickJsCodeModeEngine(
                     "done" -> {
                         val ok = message["ok"] == JsonPrimitive(true)
                         val payload = message.string("payload").orEmpty()
+                        val truncated = output.truncated || message["truncated"] == JsonPrimitive(true)
                         return@coroutineScope if (ok) {
-                            val value = payload.takeIf { it.isNotEmpty() }?.let { Json.parseToJsonElement(it) }
-                            CodeModeResult(true, output.snapshot(), value)
+                            val value = payload.takeIf { it.isNotEmpty() }?.let { text ->
+                                runCatching { Json.parseToJsonElement(text) }.getOrElse { JsonPrimitive(text) }
+                            }
+                            CodeModeResult(true, output.snapshot(), value, truncated = truncated)
                         } else {
-                            CodeModeResult(false, output.snapshot(), error = parseError(payload))
+                            CodeModeResult(false, output.snapshot(), error = parseError(payload), truncated = truncated)
                         }
                     }
                     "crash" -> return@coroutineScope CodeModeResult(
                         false, output.snapshot(),
-                        error = CodeModeError("sandbox", message.string("message") ?: "Code Mode sidecar crashed")
+                        error = CodeModeError("sandbox", message.string("message") ?: "Code Mode sidecar crashed"),
+                        truncated = output.truncated
                     )
                 }
             }
@@ -198,23 +239,6 @@ class QuickJsCodeModeEngine(
         }
 
         fun alive(pid: Long) = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
-
-        private fun drainStderr(process: Process) {
-            thread(name = "codemode-sidecar-stderr", isDaemon = true) {
-                process.errorStream.use { stream ->
-                    val buffer = ByteArray(4096)
-                    var kept = 0
-                    while (true) {
-                        val read = stream.read(buffer)
-                        if (read < 0) break
-                        kept += read
-                        if (kept > 64 * 1024) {
-                            // Keep draining so a noisy sidecar cannot fill the pipe.
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -229,17 +253,47 @@ internal class BoundedOutput(
 
     fun add(text: String) {
         if (truncated) return
-        val clipped = if (text.length > maxBytes) text.take(maxBytes) else text
-        val size = clipped.encodeToByteArray().size
-        if (items.size >= maxLines || bytes + size > maxBytes) {
+        if (items.size >= maxLines) {
             truncated = true
             return
         }
-        items.add(clipped)
-        bytes += size + 1
+        val remaining = maxBytes - bytes
+        if (remaining <= 0) {
+            truncated = true
+            return
+        }
+        val size = text.encodeToByteArray().size
+        if (size <= remaining) {
+            items.add(text)
+            bytes += size + 1
+            return
+        }
+        val prefix = utf8Prefix(text, remaining)
+        if (prefix.isNotEmpty()) {
+            items.add(prefix)
+            bytes += prefix.encodeToByteArray().size
+        }
+        truncated = true
     }
 
     fun snapshot(): List<String> = items.toList()
+}
+
+internal fun utf8Prefix(text: String, maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var used = 0
+    var end = 0
+    var index = 0
+    while (index < text.length) {
+        val width = if (text[index].isHighSurrogate() && index + 1 < text.length && text[index + 1].isLowSurrogate()) 2 else 1
+        val next = text.substring(index, index + width)
+        val size = next.encodeToByteArray().size
+        if (used + size > maxBytes) break
+        used += size
+        index += width
+        end = index
+    }
+    return text.substring(0, end)
 }
 
 class JvmCodeModeEngines(
@@ -264,7 +318,7 @@ object SidecarHome {
             installHome()?.resolve("codemode")?.toString()
         )
         for (candidate in candidates) {
-            val path = Path.of(candidate)
+            val path = Path.of(candidate).toAbsolutePath().normalize()
             if (Files.isRegularFile(path.resolve("sidecar.mjs"))) return path
         }
         error("Code Mode sidecar was not found. Set AUTODEV3_CODEMODE_HOME to the sidecar directory.")
@@ -272,18 +326,49 @@ object SidecarHome {
 
     private fun installHome(): Path? {
         val location = SidecarHome::class.java.protectionDomain?.codeSource?.location ?: return null
-        val path = Path.of(location.toURI())
+        val path = Path.of(location.toURI()).toAbsolutePath().normalize()
         val root = if (Files.isRegularFile(path)) path.parent?.parent else path
         return root
     }
 }
 
-private suspend fun readLine(reader: BufferedReader): JsonObject? = withContext(Dispatchers.IO) {
-    val line = reader.readLine() ?: return@withContext null
-    if (line.length > QuickJsCodeModeEngine.MAX_IPC_LINE_CHARS) {
-        error("Code Mode sidecar sent an oversized IPC line")
+private fun classifiedStop(
+    signal: AbortSignal,
+    timedOut: AtomicBoolean,
+    output: BoundedOutput,
+    pid: Long? = null
+): CodeModeResult? = when {
+    signal.aborted -> CodeModeResult(
+        false, output.snapshot(),
+        error = CodeModeError("aborted", "Code Mode execution aborted"),
+        pid = pid,
+        truncated = output.truncated
+    )
+    timedOut.get() -> CodeModeResult(
+        false, output.snapshot(),
+        error = CodeModeError("timeout", "Code Mode execution timed out"),
+        pid = pid,
+        truncated = output.truncated
+    )
+    else -> null
+}
+
+private suspend fun readLine(reader: BufferedReader): JsonObject? = runInterruptible(Dispatchers.IO) {
+    val line = StringBuilder()
+    while (true) {
+        val next = reader.read()
+        if (next < 0) {
+            if (line.isEmpty()) return@runInterruptible null
+            break
+        }
+        if (next == '\n'.code) break
+        if (next == '\r'.code) continue
+        if (line.length >= QuickJsCodeModeEngine.MAX_IPC_LINE_CHARS) {
+            error("Code Mode sidecar sent an oversized IPC line")
+        }
+        line.append(next.toChar())
     }
-    Json.parseToJsonElement(line).jsonObject
+    Json.parseToJsonElement(line.toString()).jsonObject
 }
 
 private fun writeLine(writer: BufferedWriter, message: JsonObject) {

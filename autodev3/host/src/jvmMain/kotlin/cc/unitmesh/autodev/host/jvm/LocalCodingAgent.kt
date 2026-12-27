@@ -106,6 +106,8 @@ class LocalCodingAgent private constructor(
     }
 
     companion object {
+        internal var codeModeEngineFactory: () -> QuickJsCodeModeEngine = { QuickJsCodeModeEngine() }
+
         fun open(
             workspace: Path,
             sessionHome: Path,
@@ -137,8 +139,9 @@ class LocalCodingAgent private constructor(
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
-            val engine = if (codeMode) QuickJsCodeModeEngine() else null
+            var engine: QuickJsCodeModeEngine? = null
             try {
+                engine = if (codeMode) codeModeEngineFactory() else null
                 lateinit var host: ExecutionHost
                 val policy = CodeModePolicy(
                     allowed = { name -> host.effectOf(name) == Effect.READ && name != CODEMODE_TOOL },
