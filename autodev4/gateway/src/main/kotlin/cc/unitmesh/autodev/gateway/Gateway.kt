@@ -33,6 +33,12 @@ data class SubmitRequest(val text: String, val requestId: String? = null)
 @Serializable
 data class SteerRequest(val attemptId: String, val text: String)
 
+@Serializable
+data class SubmitResponse(val sessionId: String, val attemptId: String, val aborted: Boolean)
+
+@Serializable
+data class AttemptResponse(val sessionId: String, val attemptId: String?)
+
 /** Live hosts registered with the gateway so multiple clients can submit, steer, and watch. */
 class GatewaySessions {
     private val hosts = ConcurrentHashMap<String, ExecutionHost>()
@@ -53,17 +59,20 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             val snapshot = StoreConversationView(store, id).snapshot()
             call.respond(snapshot.view.toString())
         }
+        get("/sessions/{id}/attempt") {
+            val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            val host = sessions.host(id) ?: return@get call.respond(HttpStatusCode.NotFound, "session is not hosted")
+            call.respond(AttemptResponse(id, host.attempts.value?.id))
+        }
         post("/sessions/{id}/lease") {
             val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
-            val owner = call.request.queryParameters["owner"]
-                ?: runCatching { call.receive<AcquireRequest>().owner }.getOrNull()
+            val body = runCatching { call.receive<AcquireRequest>() }.getOrNull()
+            val owner = call.request.queryParameters["owner"] ?: body?.owner
                 ?: return@post call.respond(HttpStatusCode.BadRequest, "owner required")
-            val ttl = call.request.queryParameters["ttlMillis"]?.toLongOrNull() ?: 30_000
+            val ttl = call.request.queryParameters["ttlMillis"]?.toLongOrNull() ?: body?.ttlMillis ?: 30_000
             try {
                 val lease = store.acquire(id, owner, ttl)
-                call.respond(
-                    """{"sessionId":"${lease.sessionId}","owner":"${lease.owner}","token":${lease.token.value}}"""
-                )
+                call.respond(AcquireResponse(lease.sessionId, lease.owner, lease.token.value))
             } catch (failure: IllegalStateException) {
                 call.respond(HttpStatusCode.Conflict, failure.message ?: "lease held")
             }
@@ -73,9 +82,7 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             val host = sessions.host(id) ?: return@post call.respond(HttpStatusCode.NotFound, "session is not hosted")
             val body = call.receive<SubmitRequest>()
             val result = host.prompt(body.text, body.requestId)
-            call.respond(
-                """{"sessionId":"$id","attemptId":"${result.attempt.id}","aborted":${result.aborted}}"""
-            )
+            call.respond(SubmitResponse(id, result.attempt.id, result.aborted))
         }
         post("/sessions/{id}/steer") {
             val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
@@ -101,9 +108,8 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
                 val lease = store.acquire(id, owner)
                 try {
                     StoreTaskRunner(store).resumeUnfinished(lease)
-                    call.respond(
-                        """{"sessionId":"${lease.sessionId}","owner":"${lease.owner}","token":${lease.token.value}}"""
-                    )
+                    sessions.host(id)?.resume()
+                    call.respond(AcquireResponse(lease.sessionId, lease.owner, lease.token.value))
                 } finally {
                     lease.release()
                 }

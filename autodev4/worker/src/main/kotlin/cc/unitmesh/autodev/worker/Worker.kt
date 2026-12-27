@@ -53,6 +53,9 @@ data class ProcessRequest(val command: String, val timeoutSeconds: Double? = nul
 data class TextResponse(val content: String)
 
 @Serializable
+data class BytesResponse(val content: String)
+
+@Serializable
 data class ListResponse(val entries: List<ListEntry>)
 
 @Serializable
@@ -81,6 +84,11 @@ fun Application.worker(workspace: Path) {
             val body = call.receive<PathRequest>()
             val content = files.read(body.path, OperationContext(body.callId, AbortSignal()))
             call.respond(TextResponse(content))
+        }
+        post("/v1/files/readBytes") {
+            val body = call.receive<PathRequest>()
+            val content = files.readBytes(body.path, OperationContext(body.callId, AbortSignal()))
+            call.respond(BytesResponse(java.util.Base64.getEncoder().encodeToString(content)))
         }
         post("/v1/files/write") {
             val body = call.receive<WriteRequest>()

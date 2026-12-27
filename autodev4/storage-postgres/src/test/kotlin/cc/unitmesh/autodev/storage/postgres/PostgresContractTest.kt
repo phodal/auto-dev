@@ -34,14 +34,15 @@ class PostgresContractTest {
     @Test fun livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured() = runTest {
         val url = System.getenv("AUTODEV_POSTGRES_URL") ?: return@runTest
         PostgresDurableStore.open(url).use { store ->
-            val binding = DurableBinding("owner", "pg-sess", "local", "/workspace")
+            val sessionId = "pg-sess-${System.nanoTime()}"
+            val binding = DurableBinding("owner", sessionId, "local", "/workspace")
             val header = buildJsonObject {
                 put("type", "session")
-                put("id", "pg-sess")
+                put("id", sessionId)
                 put("version", 3)
                 put("cwd", "/workspace")
             }
-            val first = store.acquire("pg-sess", "writer-a", 30_000)
+            val first = store.acquire(sessionId, "writer-a", 30_000)
             store.bind(first, binding, header)
             store.commit(first) {
                 appendEntry(buildJsonObject {
@@ -54,19 +55,19 @@ class PostgresContractTest {
                 putUnknownReceipt(DurableReceipt("durable", "c1", "sig", buildJsonObject { put("tool", "edit") }))
                 putTask(
                     TaskRecord(
-                        "tool-c1", "pg-sess", TaskKind.TOOL_CALL, replay = ReplayPolicy.AT_MOST_ONCE,
+                        "tool-c1", sessionId, TaskKind.TOOL_CALL, replay = ReplayPolicy.AT_MOST_ONCE,
                         checkpoint = buildJsonObject { put("call", "c1") }, status = TaskStatus.RUNNING,
                     )
                 )
                 putMemo(MemoKey("tool-c1", "approve"), buildJsonObject { put("allow", true) })
                 recordSubmission("req-1", buildJsonObject { put("text", "hello") })
             }
-            assertEquals("root", store.load("pg-sess")!!.leafId)
-            assertNull(store.lookupReceipt("pg-sess", "durable", "c1")!!.result)
-            assertNotNull(store.getMemo("pg-sess", MemoKey("tool-c1", "approve")))
-            assertEquals("hello", store.findSubmission("pg-sess", "req-1")!!["text"]!!.let { (it as JsonPrimitive).content })
+            assertEquals("root", store.load(sessionId)!!.leafId)
+            assertNull(store.lookupReceipt(sessionId, "durable", "c1")!!.result)
+            assertNotNull(store.getMemo(sessionId, MemoKey("tool-c1", "approve")))
+            assertEquals("hello", store.findSubmission(sessionId, "req-1")!!["text"]!!.let { (it as JsonPrimitive).content })
             first.release()
-            val second = store.acquire("pg-sess", "writer-b", 30_000)
+            val second = store.acquire(sessionId, "writer-b", 30_000)
             assertFailsWith<IllegalStateException> {
                 store.commit(first) { select("root") }
             }

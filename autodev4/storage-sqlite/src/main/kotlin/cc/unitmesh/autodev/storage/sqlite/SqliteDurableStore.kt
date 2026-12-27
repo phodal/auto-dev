@@ -291,10 +291,14 @@ class SqliteDurableStore private constructor(
     }
 
     override suspend fun load(sessionId: String): DurableSnapshot? = exclusive {
-        transaction {
-            val session = readSession(sessionId) ?: return@transaction null
-            if (session.principal == null || session.header == null) return@transaction null
-            DurableSnapshot(session.binding(), session.header, readEntries(sessionId), session.leafId, session.seq)
+        readTransaction {
+            val session = readSession(sessionId) ?: return@readTransaction null
+            if (session.principal == null || session.header == null) return@readTransaction null
+            val stored = readStoredEntries(sessionId)
+            DurableSnapshot(
+                session.binding(), session.header, stored.map { it.entry }, session.leafId, session.seq,
+                stored.lastOrNull()?.seq ?: 0,
+            )
         }
     }
 
@@ -363,8 +367,12 @@ class SqliteDurableStore private constructor(
         withContext(Dispatchers.IO) { block() }
     }
 
-    private fun <T> transaction(block: () -> T): T {
-        connection.createStatement().use { it.execute("BEGIN IMMEDIATE") }
+    private fun <T> transaction(block: () -> T): T = begin("BEGIN IMMEDIATE", block)
+
+    private fun <T> readTransaction(block: () -> T): T = begin("BEGIN", block)
+
+    private fun <T> begin(statement: String, block: () -> T): T {
+        connection.createStatement().use { it.execute(statement) }
         try {
             val value = block()
             connection.createStatement().use { it.execute("COMMIT") }
@@ -677,12 +685,16 @@ class SqliteDurableStore private constructor(
         seq = getLong("seq"),
     )
 
-    private fun readEntries(sessionId: String): List<JsonObject> =
-        connection.prepareStatement("SELECT payload FROM journal WHERE session_id = ? ORDER BY seq").use { statement ->
+    private fun readEntries(sessionId: String): List<JsonObject> = readStoredEntries(sessionId).map { it.entry }
+
+    private fun readStoredEntries(sessionId: String): List<StoredEntry> =
+        connection.prepareStatement("SELECT seq, payload FROM journal WHERE session_id = ? ORDER BY seq").use { statement ->
             statement.setString(1, sessionId)
             statement.executeQuery().use { rows ->
                 buildList {
-                    while (rows.next()) add(Json.parseToJsonElement(rows.getString("payload")).jsonObject)
+                    while (rows.next()) {
+                        add(StoredEntry(rows.getLong("seq"), Json.parseToJsonElement(rows.getString("payload")).jsonObject))
+                    }
                 }
             }
         }

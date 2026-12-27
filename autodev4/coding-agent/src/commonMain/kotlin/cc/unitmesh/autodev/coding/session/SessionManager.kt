@@ -235,7 +235,19 @@ class SessionManager private constructor(val cwd: String) {
     fun hydrate(entries: List<JsonObject>) {
         val leaf = leafId
         for (entry in entries) {
-            if (entry.entryId !in index) record(entry)
+            if (entry.entryId in index) continue
+            log.add(entry)
+            index[entry.entryId] = entry
+        }
+        sessionName = null
+        labels.clear()
+        for (entry in log) {
+            when (entry.type) {
+                "session_info" -> sessionName = entry.text("name")?.trim()?.takeIf { it.isNotEmpty() }
+                "label" -> entry.text("targetId")?.let { target ->
+                    if (entry.text("label").isNullOrEmpty()) labels.remove(target) else labels[target] = entry
+                }
+            }
         }
         leafId = leaf
     }

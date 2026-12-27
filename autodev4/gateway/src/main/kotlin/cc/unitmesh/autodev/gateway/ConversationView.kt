@@ -17,8 +17,7 @@ class StoreConversationView(
 ) {
     suspend fun snapshot(): ConversationSnapshot {
         val loaded = store.load(sessionId)
-        val entries = store.readEntries(sessionId)
-        val seq = entries.lastOrNull()?.seq ?: loaded?.seq ?: 0
+        val seq = loaded?.journalSeq ?: 0
         val working = if (loaded == null) emptyList() else buildContextEntries(loaded.entries, loaded.leafId)
         return ConversationSnapshot(
             seq,
@@ -33,6 +32,7 @@ class StoreConversationView(
 
     fun watch(afterSeq: Long? = null): Flow<ViewDelta> = flow {
         var cursor = afterSeq ?: snapshot().seq
+        var sessionSeq = store.load(sessionId)?.seq ?: 0
         while (true) {
             val fresh = store.readEntries(sessionId, cursor)
             if (fresh.isNotEmpty()) {
@@ -50,6 +50,25 @@ class StoreConversationView(
                     )
                 )
                 cursor = seq
+                sessionSeq = store.load(sessionId)?.seq ?: sessionSeq
+            } else {
+                val loaded = store.load(sessionId)
+                if (loaded != null && loaded.seq > sessionSeq) {
+                    emit(
+                        ViewDelta(
+                            cursor,
+                            listOf(
+                                buildJsonObject {
+                                    put("sessionId", sessionId)
+                                    put("type", "selection")
+                                    put("leafId", loaded.leafId)
+                                    put("seq", loaded.seq)
+                                }
+                            ),
+                        )
+                    )
+                    sessionSeq = loaded.seq
+                }
             }
             delay(25)
         }

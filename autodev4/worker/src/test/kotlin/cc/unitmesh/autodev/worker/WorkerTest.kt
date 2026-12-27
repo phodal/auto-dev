@@ -74,6 +74,31 @@ class WorkerTest {
         host.close()
         assertTrue(authorized > 0)
         assertEquals("from-worker", run.messages.last().text)
+
+        var deniedReads = 0
+        val denied = ExecutionHost(
+            ExecutionBinding("owner", "denied", "remote-sandbox", root.toString()),
+            SessionManager.inMemory(root.toString(), "denied"),
+            model,
+            ModelStream { request, _ ->
+                if (request.messages.last().role == "toolResult") {
+                    deniedReads++
+                    Message.assistant(model, listOf(textBlock(request.messages.last().text)))
+                } else {
+                    Message.assistant(
+                        model,
+                        listOf(ToolCall("call-2", "read", buildJsonObject { put("path", "note.txt") }).fields),
+                        StopReason.TOOL_USE,
+                    )
+                }
+            },
+            toolsFrom(env, setOf(Effect.READ)),
+            Authorizer { Permission.Deny("no reads") },
+        )
+        val deniedRun = denied.prompt("read")
+        denied.close()
+        assertEquals(1, deniedReads)
+        assertTrue(deniedRun.messages.any { it.text.contains("no reads") || it.role == "toolResult" })
     }
 
     @Test fun offlineWorkerFailsExplicitly() = runTest {

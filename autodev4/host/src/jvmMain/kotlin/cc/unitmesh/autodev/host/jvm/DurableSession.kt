@@ -26,12 +26,20 @@ internal fun restoreWorkingSet(binding: ExecutionBinding, loaded: DurableSnapsho
     }
     branch.reverse()
     val branchIds = branch.map { it["id"]!!.jsonPrimitive.content }.toSet()
-    val labels = loaded.entries.filter { entry ->
+    val keep = linkedSetOf<String>()
+    fun include(entry: JsonObject) {
+        val entryId = entry["id"]!!.jsonPrimitive.content
+        if (!keep.add(entryId)) return
+        entry.optionalParentId()?.let { parent -> index[parent]?.let(::include) }
+    }
+    branch.forEach(::include)
+    loaded.entries.filter { entry ->
         entry["type"]?.jsonPrimitive?.content == "label" &&
             entry["targetId"]?.jsonPrimitive?.content in branchIds
-    }
+    }.forEach(::include)
+    val restoredEntries = loaded.entries.filter { it["id"]?.jsonPrimitive?.content in keep }
     return SessionManager.inMemory(
-        binding.workspace, binding.sessionId, listOf(loaded.header) + branch + labels
+        binding.workspace, binding.sessionId, listOf(loaded.header) + restoredEntries
     ).also { restored ->
         when (val leaf = loaded.leafId) {
             null -> if (restored.leafId != null) restored.resetLeaf()

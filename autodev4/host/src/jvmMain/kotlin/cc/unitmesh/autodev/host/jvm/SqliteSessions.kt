@@ -44,12 +44,11 @@ internal fun openSqliteSession(
 ): Pair<SqliteDurableStore, DurableSession> {
     assertValidSessionId(binding.sessionId)
     val store = SqliteDurableStore.open(sqliteDatabase(home, binding))
-    val fileSession = home.resolve(binding.sessionId)
-    if (Files.isDirectory(fileSession, NOFOLLOW_LINKS) && runBlocking { store.load(binding.sessionId) } == null) {
-        store.close()
-        throw IllegalArgumentException("Session already exists in the file backend")
-    }
     return try {
+        val fileSession = home.resolve(binding.sessionId)
+        if (Files.isDirectory(fileSession, NOFOLLOW_LINKS) && runBlocking { store.load(binding.sessionId) } == null) {
+            throw IllegalArgumentException("Session already exists in the file backend")
+        }
         store to DurableSession.open(
             store, binding, createIfMissing,
             owner = "jvm-${Uuid.generateV7()}",

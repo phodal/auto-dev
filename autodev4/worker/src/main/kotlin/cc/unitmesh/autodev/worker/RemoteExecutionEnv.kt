@@ -16,10 +16,16 @@ import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 class RemoteExecutionEnv(
     override val target: String,
@@ -42,7 +48,9 @@ class RemoteExecutionEnvFactory(
             client.post("$url/v1/search/list") {
                 contentType(ContentType.Application.Json)
                 setBody(PathRequest("."))
-            }
+            }.requireSuccess()
+        } catch (failure: CancellationException) {
+            throw failure
         } catch (failure: Exception) {
             throw IllegalStateException("Execution target ${binding.target} is offline or unavailable", failure)
         }
@@ -51,7 +59,13 @@ class RemoteExecutionEnvFactory(
 }
 
 fun defaultWorkerClient() = HttpClient(CIO) {
+    expectSuccess = true
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
+}
+
+private suspend fun HttpResponse.requireSuccess(): HttpResponse {
+    if (!status.isSuccess()) error("Worker request failed: ${status.value} ${bodyAsText()}")
+    return this
 }
 
 private class RemoteFileOperations(
@@ -63,7 +77,17 @@ private class RemoteFileOperations(
         return client.post("$baseUrl/v1/files/read") {
             contentType(ContentType.Application.Json)
             setBody(PathRequest(path, context.callId))
-        }.body<TextResponse>().content
+        }.requireSuccess().body<TextResponse>().content
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    override suspend fun readBytes(path: String, context: OperationContext): ByteArray {
+        context.checkActive()
+        val encoded = client.post("$baseUrl/v1/files/readBytes") {
+            contentType(ContentType.Application.Json)
+            setBody(PathRequest(path, context.callId))
+        }.requireSuccess().body<BytesResponse>().content
+        return Base64.decode(encoded)
     }
 
     override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
@@ -71,7 +95,7 @@ private class RemoteFileOperations(
         client.post("$baseUrl/v1/files/write") {
             contentType(ContentType.Application.Json)
             setBody(WriteRequest(path, content, expectedContent, context.callId))
-        }
+        }.requireSuccess()
     }
 }
 
@@ -84,7 +108,7 @@ private class RemoteSearchOperations(
         return client.post("$baseUrl/v1/search/list") {
             contentType(ContentType.Application.Json)
             setBody(PathRequest(path, context.callId))
-        }.body<ListResponse>().entries.map { DirectoryEntry(it.name, it.isDirectory) }
+        }.requireSuccess().body<ListResponse>().entries.map { DirectoryEntry(it.name, it.isDirectory) }
     }
 
     override suspend fun find(path: String, pattern: String, maxResults: Int, context: OperationContext): List<String> {
@@ -92,7 +116,7 @@ private class RemoteSearchOperations(
         return client.post("$baseUrl/v1/search/find") {
             contentType(ContentType.Application.Json)
             setBody(FindRequest(path, pattern, maxResults, context.callId))
-        }.body<PathsResponse>().paths
+        }.requireSuccess().body<PathsResponse>().paths
     }
 
     override suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext): List<GrepLine> {
@@ -105,7 +129,7 @@ private class RemoteSearchOperations(
                     maxResults, context.callId,
                 )
             )
-        }.body<GrepResponse>().lines.map { GrepLine(it.path, it.lineNumber, it.text, it.isMatch) }
+        }.requireSuccess().body<GrepResponse>().lines.map { GrepLine(it.path, it.lineNumber, it.text, it.isMatch) }
     }
 }
 
@@ -123,7 +147,7 @@ private class RemoteProcessOperations(
         val response = client.post("$baseUrl/v1/process/run") {
             contentType(ContentType.Application.Json)
             setBody(ProcessRequest(command, timeoutSeconds, context.callId))
-        }.body<ProcessResponse>()
+        }.requireSuccess().body<ProcessResponse>()
         if (response.output.isNotEmpty()) emit(response.output)
         return response.exitCode
     }

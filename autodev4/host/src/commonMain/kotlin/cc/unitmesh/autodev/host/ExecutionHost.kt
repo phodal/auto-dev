@@ -290,8 +290,19 @@ class ExecutionHost(
     suspend fun prompt(text: String, requestId: String? = null): RunResult {
         if (requestId != null && durable != null) {
             durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
-                if (stored.string("status") == "completed") {
-                    return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+                when (stored.string("status")) {
+                    "completed" -> return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+                    "pending" -> {
+                        val resumed = resume()
+                        durable.store.commit(durable.lease) {
+                            recordSubmission(requestId, buildJsonObject {
+                                put("requestId", requestId)
+                                put("text", text)
+                                put("status", "completed")
+                            })
+                        }
+                        return resumed
+                    }
                 }
             }
             durable.store.commit(durable.lease) {
@@ -312,14 +323,10 @@ class ExecutionHost(
                 })
             }
         }
-        drainBackgroundCompaction()
         return result
     }
 
-    suspend fun resume(): RunResult {
-        recoverInterruptedTurn()
-        return execute(Active(binding.sessionId), null)
-    }
+    suspend fun resume(): RunResult = execute(Active(binding.sessionId), null, recover = true)
 
     private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
 
@@ -327,12 +334,16 @@ class ExecutionHost(
         val runtime = durable ?: return
         runtime.runner.resumeUnfinished(runtime.lease)
         val history = sessionHistory()
-        val assistant = history.lastOrNull { it.role == "assistant" } ?: return
-        if (history.last().role != "assistant") return
-        val answered = history.dropWhile { it !== assistant }.drop(1)
+        val assistantIndex = history.indexOfLast { it.role == "assistant" }
+        if (assistantIndex < 0) return
+        val assistant = history[assistantIndex]
+        val tail = history.drop(assistantIndex + 1)
+        if (tail.any { it.role != "toolResult" }) return
+        val answered = tail
             .filter { it.role == "toolResult" }
             .mapNotNull { it.fields.string("toolCallId") }
             .toSet()
+        if (tail.isNotEmpty() && assistant.calls.all { it.id in answered }) return
         val receipts = runtime.store.listReceipts(binding.sessionId)
         for (call in assistant.calls) {
             if (call.id in answered) continue
@@ -342,8 +353,8 @@ class ExecutionHost(
             val result = when {
                 stored?.result != null -> ToolResult(stored.result!!)
                 stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
-                registration?.effect == Effect.READ -> try {
-                    (bound ?: registration.tool).execute(call.id, call.arguments, AbortSignal()) { }
+                registration?.effect == Effect.READ && bound != null -> try {
+                    bound.execute(call.id, call.arguments, AbortSignal()) { }
                 } catch (failure: Exception) {
                     ToolResult.text(failure.message ?: "Read tool replay failed")
                 }
@@ -535,10 +546,12 @@ class ExecutionHost(
         }
     }
 
-    private suspend fun execute(run: Active, text: String?): RunResult {
+    private suspend fun execute(run: Active, text: String?, recover: Boolean = false): RunResult {
         val messages = own(run) {
+            if (recover) recoverInterruptedTurn()
             if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
         }
+        drainBackgroundCompaction()
         return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
     }
 
@@ -550,51 +563,51 @@ class ExecutionHost(
             active = run
             observed.value = run.attempt
         }
-        durable?.store?.commit(durable.lease) {
-            putTask(
-                TaskRecord(
-                    id = run.attempt.id,
-                    sessionId = binding.sessionId,
-                    kind = TaskKind.EXTENSION,
-                    replay = ReplayPolicy.SAFE,
-                    checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
-                    status = TaskStatus.RUNNING,
-                )
-            )
-        }
         try {
+            durable?.store?.commit(durable.lease) {
+                putTask(
+                    TaskRecord(
+                        id = run.attempt.id,
+                        sessionId = binding.sessionId,
+                        kind = TaskKind.EXTENSION,
+                        replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                        status = TaskStatus.RUNNING,
+                    )
+                )
+            }
             return block(run)
         } finally {
             withContext(NonCancellable) {
-                val retired = control.withLock {
-                    // Never deliver accepted input to a different attempt after a stop or explicit end.
-                    if (run.acceptsMessages) {
-                        run.steering = session.steeringMessages()
-                        run.followUps = session.followUpMessages()
-                        session.clearAllQueues()
-                    }
-                    active = null
-                    observed.value = null
-                    durable?.let { runtime ->
-                        if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
-                        else runtime.store.commit(runtime.lease) {
-                            putTask(
-                                TaskRecord(
-                                    id = run.attempt.id,
-                                    sessionId = binding.sessionId,
-                                    kind = TaskKind.EXTENSION,
-                                    replay = ReplayPolicy.SAFE,
-                                    checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
-                                    status = TaskStatus.COMPLETED,
-                                )
-                            )
+                val retired = try {
+                    control.withLock {
+                        // Never deliver accepted input to a different attempt after a stop or explicit end.
+                        if (run.acceptsMessages) {
+                            run.steering = session.steeringMessages()
+                            run.followUps = session.followUpMessages()
+                            session.clearAllQueues()
                         }
-                    }
-                    try {
+                        active = null
+                        observed.value = null
+                        durable?.let { runtime ->
+                            if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
+                            else runtime.store.commit(runtime.lease) {
+                                putTask(
+                                    TaskRecord(
+                                        id = run.attempt.id,
+                                        sessionId = binding.sessionId,
+                                        kind = TaskKind.EXTENSION,
+                                        replay = ReplayPolicy.SAFE,
+                                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                                        status = TaskStatus.COMPLETED,
+                                    )
+                                )
+                            }
+                        }
                         pending?.let { pending = null; schedule(it) }
-                    } finally {
-                        run.done.complete(Unit)
                     }
+                } finally {
+                    run.done.complete(Unit)
                 }
                 retired?.dispose()
             }
@@ -718,7 +731,14 @@ private fun freezeModelTargets(model: Model, targets: List<HostModelTarget>): Li
 private fun memoizingAuthorizer(authorizer: Authorizer, durable: DurableRuntime?): Authorizer {
     if (durable == null) return authorizer
     return Authorizer { operation ->
-        val key = MemoKey(operation.key.callId, "authorize")
+        val key = MemoKey(
+            listOf(
+                operation.key.callId, operation.toolName, operation.version, operation.effect.name,
+                operation.binding.principal, operation.binding.target, operation.binding.workspace,
+                operation.arguments.toString(),
+            ).joinToString("|"),
+            "authorize",
+        )
         durable.runner.get(durable.sessionId, key)?.let { stored ->
             return@Authorizer if (stored["allow"] == JsonPrimitive(true)) Permission.Allow
             else Permission.Deny(stored.string("reason").orEmpty())
@@ -742,7 +762,8 @@ private fun memoizingHooks(hooks: SessionHooks?, durable: DurableRuntime?): Sess
         onEntry = hooks.onEntry,
         onError = hooks.onError,
     ) { event, preview ->
-        val taskId = event.messageEntryId ?: event.phase.wireName
+        val taskId = event.messageEntryId
+            ?: "${event.phase.wireName}-${event.turnIndex}-${event.message?.fields?.string("timestamp") ?: "turn"}"
         val key = MemoKey(taskId, event.phase.wireName)
         durable.runner.get(durable.sessionId, key)?.let { return@SessionHooks decodeDecision(it) }
         val decision = hooks.onBoundary(event, preview)

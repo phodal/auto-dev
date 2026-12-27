@@ -33,6 +33,7 @@ data class DurableSnapshot(
     val entries: List<JsonObject>,
     val leafId: String?,
     val seq: Long,
+    val journalSeq: Long = 0,
 )
 
 data class StoredEntry(val seq: Long, val entry: JsonObject)

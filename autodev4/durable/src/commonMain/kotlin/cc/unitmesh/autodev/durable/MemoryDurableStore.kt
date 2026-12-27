@@ -93,7 +93,10 @@ class MemoryDurableStore(
         check(!closed) { "Durable store is closed" }
         val session = sessions[sessionId] ?: return@withLock null
         val binding = session.binding ?: return@withLock null
-        DurableSnapshot(binding, checkNotNull(session.header), session.entries.toList(), session.leafId, session.seq)
+        DurableSnapshot(
+            binding, checkNotNull(session.header), session.entries.toList(), session.leafId, session.seq,
+            session.entrySeqs.lastOrNull() ?: 0,
+        )
     }
 
     override suspend fun readEntries(sessionId: String, fromSeq: Long): List<StoredEntry> = mutex.withLock {

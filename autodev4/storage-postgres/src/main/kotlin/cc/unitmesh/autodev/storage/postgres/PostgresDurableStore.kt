@@ -165,9 +165,13 @@ class PostgresDurableStore private constructor(
 
     override suspend fun load(sessionId: String): DurableSnapshot? = exclusive {
         transaction {
-            val session = readSession(sessionId, lock = false) ?: return@transaction null
+            val session = readSession(sessionId, lock = true) ?: return@transaction null
             if (session.principal == null || session.header == null) return@transaction null
-            DurableSnapshot(session.binding(), session.header, readEntries(sessionId), session.leafId, session.seq)
+            val stored = readStoredEntries(sessionId)
+            DurableSnapshot(
+                session.binding(), session.header, stored.map { it.entry }, session.leafId, session.seq,
+                stored.lastOrNull()?.seq ?: 0,
+            )
         }
     }
 
@@ -513,11 +517,17 @@ class PostgresDurableStore private constructor(
         status = TaskStatus.valueOf(getString("status")),
     )
 
-    private fun readEntries(sessionId: String): List<JsonObject> =
-        connection.prepareStatement("SELECT payload FROM journal WHERE session_id = ? ORDER BY seq").use { statement ->
+    private fun readEntries(sessionId: String): List<JsonObject> = readStoredEntries(sessionId).map { it.entry }
+
+    private fun readStoredEntries(sessionId: String): List<StoredEntry> =
+        connection.prepareStatement("SELECT seq, payload FROM journal WHERE session_id = ? ORDER BY seq").use { statement ->
             statement.setString(1, sessionId)
             statement.executeQuery().use { rows ->
-                buildList { while (rows.next()) add(Json.parseToJsonElement(rows.getString(1)).jsonObject) }
+                buildList {
+                    while (rows.next()) {
+                        add(StoredEntry(rows.getLong(1), Json.parseToJsonElement(rows.getString(2)).jsonObject))
+                    }
+                }
             }
         }
 

@@ -172,7 +172,17 @@ class DurableRecoveryTest {
             Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields
         )
         store.commit(lease) {
-            putMemo(MemoKey("call-1", "authorize"), buildJsonObject { put("allow", true) })
+            putMemo(
+                MemoKey(
+                    listOf(
+                        "call-1", "lookup", "1", "READ",
+                        binding.principal, binding.target, binding.workspace,
+                        call.arguments.toString(),
+                    ).joinToString("|"),
+                    "authorize",
+                ),
+                buildJsonObject { put("allow", true) },
+            )
         }
         var reads = 0
         var authorizations = 0
