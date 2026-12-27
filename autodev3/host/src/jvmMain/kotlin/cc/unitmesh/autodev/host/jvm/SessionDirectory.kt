@@ -158,11 +158,12 @@ class SessionDirectory private constructor(
     val binding: ExecutionBinding, private val directory: Path, private val channel: FileChannel, created: Boolean
 ) : AutoCloseable {
     companion object {
-        fun open(home: Path, binding: ExecutionBinding): SessionDirectory {
+        fun open(home: Path, binding: ExecutionBinding, createIfMissing: Boolean = true): SessionDirectory {
             assertValidSessionId(binding.sessionId)
             val dir = sessionPath(home, binding)
             val created = Files.notExists(dir, NOFOLLOW_LINKS)
             if (created) {
+                require(createIfMissing) { "Session not found" }
                 if ("posix" in dir.fileSystem.supportedFileAttributeViews()) {
                     Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
                 } else Files.createDirectory(dir)

@@ -1,0 +1,8 @@
+{
+  "name": "autodev3-conformance",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@agentclientprotocol/sdk": "2.16.1"
+  }
+}

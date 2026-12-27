@@ -7,6 +7,8 @@ dependencies {
     implementation(project(":host"))
     implementation("com.agentclientprotocol:acp:0.37.0")
     implementation("com.agentclientprotocol:acp-model:0.37.0")
+    // ACP's logging facade requires an SLF4J binding. Keep protocol stdout free of SDK diagnostics.
+    runtimeOnly("org.slf4j:slf4j-nop:2.0.17")
     testImplementation(kotlin("test"))
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }

@@ -19,10 +19,11 @@ import kotlin.system.exitProcess
 import kotlin.uuid.Uuid
 
 private val strings = ResourceBundle.getBundle("autodev3-cli")
-private fun label(key: String) = strings.getString(key)
-private fun terminal(text: String) = text.filter { it == '\n' || it == '\t' || !it.isISOControl() }
+internal fun label(key: String) = strings.getString(key)
+internal fun terminal(text: String) = text.filter { it == '\n' || it == '\t' || !it.isISOControl() }
 
-private class Arguments(args: List<String>, input: InputStream) {
+internal class Arguments(args: List<String>, input: InputStream) {
+    val acp = args.firstOrNull() == "acp"
     private val flags = mutableSetOf<String>()
     private val values = mutableMapOf<String, String>()
     val prompt: String
@@ -39,7 +40,7 @@ private class Arguments(args: List<String>, input: InputStream) {
     }
 
     init {
-        var index = 0
+        var index = if (acp) 1 else 0
         while (index < args.size && args[index].startsWith("--")) {
             val key = args[index++]
             when (key) {
@@ -55,8 +56,13 @@ private class Arguments(args: List<String>, input: InputStream) {
             }
         }
         val rest = args.drop(index)
-        prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
-        require(prompt.isNotBlank()) { label("missingPrompt") }
+        if (acp) {
+            require(rest.isEmpty() && !json && "--session" !in values) { label("invalidOption") }
+            prompt = ""
+        } else {
+            prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
+            require(prompt.isNotBlank()) { label("missingPrompt") }
+        }
     }
 }
 
@@ -111,17 +117,21 @@ internal suspend fun runCli(
     out: PrintStream,
     err: PrintStream
 ): Int {
-    if (args == listOf("--help") || args == listOf("-h")) {
+    if (args == listOf("--help") || args == listOf("-h") || args == listOf("acp", "--help")) {
         out.println(label("help"))
         return 0
     }
     val options = buildJsonObject { env["AUTODEV3_API_KEY"]?.let { put("apiKey", it) } }
     return try {
         val cli = Arguments(args, input)
+        if (cli.acp) {
+            serveAcp(cli, model(env), options, input, out)
+            return 0
+        }
         val renderer = CliOutput(cli.json, out, err)
         LocalCodingAgent.open(
             cli.root, cli.home, model(env), sessionId = cli.session, effects = cli.effects,
-            modelOptions = options, loadProjectResources = cli.resources
+            modelOptions = options, loadProjectResources = cli.resources, retryPolicy = RetryPolicy()
         ).use { agent ->
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))

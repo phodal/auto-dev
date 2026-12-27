@@ -78,6 +78,14 @@ class LocalCodingAgent private constructor(
 ) : AutoCloseable {
     val sessionId get() = runtime.binding.sessionId
 
+    /** Read the selected branch in journal order, without running historical tool calls. */
+    fun conversation(): List<Message> {
+        check(runtime.attempts.value == null) { "Wait for the active attempt before replay" }
+        return directory.manager.getBranch().mapNotNull { entry ->
+            (entry["message"] as? JsonObject)?.let(::Message)
+        }
+    }
+
     suspend fun prompt(text: String) = runtime.prompt(
         expandPromptTemplate(resources.expandSkillCommand(text, skills), templates)
     )
@@ -103,7 +111,8 @@ class LocalCodingAgent private constructor(
             compaction: CompactionPolicy? = null,
             loadProjectResources: Boolean = true,
             retryPolicy: RetryPolicy? = null,
-            sessionHooks: SessionHooks? = null
+            sessionHooks: SessionHooks? = null,
+            createIfMissing: Boolean = true
         ): LocalCodingAgent {
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
@@ -112,7 +121,7 @@ class LocalCodingAgent private constructor(
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
-            val directory = SessionDirectory.open(sessionHome, binding)
+            val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
             try {
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
