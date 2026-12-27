@@ -6,7 +6,8 @@
     "": {
       "name": "autodev3-conformance",
       "devDependencies": {
-        "@agentclientprotocol/sdk": "2.16.1"
+        "@agentclientprotocol/sdk": "2.16.1",
+        "@silvia-odwyer/photon-node": "0.3.4"
       }
     },
     "node_modules/@agentclientprotocol/sdk": {
@@ -24,6 +25,13 @@
           "optional": true
         }
       }
+    },
+    "node_modules/@silvia-odwyer/photon-node": {
+      "version": "0.3.4",
+      "resolved": "https://registry.npmjs.org/@silvia-odwyer/photon-node/-/photon-node-0.3.4.tgz",
+      "integrity": "sha512-bnly4BKB3KDTFxrUIcgCLbaeVVS8lrAkri1pEzskpmxu9MdfGQTy8b8EgcD83ywD3RPMsIulY8xJH5Awa+t9fA==",
+      "dev": true,
+      "license": "Apache-2.0"
     },
     "node_modules/zod": {
       "version": "4.6.7",

@@ -100,11 +100,13 @@ function hostOptions(options) {
   return { ...base, ...selection.config, hostTools, toolSelection: selection };
 }
 
+import { processImage, normalizeToolResultImages } from "./image-normalization.mjs";
+
 export function trustedLocalApi(promptPresentation, services = {}) {
   class AgentSession extends PortableSession {
     constructor(options) {
       const config = hostOptions(options);
-      super({ promptPresentation, readSkill: path => readFile(path, "utf8"), ...services, ...config });
+      super({ processImage, normalizeToolResultImages, promptPresentation, readSkill: path => readFile(path, "utf8"), ...services, ...config });
     }
   }
 

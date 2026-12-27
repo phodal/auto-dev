@@ -66,6 +66,12 @@ export const suites = {
       "suite/regressions/extension-factory-cache"],
     modules: ["coding-agent/src/core/resource-loader.ts", "coding-agent/src/core/extensions/loader.ts"],
   },
+  images: {
+    package: "coding-agent",
+    files: ["image-process", "image-processing", "tool-result-images"],
+    modules: ["image-process", "image-convert", "image-resize", "image-resize-core", "tool-result-images", "mime"]
+      .map(name => "coding-agent/src/utils/" + name + ".ts"),
+  },
   fileArguments: {
     package: "coding-agent",
     files: ["block-images"],
@@ -171,7 +177,8 @@ export const suites = {
       "coding-agent/src/core/session-cwd.ts", "coding-agent/src/core/model-runtime.ts",
       "coding-agent/src/core/sdk.ts", "coding-agent/src/core/tools/bash.ts",
       "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts",
-      "coding-agent/src/core/messages.ts", "coding-agent/src/modes/json-event.ts"],
+      "coding-agent/src/core/messages.ts", "coding-agent/src/modes/json-event.ts",
+      "coding-agent/src/utils/image-process.ts", "coding-agent/src/utils/tool-result-images.ts"],
   },
   sessions: {
     package: "coding-agent",

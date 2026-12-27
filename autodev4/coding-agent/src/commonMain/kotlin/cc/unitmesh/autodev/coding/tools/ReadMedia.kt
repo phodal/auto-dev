@@ -1,23 +1,16 @@
 package cc.unitmesh.autodev.coding.tools
 
-import kotlin.io.encoding.Base64
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 internal const val IMAGE_SNIFF_BYTES = 4100
-internal const val MAX_READ_IMAGE_BYTES = 16 * 1024 * 1024
-private const val INLINE_MAX_EDGE = 2000
-private const val INLINE_MAX_BASE64 = 4718592
+const val MAX_READ_IMAGE_BYTES = 16 * 1024 * 1024
+internal const val MAX_SHARED_IMAGE_EDGE = 16384
+internal const val MAX_SHARED_IMAGE_PIXELS = 32_000_000
 private val PNG_SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
 
-internal data class ProcessedReadImage(
-    val ok: Boolean,
-    val data: String = "",
-    val mimeType: String = "",
-    val hints: List<String> = emptyList(),
-    val message: String = ""
-)
+internal typealias ProcessedReadImage = ProcessImageResult
 
 internal fun sniffBytes(bytes: ByteArray) =
     if (bytes.size <= IMAGE_SNIFF_BYTES) bytes else bytes.copyOf(IMAGE_SNIFF_BYTES)
@@ -39,33 +32,14 @@ internal fun detectSupportedImageMimeType(buffer: ByteArray): String? {
     return null
 }
 
-internal fun processReadImage(bytes: ByteArray, mimeType: String, autoResize: Boolean = true): ProcessedReadImage {
-    if (bytes.size > MAX_READ_IMAGE_BYTES) return omitResize()
-    val base = mimeType.substringBefore(';').trim().lowercase()
-    if (base == "image/bmp") {
-        val (width, height) = bmpSize(bytes) ?: return omitConvert()
-        // Conversion allocates RGBA rows. Bound both dimensions before computing the stride.
-        if (width !in 1..INLINE_MAX_EDGE || height !in 1..INLINE_MAX_EDGE) return omitResize()
-        if (autoResize && (width * 4 + 1) * height >= INLINE_MAX_BASE64 / 4 * 3) return omitResize()
-    }
-    val converted = if (base == "image/bmp") bmpToPng(bytes) else null
-    val payload = converted ?: bytes
-    val outMime = when {
-        converted != null -> "image/png"
-        base == "image/jpg" -> "image/jpeg"
-        base in setOf("image/png", "image/jpeg", "image/gif", "image/webp") -> base
-        else -> return omitConvert()
-    }
-    val hints = mutableListOf<String>()
-    if (converted != null) hints += "[Image converted from image/bmp to image/png.]"
-    if (autoResize) {
-        val size = imageSize(payload, outMime) ?: return omitResize()
-        val encoded = ((payload.size + 2) / 3) * 4
-        if (size.first !in 1..INLINE_MAX_EDGE || size.second !in 1..INLINE_MAX_EDGE || encoded >= INLINE_MAX_BASE64) {
-            return omitResize()
-        }
-    }
-    return ProcessedReadImage(true, Base64.encode(payload), outMime, hints)
+internal fun processReadImage(
+    bytes: ByteArray, mimeType: String, autoResize: Boolean = true, codec: ImagePixelCodec? = null,
+): ProcessedReadImage {
+    val options = ProcessImageOptions(autoResizeImages = autoResize)
+    // Pass through original bytes when dimensions and size are within the inline limits.
+    val inline = processImage(bytes, mimeType, options)
+    if (inline.ok || codec == null) return inline
+    return processImage(bytes, mimeType, options, codec)
 }
 
 internal fun readImageNote(shown: String, detectedMime: String, processed: ProcessedReadImage): String {
@@ -89,20 +63,12 @@ internal fun imageStructured(data: String, mimeType: String, note: String) = bui
     put("note", note)
 }
 
-private fun omitConvert() = ProcessedReadImage(
-    false, message = "[Image omitted: could not be converted to a supported inline image format.]"
-)
-
-private fun omitResize() = ProcessedReadImage(
-    false, message = "[Image omitted: could not be resized below the inline image size limit.]"
-)
-
-private fun ByteArray.u8(i: Int) = this[i].toInt() and 0xff
-private fun ByteArray.u16le(i: Int) = u8(i) or (u8(i + 1) shl 8)
-private fun ByteArray.u16be(i: Int) = (u8(i) shl 8) or u8(i + 1)
-private fun ByteArray.u32le(i: Int) =
+internal fun ByteArray.u8(i: Int) = this[i].toInt() and 0xff
+internal fun ByteArray.u16le(i: Int) = u8(i) or (u8(i + 1) shl 8)
+internal fun ByteArray.u16be(i: Int) = (u8(i) shl 8) or u8(i + 1)
+internal fun ByteArray.u32le(i: Int) =
     u8(i) + (u8(i + 1) shl 8) + (u8(i + 2) shl 16) + (u8(i + 3) shl 24)
-private fun ByteArray.u32be(i: Int) =
+internal fun ByteArray.u32be(i: Int) =
     (u8(i) shl 24) + (u8(i + 1) shl 16) + (u8(i + 2) shl 8) + u8(i + 3)
 private fun ByteArray.i32le(i: Int) = u32le(i)
 
@@ -111,7 +77,7 @@ private fun startsWith(buffer: ByteArray, bytes: ByteArray): Boolean {
     return bytes.indices.all { buffer[it] == bytes[it] }
 }
 
-private fun startsWithAscii(buffer: ByteArray, offset: Int, text: String): Boolean {
+internal fun startsWithAscii(buffer: ByteArray, offset: Int, text: String): Boolean {
     if (buffer.size < offset + text.length) return false
     return text.indices.all { buffer.u8(offset + it) == text[it].code }
 }
@@ -152,7 +118,7 @@ private fun isBmp(buffer: ByteArray): Boolean {
     return planes == 1 && bits in setOf(1, 4, 8, 16, 24, 32)
 }
 
-private fun imageSize(bytes: ByteArray, mimeType: String): Pair<Int, Int>? = when (mimeType) {
+internal fun imageSize(bytes: ByteArray, mimeType: String): Pair<Int, Int>? = when (mimeType) {
     "image/png" -> if (bytes.size >= 24) bytes.u32be(16) to bytes.u32be(20) else null
     "image/gif" -> if (bytes.size >= 10) bytes.u16le(6) to bytes.u16le(8) else null
     "image/jpeg" -> jpegSize(bytes)
@@ -205,7 +171,7 @@ private fun bmpSize(bytes: ByteArray): Pair<Int, Int>? {
     else bytes.i32le(18) to kotlin.math.abs(bytes.i32le(22))
 }
 
-private fun bmpToPng(bytes: ByteArray): ByteArray? {
+internal fun bmpToPng(bytes: ByteArray): ByteArray? {
     if (!isBmp(bytes) || bytes.size < 26) return null
     val dib = bytes.u32le(14)
     val pixelOffset = bytes.u32le(10)
@@ -228,8 +194,12 @@ private fun bmpToPng(bytes: ByteArray): ByteArray? {
     if (width <= 0 || heightRaw == 0 || compression != 0 || bits !in setOf(8, 24, 32)) return null
     val topDown = heightRaw < 0
     val height = kotlin.math.abs(heightRaw)
+    if (!withinPixelBudget(width, height)) return null
+    // The shared encoder writes uncompressed RGBA scanlines. Limit its working set.
+    if ((width * 4L + 1) * height > MAX_READ_IMAGE_BYTES) return null
     val stride = ((width * bits + 31) / 32) * 4
-    if (pixelOffset !in 0..bytes.size || stride * height > bytes.size - pixelOffset) return null
+    if (stride <= 0 || pixelOffset !in 0..bytes.size) return null
+    if (stride.toLong() * height.toLong() > bytes.size - pixelOffset) return null
     val palette = if (bits == 8) {
         val colors = if (dib == 12) 0 else bytes.u32le(46).let { if (it == 0) 256 else it }
         val start = 14 + dib
