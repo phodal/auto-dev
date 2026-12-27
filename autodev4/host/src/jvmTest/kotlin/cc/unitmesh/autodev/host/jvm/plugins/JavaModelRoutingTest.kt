@@ -17,6 +17,7 @@ import cc.unitmesh.autodev.host.ExecutionHost
 import cc.unitmesh.autodev.host.Permission
 import cc.unitmesh.autodev.host.jvm.LocalCodingAgent
 import cc.unitmesh.autodev.host.plugins.HostModelTarget
+import cc.unitmesh.autodev.host.plugins.HostPlugin
 import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -33,6 +34,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.jar.Attributes
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
@@ -197,8 +199,9 @@ class JavaModelRoutingTest {
             runtime.reloadPlugins(listOf(plugin {
                 registerVirtualModel("router", "auto") { CompletableFuture.completedFuture(reply) }
             }))
-            val result = runCatching { runtime.prompt("bad") }
-            if (result.isSuccess) assertEquals("error", result.getOrThrow().messages.last().fields.string("stopReason"))
+            val failure = runtime.prompt("bad").messages.last()
+            assertEquals("error", failure.fields.string("stopReason"))
+            assertEquals("Virtual model routing failed", failure.fields.string("errorMessage"))
             assertTrue(seen.isEmpty())
         }
         reject(choice("missing"))
@@ -219,6 +222,49 @@ class JavaModelRoutingTest {
             host(targets(seen), model = small, top = ModelStream { request, _ ->
                 Message.assistant(request.model, listOf(textBlock("physical")))
             })
+        }
+    }
+
+    private class FatalVmError : VirtualMachineError("fatal route")
+
+    @Test fun ordinaryFailuresAreRedactedAndFatalFailuresEscapeWithoutDispatch() = runBlocking {
+        val seen = mutableListOf<Dispatch>()
+        var attempts = 0
+        val runtime = host(targets(seen), top = ModelStream { _, _ ->
+            attempts++
+            error("Top-level stream must not run")
+        })
+        suspend fun install(router: JavaModelRouter) {
+            runtime.reloadPlugins(listOf(plugin { registerVirtualModel("router", "auto", router) }))
+        }
+        try {
+            install { CompletableFuture.failedFuture(IllegalArgumentException("private reason")) }
+            val failure = runtime.prompt("fail").messages.last()
+            assertEquals("Virtual model routing failed", failure.fields.string("errorMessage"))
+            assertFalse(failure.toString().contains("private reason"))
+            assertFalse(runtime.lastPluginError.value.orEmpty().contains("private reason"))
+
+            val fatal = FatalVmError()
+            for (router in listOf(
+                JavaModelRouter { throw fatal },
+                JavaModelRouter { CompletableFuture.failedFuture(fatal) },
+                JavaModelRouter { CompletableFuture.failedFuture(CompletionException(fatal)) },
+            )) {
+                install(router)
+                assertEquals(fatal, assertFailsWith<FatalVmError> { runtime.prompt("fatal") })
+            }
+            runtime.reloadPlugins(listOf(HostPlugin("router", "fatal") {
+                virtualModel(virtualKey) { throw fatal }
+            }))
+            assertFailsWith<FatalVmError> { runtime.prompt("fatal") }
+            assertEquals(0, attempts)
+            assertTrue(seen.isEmpty())
+
+            install { CompletableFuture.completedFuture(choice("small")) }
+            assertEquals("small", runtime.prompt("recover").messages.last().fields.string("model"))
+            assertEquals(listOf("small"), seen.map { it.request.model.id })
+        } finally {
+            runtime.close()
         }
     }
 

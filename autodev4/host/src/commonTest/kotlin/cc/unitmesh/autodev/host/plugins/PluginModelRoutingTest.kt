@@ -8,10 +8,16 @@ import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.StopReason
 import cc.unitmesh.autodev.ai.string
 import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.coding.CompactionEvent
+import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.CompactionReason
 import cc.unitmesh.autodev.coding.VirtualModelSpec
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
+import cc.unitmesh.autodev.coding.compaction.Summarizer
 import cc.unitmesh.autodev.coding.createVirtualModel
 import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.coding.session.SessionTreeNode
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionHost
@@ -79,11 +85,34 @@ class PluginModelRoutingTest {
         ),
         model: Model = virtual,
         stream: ModelStream = ModelStream { _, _ -> trap(); error("top-level stream") },
+        thinkingLevel: String = "high",
+        compaction: CompactionPolicy? = null,
     ) = ExecutionHost(
         binding, SessionManager.inMemory(binding.workspace, binding.sessionId), model, stream,
-        emptyList(), Authorizer { Permission.Allow }, options = topOptions, thinkingLevel = "high",
-        pluginGrants = grants, modelTargets = targets,
+        emptyList(), Authorizer { Permission.Allow }, options = topOptions, thinkingLevel = thinkingLevel,
+        compaction = compaction, pluginGrants = grants, modelTargets = targets,
     )
+
+    private fun compactPolicy(
+        summaries: MutableList<String> = mutableListOf(),
+        hang: CompletableDeferred<Unit>? = null,
+    ) = CompactionPolicy(
+        Summarizer { prompt, signal ->
+            summaries += prompt
+            hang?.let {
+                it.complete(Unit)
+                signal.awaitAbort()
+            }
+            Message.assistant(small, listOf(textBlock("summary")))
+        },
+        CompactionSettings(keepRecentTokens = 1, reserveTokens = 0),
+    )
+
+    private fun compacted(host: ExecutionHost): Boolean {
+        fun walk(node: SessionTreeNode): Boolean =
+            node.entry.string("type") == "compaction" || node.children.any(::walk)
+        return host.tree().any(::walk)
+    }
 
     private fun plugin(
         version: String = "1",
@@ -111,7 +140,9 @@ class PluginModelRoutingTest {
         val second = runtime.prompt("two").messages.last { it.role == "assistant" }
         assertEquals("faux", first.fields.string("provider"))
         assertEquals("small", first.fields.string("model"))
+        assertEquals("off", first.fields.string("thinkingLevel"))
         assertEquals("large", second.fields.string("model"))
+        assertEquals("high", second.fields.string("thinkingLevel"))
         assertEquals("router", runtime.state.model.provider)
         assertEquals("auto", runtime.state.model.id)
         assertEquals("pi-virtual", runtime.state.model.api)
@@ -119,6 +150,7 @@ class PluginModelRoutingTest {
         assertEquals(1, largeProbe.requests.size)
         assertEquals("off", smallProbe.requests.single().thinkingLevel)
         assertEquals("high", largeProbe.requests.single().thinkingLevel)
+        assertEquals(50_000, runtime.stats().contextUsage?.contextWindow)
         assertEquals("https://small.example", smallProbe.requests.single().model.fields.string("baseUrl"))
         assertEquals(JsonPrimitive("small-key"), smallProbe.requests.single().options["apiKey"])
         assertEquals(JsonPrimitive("large-key"), largeProbe.requests.single().options["apiKey"])
@@ -340,6 +372,103 @@ class PluginModelRoutingTest {
             ModelStream { _, _ -> Message.assistant(plain, listOf(textBlock("ok"))) },
             emptyList(), Authorizer { Permission.Allow },
         )
+        runtime.close()
+    }
+
+    @Test fun routedThinkingLevelIsRecordedWhenTheSessionLevelDiffers() = runTest {
+        val largeProbe = Probe(large, buildJsonObject { put("apiKey", "large-key") })
+        val runtime = host(largeProbe = largeProbe, thinkingLevel = "off")
+        runtime.reloadPlugins(listOf(plugin { PluginRouteChoice(largeKey, "high") }))
+        val reply = runtime.prompt("route high").messages.last { it.role == "assistant" }
+        assertEquals("large", reply.fields.string("model"))
+        assertEquals("high", reply.fields.string("thinkingLevel"))
+        assertEquals("high", largeProbe.requests.single().thinkingLevel)
+        assertEquals(JsonPrimitive("large-key"), largeProbe.requests.single().options["apiKey"])
+        assertEquals("router", runtime.state.model.provider)
+        assertEquals("off", runtime.state.thinkingLevel)
+        assertEquals(50_000, runtime.stats().contextUsage?.contextWindow)
+        runtime.close()
+    }
+
+    @Test fun lookupAndCompactionUseOnlyApprovedPhysicalWindows() = runTest {
+        val summaries = mutableListOf<String>()
+        val events = mutableListOf<CompactionEvent>()
+        var largeCalls = 0
+        val largeStream = ModelStream { _, _ ->
+            largeCalls++
+            when (largeCalls) {
+                1 -> Message.assistant(large, listOf(textBlock("first")))
+                2 -> Message.assistant(large, emptyList(), StopReason.ERROR, error = "prompt is too long")
+                else -> Message.assistant(large, listOf(textBlock("recovered")))
+            }
+        }
+        val runtime = host(
+            targets = listOf(
+                HostModelTarget(small, Probe(small, JsonObject(emptyMap())).stream, JsonObject(emptyMap())),
+                HostModelTarget(large, largeStream, buildJsonObject { put("apiKey", "large-key") }),
+            ),
+            compaction = compactPolicy(summaries),
+        )
+        runtime.subscribeCompaction { events += it }
+        runtime.reloadPlugins(listOf(plugin { PluginRouteChoice(largeKey, "high") }))
+        assertEquals("first", runtime.prompt("prior").messages.last { it.role == "assistant" }.text)
+        val recovered = runtime.prompt("overflow").messages.last { it.role == "assistant" }
+        assertEquals("recovered", recovered.text)
+        assertEquals("high", recovered.fields.string("thinkingLevel"))
+        assertEquals(3, largeCalls)
+        assertTrue(compacted(runtime))
+        assertEquals(listOf(CompactionReason.OVERFLOW), events.filterIsInstance<CompactionEvent.Start>().map { it.reason })
+        assertTrue(summaries.isNotEmpty())
+        assertTrue(summaries.none { secret in it || "large-key" in it || "small-key" in it })
+        assertEquals(50_000, runtime.stats().contextUsage?.contextWindow)
+        runtime.close()
+    }
+
+    @Test fun thresholdCompactionRunsAfterRoutingToASmallerApprovedWindow() = runTest {
+        val summaries = mutableListOf<String>()
+        val events = mutableListOf<CompactionEvent>()
+        var compactedBeforeSmall = false
+        val smallStream = ModelStream { request, _ ->
+            compactedBeforeSmall = events.any { it is CompactionEvent.End && it.reason == CompactionReason.THRESHOLD }
+            Message.assistant(small, listOf(textBlock("small:${request.thinkingLevel}")))
+        }
+        val largeStream = ModelStream { _, _ ->
+            Message.assistant(large, listOf(textBlock("y".repeat(8_000))))
+        }
+        var turns = 0
+        val runtime = host(
+            targets = listOf(
+                HostModelTarget(small, smallStream, buildJsonObject { put("apiKey", "small-key") }),
+                HostModelTarget(large, largeStream, buildJsonObject { put("apiKey", "large-key") }),
+            ),
+            compaction = compactPolicy(summaries),
+        )
+        runtime.subscribeCompaction { events += it }
+        runtime.reloadPlugins(listOf(plugin {
+            if (turns++ == 0) PluginRouteChoice(largeKey, "high") else PluginRouteChoice(smallKey, "high")
+        }))
+        runtime.prompt("hello")
+        assertEquals(emptyList(), events.filterIsInstance<CompactionEvent.Start>())
+        runtime.prompt("next")
+        assertEquals(listOf(CompactionReason.THRESHOLD), events.filterIsInstance<CompactionEvent.Start>().map { it.reason })
+        assertTrue(compactedBeforeSmall)
+        assertTrue(summaries.none { secret in it || "large-key" in it || "small-key" in it })
+        assertEquals("off", runtime.state.messages.last { it.role == "assistant" }.fields.string("thinkingLevel"))
+        assertEquals("router", runtime.state.model.provider)
+        runtime.close()
+    }
+
+    @Test fun cancelDuringRoutedCompactionDoesNotLeakSecretsOrKeepTheHostOpenToLateWork() = runTest(timeout = 8.seconds) {
+        val entered = CompletableDeferred<Unit>()
+        val runtime = host(compaction = compactPolicy(hang = entered), thinkingLevel = "off")
+        runtime.reloadPlugins(listOf(plugin { PluginRouteChoice(smallKey, "high") }))
+        val pending = async { runtime.prompt("x".repeat(8_000)) }
+        entered.await()
+        val attempt = assertNotNull(runtime.attempts.value)
+        assertTrue(runtime.stop(attempt))
+        val stopped = runCatching { pending.await() }
+        assertTrue(stopped.isFailure || stopped.getOrNull()?.aborted == true)
+        assertFalse(runtime.lastPluginError.value.orEmpty().contains(secret))
         runtime.close()
     }
 }

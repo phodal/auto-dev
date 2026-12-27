@@ -117,7 +117,8 @@ class LocalCodingAgent private constructor(
             sessionHooks: SessionHooks? = null,
             createIfMissing: Boolean = true,
             pluginGrants: List<PluginGrant> = emptyList(),
-            modelTargets: List<HostModelTarget> = emptyList()
+            modelTargets: List<HostModelTarget> = emptyList(),
+            thinkingLevel: String = "off"
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -133,7 +134,8 @@ class LocalCodingAgent private constructor(
             try {
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
-                    directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
+                    directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
+                    compaction = compaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(

@@ -106,6 +106,9 @@ class ExecutionHost(
             model, routedStream, thinkingLevel, options = options,
             hooks = if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
                 else hooks.withPlugins { installed.value.interceptors },
+            prepareRequest = { context, _, _, signal ->
+                prepareVirtual(context, signal)
+            },
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
         ),
         tools = fixedTools,
@@ -113,7 +116,8 @@ class ExecutionHost(
         compaction = compaction,
         hooks = sessionHooks,
         systemSections = systemSections,
-        retryPolicy = retryPolicy
+        retryPolicy = retryPolicy,
+        lookupModel = if (virtualKey == null) null else ::lookupApproved
     )
 
     init {
@@ -302,51 +306,69 @@ class ExecutionHost(
         }
     }
 
-    // Resolve every virtual request against the pinned plugin snapshot. Never reuse the top-level stream.
+    // Route once per request so the loop records the physical model and clamped thinking level.
+    private suspend fun prepareVirtual(context: AgentContext, signal: AbortSignal): TurnUpdate? {
+        if (virtualKey == null) return null
+        val selected = session.state
+        // Reset the loop model on failure so a previous turn's route cannot be reused.
+        val choice = if (signal.aborted) null else resolveVirtual(selected.thinkingLevel, context.messages, signal)
+        return TurnUpdate(
+            context = choice?.let { session.prepareRoutedContext(context, it.first.model, signal) },
+            model = choice?.first?.model ?: selected.model,
+            thinkingLevel = choice?.second ?: selected.thinkingLevel,
+        )
+    }
+
     private suspend fun dispatchVirtual(
         selected: Model,
         request: ModelRequest,
         emit: suspend (AssistantFrame) -> Unit,
     ): Message {
         if (request.signal.aborted) return virtualStop(selected, aborted = true)
-        val key = virtualKey ?: return virtualStop(selected, aborted = false)
-        if (request.model.provider != selected.provider || request.model.id != selected.id || !isVirtualModel(request.model)) {
-            pluginError.value = "virtual model routing failed"
-            return virtualStop(selected, aborted = false)
-        }
-        val router = installed.value.routers[key] ?: run {
-            pluginError.value = "virtual model routing failed"
-            return virtualStop(selected, aborted = false)
-        }
-        val choice = try {
-            request.signal.awaitCallback {
-                router(PluginRouteCall(key, request.thinkingLevel, previousTarget(request.messages), targetKeys, request.signal))
-            }
-        } catch (_: Throwable) {
-            currentCoroutineContext().ensureActive()
-            if (request.signal.aborted) return virtualStop(selected, aborted = true)
-            pluginError.value = "virtual model routing failed"
-            return virtualStop(selected, aborted = false)
-        }
-        if (choice.model.type != "chat" || choice.thinkingLevel?.isBlank() == true) {
-            pluginError.value = "virtual model routing failed"
-            return virtualStop(selected, aborted = false)
-        }
-        val target = approvedTargets.firstOrNull {
-            it.model.provider == choice.model.provider && it.model.id == choice.model.id
-        } ?: run {
-            pluginError.value = "virtual model routing failed"
-            return virtualStop(selected, aborted = false)
-        }
-        val level = clampThinkingLevel(target.model, choice.thinkingLevel ?: request.thinkingLevel)
-        return target.stream.stream(request.copy(model = target.model, thinkingLevel = level, options = target.options), emit)
+        val target = approvedTarget(request.model) ?: return virtualStop(selected, aborted = false)
+        return target.stream.stream(request.copy(model = target.model, options = target.options), emit)
     }
+
+    private suspend fun resolveVirtual(
+        thinkingLevel: String,
+        messages: List<Message>,
+        signal: AbortSignal,
+    ): Pair<HostModelTarget, String>? {
+        val key = virtualKey ?: return failRoute()
+        val router = installed.value.routers[key] ?: return failRoute()
+        val choice = try {
+            signal.awaitCallback {
+                router(PluginRouteCall(key, thinkingLevel, previousTarget(messages), targetKeys, signal))
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (signal.aborted) return null
+            return failRoute()
+        }
+        if (choice.model.type != "chat" || choice.thinkingLevel?.isBlank() == true) return failRoute()
+        val target = approvedTarget(choice.model.provider, choice.model.id) ?: return failRoute()
+        return target to clampThinkingLevel(target.model, choice.thinkingLevel ?: thinkingLevel)
+    }
+
+    private fun failRoute(): Pair<HostModelTarget, String>? {
+        pluginError.value = "virtual model routing failed"
+        return null
+    }
+
+    private fun approvedTarget(model: Model): HostModelTarget? =
+        if (isVirtualModel(model)) null else approvedTarget(model.provider, model.id)
+
+    private fun approvedTarget(provider: String, id: String): HostModelTarget? =
+        approvedTargets.firstOrNull { it.model.provider == provider && it.model.id == id }
+
+    private fun lookupApproved(provider: String, id: String): Model? = approvedTarget(provider, id)?.model
 
     private fun previousTarget(messages: List<Message>): ModelKey? {
         val latest = findLatestResponse(messages.map { it.fields }) ?: return null
         if (isVirtualModel(latest)) return null
         val provider = latest.string("provider") ?: return null
         val id = latest.string("model") ?: return null
+        if (approvedTarget(provider, id) == null) return null
         return ModelKey(provider, id)
     }
 

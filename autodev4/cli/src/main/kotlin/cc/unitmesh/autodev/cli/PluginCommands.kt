@@ -40,6 +40,8 @@ internal suspend fun runPluginCommands(cli: Arguments, out: PrintStream, err: Pr
         Authorizer { Permission.Allow },
         pluginGrants = plugins.grants,
     )
+    val shutdown = OfflineCommandShutdown(host)
+    shutdown.install()
     try {
         host.reloadSources(plugins.sources)
         if (cli.listCommands) {
@@ -57,7 +59,7 @@ internal suspend fun runPluginCommands(cli: Arguments, out: PrintStream, err: Pr
         err.println(label("commandFailed") + " " + terminal(failure.message ?: failure.javaClass.simpleName))
         return if (failure is IllegalArgumentException) 2 else 1
     } finally {
-        host.close()
+        shutdown.release()
     }
 }
 

@@ -149,8 +149,8 @@ export type ExtensionImporter = (source: ExtensionPath) => Awaitable<{ default: 
 export declare function createExtensionImporter(
   importer: ExtensionImporter
 ): (source: ExtensionPath, api: ExtensionAPI) => Promise<void>;
-/** Load a trusted local .js or .mjs ES module in the current process. */
-export declare function loadExtensionModule(path: ExtensionPath, api: ExtensionAPI): Promise<void>;
+/** Load a trusted local .js or .mjs ES module. Relative paths resolve against cwd when it is given. */
+export declare function loadExtensionModule(path: ExtensionPath, api: ExtensionAPI, cwd?: string): Promise<void>;
 
 interface PluginIdentity {
   id: string;

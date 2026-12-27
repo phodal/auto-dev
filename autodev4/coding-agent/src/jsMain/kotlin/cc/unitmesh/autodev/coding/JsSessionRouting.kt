@@ -5,9 +5,7 @@ import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.RetryEvent
-import cc.unitmesh.autodev.coding.compaction.jsEstimateProjectedContextTokens
-import cc.unitmesh.autodev.coding.compaction.settings
-import cc.unitmesh.autodev.coding.compaction.shouldCompact
+import cc.unitmesh.autodev.coding.compaction.readProjection
 import kotlin.js.json
 import kotlinx.coroutines.CancellationException
 
@@ -116,11 +114,9 @@ internal class JsSessionRouting(private val owner: JsAgentSession) {
         val route = resolve(runtime.resolveModel(selected, jsConvertToLlm(messages), options))
         if (signal?.aborted == true) error("Request aborted")
         if (route.state !== undefined && route.state !== state) storeState(selected, route)
-        if (exceeds(route.model, projection)) {
-            val abort = AbortSignal { signal?.aborted == true }
-            owner.session.recovery.compact(CompactionReason.THRESHOLD, false, abort)
-            update = project()
-        }
+        val abort = AbortSignal { signal?.aborted == true }
+        val physical = owner.agent.values.model(route.model)
+        if (owner.session.recovery.beforeRequest(abort, physical, readProjection(projection))) update = project()
         update.model = route.model
         update.thinkingLevel = route.thinkingLevel
         return update
@@ -132,15 +128,6 @@ internal class JsSessionRouting(private val owner: JsAgentSession) {
         )
         val entry = owner.sessionManager.getEntry(id)
         if (entry != null) owner.emit(json("type" to "entry_appended", "entry" to entry))
-    }
-
-    private fun exceeds(model: dynamic, projection: dynamic): Boolean {
-        val window = (model?.contextWindow as? Number)?.toInt() ?: 0
-        if (window <= 0) return false
-        val config = owner.compactionSettings()
-        if (!present(config)) return false
-        val tokens = (jsEstimateProjectedContextTokens(projection, owner.sessionManager.getBranch()).tokens as Number).toInt()
-        return shouldCompact(tokens, window, settings(config))
     }
 
     private fun physical(provider: String?, modelId: String?): dynamic {

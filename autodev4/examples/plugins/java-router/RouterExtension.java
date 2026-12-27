@@ -16,16 +16,24 @@ public final class RouterExtension implements JavaExtension {
     public void activate(JavaExtensionApi api) {
         api.registerVirtualModel("router", "auto", requestJson -> {
             JsonObject request = (JsonObject) Json.Default.parseToJsonElement(requestJson);
-            String level = field(request, "thinkingLevel");
-            String id = "high".equals(level) ? "large" : "small";
-            for (var entry : (JsonArray) request.get("targets")) {
-                JsonObject target = (JsonObject) entry;
-                if ("alpha".equals(field(target, "provider")) && id.equals(field(target, "id"))) {
-                    return CompletableFuture.completedFuture("{\"model\":" + target + "}");
-                }
+            String id = "high".equals(field(request, "thinkingLevel")) ? "large" : "small";
+            JsonObject target = uniqueTarget((JsonArray) request.get("targets"), id);
+            if (target == null) {
+                return CompletableFuture.failedFuture(new IllegalStateException("Target is unavailable"));
             }
-            return CompletableFuture.failedFuture(new IllegalStateException("Target is unavailable"));
+            return CompletableFuture.completedFuture("{\"model\":" + target + "}");
         });
+    }
+
+    private static JsonObject uniqueTarget(JsonArray targets, String id) {
+        JsonObject match = null;
+        for (var entry : targets) {
+            JsonObject target = (JsonObject) entry;
+            if (!id.equals(field(target, "id"))) continue;
+            if (match != null) return null;
+            match = target;
+        }
+        return match;
     }
 
     private static String field(JsonObject object, String name) {

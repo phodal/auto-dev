@@ -95,7 +95,20 @@ class AgentSession(
         val last = messages.lastOrNull { it.role == "assistant" } ?: return false
         return signal?.aborted == false && retryPolicy?.shouldRetry(last, retryAttempt) == true
     }
-    private val contextWindow get() = recovery.contextWindow
+    private val contextWindow: Int? get() {
+        compactionPolicy?.contextWindow?.let { return it }
+        val selected = state.model
+        if (isVirtualModel(selected)) {
+            val latest = findLatestResponse(state.messages.map { it.fields })
+            val provider = latest?.string("provider")
+            val id = latest?.string("model")
+            val physical = if (provider != null && id != null) lookupModel?.invoke(provider, id) else null
+            if (physical != null && !isVirtualModel(physical)) {
+                return physical.fields.string("contextWindow")?.toIntOrNull()
+            }
+        }
+        return recovery.contextWindow
+    }
     fun contextUsage() = getContextUsage(manager, contextWindow)
     fun stats(sessionFile: String? = null) = getSessionStats(manager, contextWindow, sessionFile)
     fun getLastAssistantText(): String? {
@@ -107,6 +120,12 @@ class AgentSession(
     private val disposed = MutableStateFlow(false)
 
     private fun history() = manager.buildSessionContext().messages.map(::Message)
+
+    /** Rebuild the request projection without changing the session's virtual selection. */
+    suspend fun prepareRoutedContext(context: AgentContext, physical: Model, signal: AbortSignal): AgentContext? {
+        if (!recovery.beforeRequest(signal, physical)) return null
+        return context.copy(messages = projectBranch().context.messages.map(::Message), tools = state.tools)
+    }
 
     private fun uniqueTools(tools: List<AgentTool>): List<AgentTool> {
         require(tools.distinctBy { it.name }.size == tools.size) { "Duplicate tool registration" }
