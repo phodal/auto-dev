@@ -18,9 +18,10 @@ fun validateToolArguments(name: String, schema: JsonObject, arguments: JsonObjec
     validateWithPattern(name, schema, arguments) { regex, input -> Regex(regex).containsMatchIn(input) }
 
 internal fun validateWithPattern(
-    name: String, schema: JsonObject, arguments: JsonObject, matches: (String, String) -> Boolean,
+    name: String, schema: JsonObject, arguments: JsonObject,
+    index: SchemaIndex = SchemaIndex(schema), matches: (String, String) -> Boolean,
 ): JsonObject {
-    val validator = ToolSchema(schema, matches)
+    val validator = ToolSchema(index, matches)
     val result = validator.convert(schema, arguments)
     val errors = validator.errors(schema, result)
     if (errors.isEmpty() && result is JsonObject) return result
@@ -114,9 +115,12 @@ private fun JsonPrimitive.convertTo(type: String, multi: Boolean = false): JsonP
     }
 }
 
-private fun JsonObject.item(index: Int): JsonElement? {
+private fun JsonObject.item(index: Int, coerce: Boolean = false): JsonElement? {
     val items = this["items"]
-    if (items is JsonArray) return items.getOrNull(index) ?: this["additionalItems"]
+    if (items is JsonArray) {
+        // Draft-7 additionalItems is validated, but Pi does not coerce those extra items.
+        return items.getOrNull(index) ?: if (coerce) null else this["additionalItems"]
+    }
     return (this["prefixItems"] as? JsonArray)?.getOrNull(index) ?: items
 }
 
@@ -128,73 +132,230 @@ private fun JsonObject.fields(key: String): List<JsonElement> = buildList {
     if (isEmpty()) (this@fields["additionalProperties"] as? JsonObject)?.let { add(it) }
 }
 
-private class ToolSchema(private val root: JsonObject, private val matches: (String, String) -> Boolean) {
-    // Two union arms can refer to the same nested schema and value. Reuse each result
-    // during this validation only, otherwise a recursive union can branch exponentially.
-    private data class Location(val reference: String, val value: JsonElement, val path: String, val depth: Int)
-    private val validations = mutableMapOf<Location, List<String>>()
-    private val conversions = mutableMapOf<Location, JsonElement>()
+private const val DEFAULT_BASE = "https://json-schema.invalid/root.json"
+private const val DYNAMIC_REF = "\$dynamicRef"
 
-    private val definitions by lazy {
-        val ids = mutableMapOf<String, JsonObject>()
-        fun index(node: JsonObject) {
-            (node["\$id"] as? JsonPrimitive)?.contentOrNull?.let { ids[it] = node }
-            for (keyword in listOf("\$defs", "definitions", "properties", "patternProperties", "dependentSchemas")) {
-                (node[keyword] as? JsonObject)?.values?.filterIsInstance<JsonObject>()?.forEach(::index)
-            }
-            for (keyword in listOf("allOf", "anyOf", "oneOf", "items", "prefixItems", "additionalProperties", "not", "if", "then", "else")) {
-                when (val child = node[keyword]) {
-                    is JsonArray -> child.filterIsInstance<JsonObject>().forEach(::index)
-                    is JsonObject -> index(child)
-                    else -> Unit
-                }
-            }
+internal data class Resolved(val node: JsonElement, val base: String)
+
+private fun documentOf(uri: String): String = uri.substringBefore('#')
+
+private fun hasScheme(value: String): Boolean {
+    val colon = value.indexOf(':')
+    if (colon <= 0 || !value[0].isLetter()) return false
+    for (i in 1 until colon) {
+        val c = value[i]
+        if (!(c.isLetterOrDigit() || c == '+' || c == '.' || c == '-')) return false
+    }
+    return true
+}
+
+private fun removeDotSegments(path: String): String {
+    val absolute = path.startsWith('/')
+    val out = mutableListOf<String>()
+    for (part in path.split('/')) {
+        when (part) {
+            "", "." -> Unit
+            ".." -> if (out.isNotEmpty()) out.removeAt(out.lastIndex)
+            else -> out.add(part)
         }
-        index(root)
-        ids
+    }
+    val joined = out.joinToString("/")
+    return when {
+        absolute -> "/$joined"
+        joined.isEmpty() -> ""
+        else -> joined
+    }
+}
+
+private fun mergeUri(base: String, path: String): String? {
+    val schemeEnd = base.indexOf(':')
+    if (schemeEnd <= 0) return null
+    val scheme = base.substring(0, schemeEnd)
+    var rest = base.substring(schemeEnd + 1)
+    var authority = ""
+    if (rest.startsWith("//")) {
+        rest = rest.substring(2)
+        val slash = rest.indexOf('/')
+        if (slash < 0) {
+            authority = rest
+            rest = "/"
+        } else {
+            authority = rest.substring(0, slash)
+            rest = rest.substring(slash)
+        }
+    }
+    val merged = if (path.startsWith('/')) path else {
+        val slash = rest.lastIndexOf('/')
+        (if (slash >= 0) rest.substring(0, slash + 1) else "/") + path
+    }
+    val normalized = removeDotSegments(merged).ifEmpty { "/" }
+    return if (authority.isNotEmpty() || base.substring(schemeEnd + 1).startsWith("//")) {
+        "$scheme://$authority$normalized"
+    } else {
+        "$scheme:$normalized"
+    }
+}
+
+// Resolve a schema reference against the current base, matching URL resolution for tool schemas.
+private fun resolveUri(ref: String, base: String): String {
+    if (hasScheme(ref)) return ref
+    val baseDoc = documentOf(base)
+    val hash = ref.indexOf('#')
+    val path = if (hash >= 0) ref.substring(0, hash) else ref
+    val frag = if (hash >= 0) ref.substring(hash) else ""
+    if (path.isEmpty()) return baseDoc + frag
+    val merged = mergeUri(baseDoc, path) ?: return if (ref.startsWith("#")) baseDoc + ref else ref
+    return merged + frag
+}
+
+// Identity keys keep two equal schema objects in different $id scopes apart.
+private class NodeKey(val node: JsonElement) {
+    override fun equals(other: Any?) = other is NodeKey && node === other.node
+    override fun hashCode() = node.hashCode()
+}
+
+internal class SchemaIndex(private val root: JsonObject) {
+    private val resources = mutableMapOf<String, JsonElement>()
+    private val anchors = mutableMapOf<String, JsonElement>()
+    private val bases = mutableMapOf<NodeKey, String>()
+    private var indexed = false
+
+    init {
+        resources[DEFAULT_BASE] = root
     }
 
-    private fun resolve(ref: String): JsonElement? {
-        val resource = ref.substringBefore('#')
-        var node: JsonElement = if (resource.isEmpty()) root else definitions[resource] ?: return null
-        val pointer = percentDecode(ref.substringAfter('#', "")) ?: return null
-        if (pointer.isEmpty()) return node
-        if (!pointer.startsWith('/')) return null
-        for (part in pointer.drop(1).split('/')) {
+    fun baseFor(node: JsonObject, base: String): String {
+        val id = (node["\$id"] as? JsonPrimitive)?.contentOrNull ?: return base
+        // Index before applying $id: the caller base may already include it.
+        ensureIndexed()
+        return baseOf(node) ?: documentOf(resolveUri(id, base))
+    }
+
+    // Resolve the declaration for JS-only types using the same resource scopes as validation.
+    fun declaration(schema: JsonObject): JsonObject {
+        var node = schema
+        repeat(MAX_DEPTH) {
+            val ref = (node[REF] as? JsonPrimitive)?.contentOrNull ?: return node
+            ensureIndexed()
+            val target = resolve(ref, baseOf(node) ?: DEFAULT_BASE) ?: return node
+            node = target.node as? JsonObject ?: return node
+        }
+        return node
+    }
+
+    fun resolve(ref: String, base: String): Resolved? {
+        ensureIndexed()
+        val uri = resolveUri(ref, base)
+        val doc = documentOf(uri)
+        val fragment = if (uri.length > doc.length) percentDecode(uri.substring(doc.length + 1)) ?: return null else ""
+        var node: JsonElement = resources[doc] ?: return null
+        var nodeBase = doc
+        if (fragment.isEmpty()) return Resolved(node, nodeBase).takeIf { usable(it.node) }
+        if (!fragment.startsWith('/')) {
+            val target = anchors["$doc#$fragment"] ?: return null
+            return Resolved(target, baseOf(target) ?: doc).takeIf { usable(it.node) }
+        }
+        for (part in fragment.drop(1).split('/')) {
             val key = part.replace("~1", "/").replace("~0", "~")
             node = when (val parent = node) {
                 is JsonObject -> parent[key]
                 is JsonArray -> key.toIntOrNull()?.let { parent.getOrNull(it) }
                 else -> null
             } ?: return null
+            if (node is JsonObject) nodeBase = baseOf(node) ?: nodeBase
         }
-        return node.takeIf { it is JsonObject || (it is JsonPrimitive && !it.isString && it.booleanOrNull != null) }
+        return Resolved(node, nodeBase).takeIf { usable(it.node) }
     }
 
+    private fun usable(node: JsonElement) =
+        node is JsonObject || (node is JsonPrimitive && !node.isString && node.booleanOrNull != null)
+
+    private fun baseOf(node: JsonElement) = bases[NodeKey(node)]
+
+    private fun ensureIndexed() {
+        if (indexed) return
+        indexed = true
+        index(root, DEFAULT_BASE)
+    }
+
+    private fun index(node: JsonElement, base: String) {
+        if (node !is JsonObject || bases.containsKey(NodeKey(node))) return
+        var b = base
+        (node["\$id"] as? JsonPrimitive)?.contentOrNull?.let { id ->
+            val uri = resolveUri(id, b)
+            b = documentOf(uri)
+            resources[b] = node
+            if (uri.length > b.length + 1) anchors[uri] = node
+        }
+        bases[NodeKey(node)] = b
+        (node["\$anchor"] as? JsonPrimitive)?.contentOrNull?.let { anchors["$b#$it"] = node }
+        (node["\$dynamicAnchor"] as? JsonPrimitive)?.contentOrNull?.let { anchors["$b#$it"] = node }
+        for (keyword in listOf(
+            "additionalProperties", "propertyNames", "contains", "not", "if", "then", "else",
+            "unevaluatedProperties", "unevaluatedItems", "additionalItems", "items",
+        )) index(node[keyword] ?: continue, b)
+        for (keyword in listOf("properties", "patternProperties", "\$defs", "definitions", "dependentSchemas", "dependencies")) {
+            (node[keyword] as? JsonObject)?.values?.forEach { index(it, b) }
+        }
+        for (keyword in listOf("allOf", "anyOf", "oneOf", "prefixItems", "items")) {
+            (node[keyword] as? JsonArray)?.forEach { index(it, b) }
+        }
+    }
+}
+
+private class ToolSchema(private val index: SchemaIndex, private val matches: (String, String) -> Boolean) {
+    // Two union arms can refer to the same nested schema and value. Reuse each result
+    // during this validation only, otherwise a recursive union can branch exponentially.
+    private data class Location(
+        val reference: String, val value: JsonElement, val path: String, val depth: Int, val base: String,
+    )
+    private val validations = mutableMapOf<Location, List<String>>()
+    private val conversions = mutableMapOf<Location, JsonElement>()
+    private val walking = mutableListOf<JsonObject>()
+
+    private fun resolve(ref: String, base: String): Resolved? = index.resolve(ref, base)
+
     // A reference may recur on a child, but not on the same input (including scalar array wrapping).
-    private class Visit(val ref: String, val value: JsonElement, val converting: Boolean)
+    private class Visit(val ref: String, val value: JsonElement, val converting: Boolean, val base: String)
     private val active = mutableListOf<Visit>()
 
-    private inline fun <T> follow(ref: String, value: JsonElement, converting: Boolean, visit: (JsonElement?) -> T): T? {
-        if (active.any { it.ref == ref && it.value === value && it.converting == converting }) return null
-        active.add(Visit(ref, value, converting))
+    private inline fun <T> follow(
+        ref: String, value: JsonElement, converting: Boolean, base: String, visit: (Resolved?) -> T,
+    ): T? {
+        if (active.any { it.ref == ref && it.base == base && it.value === value && it.converting == converting }) {
+            return null
+        }
+        active.add(Visit(ref, value, converting, base))
         return try {
-            visit(resolve(ref))
+            visit(resolve(ref, base))
         } finally {
             active.removeAt(active.lastIndex)
         }
     }
 
-    fun convert(rule: JsonElement, value: JsonElement, depth: Int = 0): JsonElement {
+    private fun <T> walk(rule: JsonObject, blocked: T, body: () -> T): T {
+        if (walking.size >= MAX_DEPTH || walking.any { it === rule }) return blocked
+        walking.add(rule)
+        return try {
+            body()
+        } finally {
+            walking.removeAt(walking.lastIndex)
+        }
+    }
+
+    fun convert(rule: JsonElement, value: JsonElement, depth: Int = 0, base: String = DEFAULT_BASE): JsonElement {
         if (rule !is JsonObject || depth >= MAX_DEPTH) return value
+        val b = index.baseFor(rule, base)
         rule[REF]?.let { ref ->
             val text = ref.jsonPrimitive.content
-            val key = Location(text, value, "", depth)
-            return conversions.getOrPut(key) {
-                follow(text, value, true) {
-                    if (it != null) convert(it, value, depth + 1) else value
+            val key = Location(text, value, "", depth, b)
+            val converted = conversions.getOrPut(key) {
+                follow(text, value, true, b) { target ->
+                    if (target != null) convert(target.node, value, depth + 1, target.base) else value
                 } ?: value
             }
+            // Pass 2 follows $ref only; pass 3 still applies a sibling type on the same node.
+            return coerceSibling(rule, converted, depth, b)
         }
         val literals = rule["const"]?.let { listOf(it) } ?: (rule["enum"] as? JsonArray)
         if (literals != null && value is JsonPrimitive) {
@@ -208,14 +369,14 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
 
         var next = value
         val union = (rule["anyOf"] ?: rule["oneOf"]) as? JsonArray
-        if (union != null && union.none { errors(it, value).isEmpty() }) {
+        if (union != null && union.none { errors(it, value, base = b).isEmpty() }) {
             for (branch in union) {
-                val candidate = members(rule, convert(branch, value, depth + 1), depth)
-                if (errors(rule, candidate).isEmpty()) return candidate
+                val candidate = members(rule, convert(branch, value, depth + 1, b), depth, b)
+                if (errors(rule, candidate, base = b).isEmpty()) return candidate
             }
         }
         for (branch in (rule["allOf"] as? JsonArray).orEmpty()) {
-            next = convert(branch, next, depth + 1)
+            next = convert(branch, next, depth + 1, b)
         }
         val type = rule["type"]
         if (next is JsonPrimitive) {
@@ -228,39 +389,63 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
             rule["items"] !is JsonArray && "prefixItems" !in rule && union == null) {
             next = JsonArray(listOf(next))
         }
-        return members(rule, next, depth)
+        return members(rule, next, depth, b)
     }
 
-    private fun members(rule: JsonObject, value: JsonElement, depth: Int): JsonElement = when (value) {
+    private fun coerceSibling(rule: JsonObject, value: JsonElement, depth: Int, base: String): JsonElement {
+        var next = value
+        val type = rule["type"]
+        val types = type.strings()
+        if (value is JsonPrimitive && types.isNotEmpty() && types.none { value.matches(it) }) {
+            for (target in types) {
+                val converted = value.convertTo(target, type is JsonArray) ?: continue
+                next = converted
+                break
+            }
+        }
+        val walkObject = next is JsonObject && types.contains("object")
+        val walkArray = next is JsonArray && types.contains("array")
+        return if (walkObject || walkArray) members(rule, next, depth, base) else next
+    }
+
+    private fun members(rule: JsonObject, value: JsonElement, depth: Int, base: String): JsonElement = when (value) {
         is JsonObject -> buildJsonObject {
             val required = rule["required"].strings()
             val properties = rule["properties"] as? JsonObject
             for ((key, field) in value) {
                 val property = properties?.get(key)
                 if (field is JsonNull && property != null && key !in required &&
-                    (property as? JsonObject)?.containsKey(REF) != true && errors(property, field).isNotEmpty()) continue
-                put(key, rule.fields(key).fold(field) { v, schema -> convert(schema, v, depth + 1) })
+                    (property as? JsonObject)?.containsKey(REF) != true &&
+                    errors(property, field, base = base).isNotEmpty()) continue
+                put(key, rule.fields(key).fold(field) { v, schema -> convert(schema, v, depth + 1, base) })
             }
         }
-        is JsonArray -> JsonArray(value.mapIndexed { i, v -> rule.item(i)?.let { convert(it, v, depth + 1) } ?: v })
+        is JsonArray -> JsonArray(value.mapIndexed { i, v ->
+            rule.item(i, coerce = true)?.let { convert(it, v, depth + 1, base) } ?: v
+        })
         else -> value
     }
 
     // Strict checks are also used to select union branches without converting a matching input.
-    fun errors(rule: JsonElement, value: JsonElement, path: String = "", depth: Int = 0): List<String> {
+    fun errors(
+        rule: JsonElement, value: JsonElement, path: String = "", depth: Int = 0, base: String = DEFAULT_BASE,
+    ): List<String> {
         val at = path.ifEmpty { "root" }
         if (depth >= MAX_DEPTH) return listOf("$at: schema nesting limit exceeded")
         if (rule == denied) return listOf("$at: no value is allowed here")
         if (rule !is JsonObject) return emptyList()
+        val b = index.baseFor(rule, base)
         val types = rule["type"].strings()
         if (types.isNotEmpty() && types.none { value.matches(it) }) {
             return listOf("$at: expected ${types.joinToString(" or ")}, got ${value.kind()}")
         }
 
         val out = mutableListOf<String>()
-        fun check(schema: JsonElement, child: JsonElement = value, key: String? = null): List<String> {
+        fun check(
+            schema: JsonElement, child: JsonElement = value, key: String? = null, schemaBase: String = b,
+        ): List<String> {
             val location = if (key == null) path else if (path.isEmpty()) key else "$path.$key"
-            return errors(schema, child, location, depth + 1)
+            return errors(schema, child, location, depth + 1, schemaBase)
         }
         fun size(n: Int, keyword: String, unit: String) {
             rule["min$keyword"]?.number()?.let { if (n < it) out += "$at: expected at least ${it.toInt()} $unit" }
@@ -285,10 +470,15 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
                     }
                     val fields = rule.fields(key)
                     if (fields.isEmpty() && (rule["additionalProperties"] == denied ||
-                            (rule["unevaluatedProperties"] == denied && !declaredInComposition(rule, key, value)))) {
+                            (rule["unevaluatedProperties"] == denied && key !in evaluatedKeys(rule, value, b)))) {
                         out += "$prefix$key: unknown field"
                     }
                     for (field in fields) out += check(field, v, key)
+                    val unevaluated = rule["unevaluatedProperties"]
+                    if (fields.isEmpty() && unevaluated != null && unevaluated != denied &&
+                        unevaluated != JsonPrimitive(true) && key !in evaluatedKeys(rule, value, b)) {
+                        out += check(unevaluated, v, key)
+                    }
                 }
                 for (keyword in listOf("dependencies", "dependentRequired", "dependentSchemas")) {
                     for ((key, dependency) in (rule[keyword] as? JsonObject).orEmpty()) {
@@ -304,6 +494,15 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
             }
             is JsonArray -> {
                 value.forEachIndexed { i, v -> rule.item(i)?.let { out += check(it, v, i.toString()) } }
+                rule["unevaluatedItems"]?.let { unevaluated ->
+                    val evaluated = evaluatedItems(rule, value, b)
+                    value.forEachIndexed { i, v ->
+                        if (i in evaluated) return@forEachIndexed
+                        val location = if (path.isEmpty()) i.toString() else "$path.$i"
+                        if (unevaluated == denied) out += "$location: unexpected item"
+                        else if (unevaluated != JsonPrimitive(true)) out += check(unevaluated, v, i.toString())
+                    }
+                }
                 rule["contains"]?.let { constraint ->
                     val min = rule["minContains"]?.number()?.toInt() ?: 1
                     val max = rule["maxContains"]?.number()?.toInt()
@@ -355,7 +554,7 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
             val matches = failures.count { it.isEmpty() }
             if (matches == 0) {
                 val best = branches.indices.maxWithOrNull(
-                    compareBy<Int> { i -> if (value is JsonObject) declaredKeys(branches[i], value) else 0 }
+                    compareBy<Int> { i -> if (value is JsonObject) declaredKeys(branches[i], value, b) else 0 }
                         .thenBy { failures[it].first().substringBefore(':').length }
                 )
                 out += best?.let { failures[it] } ?: listOf("$at: matches no alternative")
@@ -364,29 +563,106 @@ private class ToolSchema(private val root: JsonObject, private val matches: (Str
         }
         rule[REF]?.let {
             val ref = it.jsonPrimitive.content
-            out += validations.getOrPut(Location(ref, value, path, depth)) {
-                follow(ref, value, false) { target ->
-                    if (target == null) listOf("$at: unresolved reference $ref") else check(target)
+            out += validations.getOrPut(Location(ref, value, path, depth, b)) {
+                follow(ref, value, false, b) { target ->
+                    if (target == null) listOf("$at: unresolved reference $ref")
+                    else check(target.node, schemaBase = target.base)
                 } ?: listOf("$at: cyclic reference $ref")
             }
+        }
+        rule[DYNAMIC_REF]?.let {
+            val ref = it.jsonPrimitive.content
+            out += follow(ref, value, false, b) { target ->
+                when {
+                    target == null -> listOf("$at: unresolved reference $ref")
+                    check(target.node, schemaBase = target.base).isEmpty() -> emptyList()
+                    else -> listOf("$at: does not match the dynamically referenced schema")
+                }
+            } ?: listOf("$at: cyclic reference $ref")
         }
         return out
     }
 
-    private fun declaredKeys(rule: JsonElement, value: JsonObject): Int {
-        val node = rule as? JsonObject ?: return 0
-        val target = (node[REF] as? JsonPrimitive)?.let { resolve(it.content) as? JsonObject } ?: node
-        val properties = target["properties"] as? JsonObject ?: return 0
-        return value.keys.count { it in properties }
+    private fun declaredKeys(rule: JsonElement, value: JsonObject, base: String): Int {
+        val start = rule as? JsonObject ?: return 0
+        return walk(start, 0) {
+            val keys = mutableSetOf<String>()
+            val seen = mutableListOf<JsonObject>()
+            var node: JsonObject? = start
+            var nodeBase = base
+            while (node != null && seen.size < MAX_DEPTH && seen.none { it === node }) {
+                seen.add(node)
+                (node["properties"] as? JsonObject)?.keys?.let { keys.addAll(it) }
+                val ref = (node[REF] as? JsonPrimitive)?.contentOrNull ?: break
+                val target = resolve(ref, index.baseFor(node, nodeBase)) ?: break
+                node = target.node as? JsonObject
+                nodeBase = target.base
+            }
+            value.keys.count { it in keys }
+        }
     }
 
-    private fun declaredInComposition(rule: JsonObject, key: String, value: JsonObject): Boolean {
-        if ("additionalProperties" in rule) return true
-        return listOf("allOf", "oneOf", "anyOf").any { keyword ->
-            (rule[keyword] as? JsonArray).orEmpty().any { branch ->
-                branch is JsonObject && branch.fields(key).isNotEmpty() && errors(branch, value).isEmpty()
+    private fun evaluatedKeys(rule: JsonObject, value: JsonObject, base: String): Set<String> = walk(rule, emptySet()) {
+        if ("additionalProperties" in rule) return@walk value.keys
+        val keys = mutableSetOf<String>()
+        (rule["properties"] as? JsonObject)?.keys?.let { keys.addAll(it) }
+        (rule["patternProperties"] as? JsonObject)?.keys?.forEach { pattern ->
+            value.keys.filterTo(keys) { Regex(pattern).containsMatchIn(it) }
+        }
+        (rule[REF] as? JsonPrimitive)?.contentOrNull?.let { ref ->
+            val target = resolve(ref, base) ?: return@let
+            val node = target.node as? JsonObject ?: return@let
+            keys.addAll(evaluatedKeys(node, value, target.base))
+        }
+        for (keyword in listOf("allOf", "anyOf", "oneOf")) {
+            for (branch in (rule[keyword] as? JsonArray).orEmpty()) {
+                if (branch is JsonObject && errors(branch, value, base = base).isEmpty()) {
+                    keys.addAll(evaluatedKeys(branch, value, base))
+                }
             }
         }
+        rule["if"]?.let { condition ->
+            val branch = rule[if (errors(condition, value, base = base).isEmpty()) "then" else "else"]
+            if (branch is JsonObject && errors(branch, value, base = base).isEmpty()) {
+                keys.addAll(evaluatedKeys(branch, value, base))
+            }
+        }
+        for ((key, schema) in (rule["dependentSchemas"] as? JsonObject).orEmpty()) {
+            if (key in value && schema is JsonObject && errors(schema, value, base = base).isEmpty()) {
+                keys.addAll(evaluatedKeys(schema, value, base))
+            }
+        }
+        keys
+    }
+
+    private fun evaluatedItems(rule: JsonObject, value: JsonArray, base: String): Set<Int> = walk(rule, emptySet()) {
+        val evaluated = mutableSetOf<Int>()
+        val items = rule["items"]
+        val prefix = when {
+            items is JsonArray -> items.size
+            rule["prefixItems"] is JsonArray -> (rule["prefixItems"] as JsonArray).size
+            else -> 0
+        }
+        if (items is JsonArray) {
+            value.indices.filterTo(evaluated) { it < prefix }
+            if ("additionalItems" in rule) evaluated.addAll(value.indices)
+        } else if (rule["prefixItems"] is JsonArray) {
+            value.indices.filterTo(evaluated) { it < prefix }
+            if (items != null) evaluated.addAll(value.indices)
+        } else if (items != null) {
+            evaluated.addAll(value.indices)
+        }
+        rule["contains"]?.let { constraint ->
+            value.forEachIndexed { i, item ->
+                if (errors(constraint, item, base = base).isEmpty()) evaluated.add(i)
+            }
+        }
+        (rule[REF] as? JsonPrimitive)?.contentOrNull?.let { ref ->
+            val resolved = resolve(ref, base) ?: return@let
+            val target = resolved.node as? JsonObject ?: return@let
+            evaluated.addAll(evaluatedItems(target, value, resolved.base))
+        }
+        evaluated
     }
 }
 

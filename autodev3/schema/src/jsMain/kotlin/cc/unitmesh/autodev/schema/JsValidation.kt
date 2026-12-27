@@ -7,21 +7,24 @@ import kotlinx.serialization.json.*
 private val declarations: dynamic = js("new WeakMap()")
 
 // BigInt and undefined have no JSON encoding. Restore them only on the JS boundary.
-private fun restoreTypes(schema: JsonObject, value: JsonElement, result: dynamic): dynamic {
-    when ((schema["type"] as? JsonPrimitive)?.content) {
+private fun restoreTypes(
+    schema: JsonObject, value: JsonElement, result: dynamic, refs: SchemaIndex,
+): dynamic {
+    val rule = refs.declaration(schema)
+    when ((rule["type"] as? JsonPrimitive)?.content) {
         "bigint" -> return js("BigInt")(value.jsonPrimitive.content)
         "undefined" -> return undefined
     }
     if (value is JsonObject) {
-        val fields = (schema["properties"] as? JsonObject).orEmpty()
+        val fields = (rule["properties"] as? JsonObject).orEmpty()
         for ((key, child) in value) {
-            val rule = fields[key] as? JsonObject ?: continue
-            result[key] = restoreTypes(rule, child, result[key])
+            val childRule = fields[key] as? JsonObject ?: continue
+            result[key] = restoreTypes(childRule, child, result[key], refs)
         }
-    } else if (value is JsonArray && schema["items"] is JsonObject) {
-        val items = schema.getValue("items").jsonObject
+    } else if (value is JsonArray && rule["items"] is JsonObject) {
+        val items = rule.getValue("items").jsonObject
         for ((index, item) in value.withIndex()) {
-            result[index] = restoreTypes(items, item, result[index])
+            result[index] = restoreTypes(items, item, result[index], refs)
         }
     }
     return result
@@ -42,7 +45,8 @@ fun jsValidateToolArguments(tool: dynamic, call: dynamic): dynamic {
     require(error.isNullOrEmpty()) { "Invalid arguments for tool \"$name\": $error" }
     val schema = snapshot(tool.parameters)
     val input = Json.parseToJsonElement(JSON.stringify(call.arguments)).jsonObject
-    val converted = validateWithPattern(name, schema, input) { pattern, text ->
+    val refs = SchemaIndex(schema)
+    val converted = validateWithPattern(name, schema, input, refs) { pattern, text ->
         // Fall back to a non-Unicode regexp for legacy ECMAScript patterns.
         val matcher = try {
             js("RegExp")(pattern, "u")
@@ -51,7 +55,7 @@ fun jsValidateToolArguments(tool: dynamic, call: dynamic): dynamic {
         }
         matcher.test(text) as Boolean
     }
-    return restoreTypes(schema, converted, JSON.parse<dynamic>(converted.toString()))
+    return restoreTypes(schema, converted, JSON.parse<dynamic>(converted.toString()), refs)
 }
 
 @JsExport
