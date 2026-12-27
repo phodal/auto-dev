@@ -145,7 +145,6 @@ export function checkContracts(
   runner.emit(toolCall());
   // @ts-expect-error The runner has no theme catalog.
   runner.getThemes();
-  // @ts-expect-error MCP registration is not part of this runner API.
   api.registerMcpServer("docs", { url: "https://mcp.test" });
   api.registerMarkdownTransformer((markdown, context) => context.isStreaming ? markdown : markdown.trim());
   api.registerToolRenderer((name, next) => name === "show" ? { renderShell: "self" } : next());

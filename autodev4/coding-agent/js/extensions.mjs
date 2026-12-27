@@ -2,7 +2,7 @@ import { loadExtensionModule } from "./extension-modules.mjs";
 
 import {
   JsExtensionLoader, jsCreateExtensionRuntime, jsLoadExtensionFromFactory,
-  jsCreateExtensionRunner, jsEmitProjectTrustEvent,
+  jsCreateExtensionRunner, jsEmitProjectTrustEvent, jsEmitSessionShutdownEvent,
 } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
 
 function activator(options) {
@@ -29,7 +29,7 @@ export class ExtensionRunner {
   }
 }
 
-export { jsEmitProjectTrustEvent as emitProjectTrustEvent };
+export { jsEmitProjectTrustEvent as emitProjectTrustEvent, jsEmitSessionShutdownEvent as emitSessionShutdownEvent };
 
 export async function loadExtensionFromFactory(factory, options = {}) {
   if (options != null && typeof options === "object" && options.runtime != null) {

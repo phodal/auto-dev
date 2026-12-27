@@ -28,10 +28,12 @@ fun jsCreateExtensionRunner(
     val binding = JsRunnerContext(runtime, cwd, sessionManager, modelRegistry, ::guard)
     val index = JsExtensionIndex(records, runtime, ::guard) { binding.eventContext().hasUI == true }
     val dispatch = JsExtensionDispatch(records, binding.eventContext(), ::guard, ::report)
+    val mcp = McpRegistrationEvents(runtime, dispatch)
     binding.uiHost.emit = { event -> dispatch.emit(event) }
     runtime.reportError = ::report
     state.trackCleanup {
         active = false
+        mcp.close()
         errors.clear()
         binding.release()
     }
@@ -57,6 +59,7 @@ fun jsCreateExtensionRunner(
             unsubscribe
         },
         "emitError" to ::report,
+        "reportUnhandledMcpServers" to mcp::reportUnhandled,
         "invalidate" to { message: dynamic -> state.invalidate(message as? String) },
         "dispose" to { state.invalidate() },
     )
@@ -66,6 +69,13 @@ fun jsCreateExtensionRunner(
         dispatch.hasHandlers(name)
     }
     return runner
+}
+
+@JsExport
+fun jsEmitSessionShutdownEvent(runner: dynamic, event: dynamic): Promise<Boolean> = startPromise {
+    if (runner.hasHandlers("session_shutdown") != true) return@startPromise false
+    resolve(runner.emit(event))
+    true
 }
 
 /** Query already-authorized handlers. The host decides how to apply or persist their response. */

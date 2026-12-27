@@ -97,23 +97,14 @@ function hostOptions(options) {
   const hostTools = Object.values(base.baseToolsOverride ?? (allowedToolNames?.length === 0
     ? {} : createAllToolDefinitions(cwd, options.toolOptions)));
   if (!options.noTools && base.baseToolsOverride == null) base.createSessionBash = createSessionBash;
-  return { selection, hostTools, config: { ...base, ...selection.config, hostTools } };
+  return { ...base, ...selection.config, hostTools, toolSelection: selection };
 }
 
 export function trustedLocalApi(promptPresentation, services = {}) {
   class AgentSession extends PortableSession {
     constructor(options) {
-      const { selection, hostTools, config } = hostOptions(options);
+      const config = hostOptions(options);
       super({ promptPresentation, readSkill: path => readFile(path, "utf8"), ...services, ...config });
-      this.toolSelection = selection;
-      selection.bind(this, hostTools, names => super.setActiveToolsByName(names));
-    }
-    setActiveToolsByName(names) {
-      return super.setActiveToolsByName(this.toolSelection.select(names));
-    }
-    _emitExtensionEvent(event) {
-      this.toolSelection?.beforeEvent(event);
-      return super._emitExtensionEvent(event);
     }
   }
 

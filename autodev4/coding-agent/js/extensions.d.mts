@@ -8,6 +8,7 @@ type Awaitable<T> = T | Promise<T>;
 
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 export type ToolExposure = "direct" | "model-only" | "codemode" | "deferred" | "hidden";
+export type McpExposure = "codemode" | "deferred" | "direct" | "hidden";
 export type InputSource = "interactive" | "rpc" | "extension";
 export type ModelSelectSource = "set" | "cycle" | "restore";
 export type CacheWarmingAction = "warm" | "skip" | "stop";
@@ -200,6 +201,39 @@ export interface ToolInfo {
   name: string; description?: string; parameters: object; exposure: ToolExposure;
   sourceInfo: SourceInfo; promptGuidelines?: string[];
 }
+
+/** Group of related tools, such as one MCP server namespace. */
+export interface ToolNamespace {
+  name: string; aliases?: readonly string[]; description?: string; instructions?: string;
+}
+export interface PendingNamespace { namespace: ToolNamespace; ready: Promise<void> }
+
+export interface McpOAuthConfig {
+  clientId?: string; clientSecret?: string; callbackPort?: number; callbackUrl?: string;
+  scope?: string; clientName?: string; clientRegistration?: "auto" | "dcr" | "cimd";
+  authServerMetadataUrl?: string;
+}
+interface McpServerFields {
+  description?: string; enabled?: boolean; timeout?: number; protocol?: "auto" | "2026-07-28";
+  exposure?: McpExposure; toolExposure?: Record<string, McpExposure>;
+}
+export interface McpStdioServerConfig extends McpServerFields {
+  type?: "stdio"; command: string; args?: string[]; env?: Record<string, string>; cwd?: string;
+}
+export interface McpHttpServerConfig extends McpServerFields {
+  type?: "http" | "streamable-http"; url: string; headers?: Record<string, string>;
+  oauth?: McpOAuthConfig; auth?: { provider: string };
+}
+/** Validated mcpServers entry. Exposure aliases are resolved before storage. */
+export type McpServerConfig = McpStdioServerConfig | McpHttpServerConfig;
+export interface RegisteredMcpServer { name: string; config: McpServerConfig; extensionPath: string }
+export interface McpServerRegistry {
+  register(server: RegisteredMcpServer): void;
+  unregister(name: string, extensionPath: string): void;
+  get(name: string): RegisteredMcpServer | undefined;
+  list(): RegisteredMcpServer[];
+  setChangeListener(listener: (() => void) | undefined): void;
+}
 export interface SlashCommandInfo {
   name: string; description?: string; source: "extension" | "prompt" | "skill"; sourceInfo: SourceInfo;
 }
@@ -305,6 +339,8 @@ export interface SessionCompactFailedEvent {
   errorMessage?: string; aborted: boolean; willRetry: boolean; fromExtension: boolean;
 }
 export interface SessionShutdownEvent { type: "session_shutdown"; reason: "quit" | "reload" | "new" | "resume" | "fork"; targetSessionFile?: string }
+/** Snapshot after a later register or unregister. Load-time servers are read on session_start. */
+export interface McpServersChangeEvent { type: "mcp_servers_change"; servers: RegisteredMcpServer[] }
 export interface TreePreparation {
   targetId: string; oldLeafId: string | null; commonAncestorId: string | null; entriesToSummarize: SessionEntry[];
   userWantsSummary: boolean; customInstructions?: string; replaceInstructions: boolean; label?: string;
@@ -399,6 +435,7 @@ export interface Subscribe {
   (event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): () => void;
   (event: "session_compact_failed", handler: ExtensionHandler<SessionCompactFailedEvent>): () => void;
   (event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
+  (event: "mcp_servers_change", handler: ExtensionHandler<McpServersChangeEvent>): () => void;
   (event: "session_before_tree", handler: ExtensionHandler<SessionBeforeTreeEvent, SessionBeforeTreeResult>): () => void;
   (event: "session_tree", handler: ExtensionHandler<SessionTreeEvent>): () => void;
   (event: "context", handler: ExtensionHandler<ContextEvent, ContextEventResult>): () => void;
@@ -458,8 +495,13 @@ export interface ExtensionAPI {
   setSessionName(name: string): void; getSessionName(): string | undefined;
   setLabel(entryId: string, label: string | undefined): void;
   getActiveTools(): string[]; getAllTools(): ToolInfo[]; getSettings(): JsonObject;
+  registerPendingNamespace(namespace: ToolNamespace, ready: Promise<unknown>): void;
+  getPendingNamespaces(): PendingNamespace[];
   setActiveTools(toolNames: string[]): void; getCommands(): SlashCommandInfo[];
   setModel(model: Model): Promise<boolean>; getThinkingLevel(): ThinkingLevel; setThinkingLevel(level: ThinkingLevel): void;
+  registerMcpServer(name: string, config: McpServerConfig): void;
+  unregisterMcpServer(name: string): void;
+  getMcpServers(): RegisteredMcpServer[];
 }
 
 export type ExtensionFactory = (pi: ExtensionAPI) => Awaitable<void>;
@@ -518,6 +560,8 @@ export interface ExtensionRuntime {
   unregisterProvider: (name: string) => void;
   registerVirtualModel: (definition: ExtensionVirtualModel, extensionPath?: string) => void;
   unregisterVirtualModel: (provider: string, id: string) => void;
+  mcpServers: McpServerRegistry;
+  pendingNamespaces: Map<string, PendingNamespace>;
 }
 
 export interface LoadExtensionsResult {
@@ -656,7 +700,7 @@ export interface BoundaryDispatchResult {
 }
 
 type RunnerEmitEvent =
-  | SessionStartEvent | SessionInfoChangedEvent | SessionBeforeSwitchEvent | SessionBeforeForkEvent
+  | SessionStartEvent | McpServersChangeEvent | SessionInfoChangedEvent | SessionBeforeSwitchEvent | SessionBeforeForkEvent
   | SessionBeforeCompactEvent | SessionCompactEvent | SessionCompactFailedEvent | SessionShutdownEvent
   | SessionBeforeTreeEvent | SessionTreeEvent | AfterProviderResponseEvent | ProviderStreamEvent
   | AgentStartEvent | AgentEndEvent | AgentSettledEvent | TurnStartEvent
@@ -724,10 +768,14 @@ export declare class ExtensionRunner {
     buildContext: (entries: unknown[]) => BoundaryContext | Promise<BoundaryContext>,
   ): Promise<BoundaryDispatchResult>;
   shutdown(): void;
+  reportUnhandledMcpServers(): void;
   invalidate(message?: string): void;
   dispose(): void;
 }
 
+export declare function emitSessionShutdownEvent(
+  runner: Pick<ExtensionRunner, "hasHandlers" | "emit">, event: SessionShutdownEvent,
+): Promise<boolean>;
 export declare function emitProjectTrustEvent(
   extensionsResult: LoadExtensionsResult, event: ProjectTrustEvent, ctx: ProjectTrustContext,
 ): Promise<{ result?: ProjectTrustEventResult; errors: ExtensionError[] }>;

@@ -167,6 +167,7 @@ internal class ExtensionRuntimeState {
         exported.trackEventBusSubscription = { unsubscribe: () -> Unit ->
             track(unsubscribe)
         }
+        installMcpRuntime(exported)
         runtimeIndex.set(exported, this)
     }
 
@@ -488,6 +489,7 @@ internal class ExtensionLoad(
     )
 
     init {
+        installMcpApi(api, shared, extension.path, ::assertActive, { cleanup -> api.onDispose(cleanup) }, ::applyRuntimeChange)
         for (name in listOf(
             "sendMessage", "sendUserMessage", "appendEntry", "appendUsage", "setSessionName", "getSessionName",
             "setLabel", "getActiveTools", "getAllTools", "getSettings", "setActiveTools", "getCommands",
@@ -684,12 +686,16 @@ class JsExtensionLoader(private val options: dynamic) {
             if (borrowed) runtime.assertActive()
             if (options.resourceLoader?.reload != null) resolve(options.resourceLoader.reload())
             if (!alive(token)) return@startPromise undefined
+            val paths = if (jsTypeOf(options.discoverPaths) == "function") {
+                resolve(options.discoverPaths())
+            } else options.paths
+            if (!alive(token)) return@startPromise undefined
             retire()
             if (!alive(token)) return@startPromise undefined
             if (borrowed) runtime.assertActive() else runtime = ExtensionRuntimeState()
             extensions = mutableListOf()
             errors = mutableListOf()
-            loadAll(token)
+            loadAll(token, paths)
             if (!alive(token)) retire()
             undefined
         } finally {
@@ -716,8 +722,8 @@ class JsExtensionLoader(private val options: dynamic) {
         extensions.clear()
     }
 
-    private suspend fun loadAll(token: Int) {
-        for (path in items(options.paths)) {
+    private suspend fun loadAll(token: Int, paths: dynamic) {
+        for (path in items(paths)) {
             if (!alive(token)) return
             loadPath(path as String, token)
         }

@@ -10,10 +10,10 @@ const model = { provider: "local", id: "demo", api: "test", contextWindow: 4096 
 const workspace = fileURLToPath(new URL("../../build/", import.meta.url));
 const apiKeys = [
   "appendEntry", "appendUsage", "events", "getActiveTools", "getAllTools", "getCommands", "getFlag",
-  "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
-  "registerFlag", "registerMarkdownTransformer", "registerMessageRenderer", "registerProvider", "registerShortcut",
+  "getMcpServers", "getPendingNamespaces", "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
+  "registerFlag", "registerMarkdownTransformer", "registerMcpServer", "registerMessageRenderer", "registerPendingNamespace", "registerProvider", "registerShortcut",
   "registerTool", "registerToolRenderer", "registerVirtualModel", "sendMessage", "sendUserMessage", "setActiveTools", "setFlag",
-  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterProvider", "unregisterVirtualModel",
+  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterMcpServer", "unregisterProvider", "unregisterVirtualModel",
 ];
 const contextKeys = [
   "abort", "cwd", "getContextUsage", "getSystemPrompt", "getSystemPromptOptions", "hasPendingMessages",
@@ -68,6 +68,7 @@ test("inline factories expose the declared API, loader snapshot and bound sessio
   const snapshot = loader.getExtensions();
   assert.deepEqual(Object.keys(snapshot).sort(), ["errors", "extensions", "runtime", "warnings"]);
   assert.deepEqual(snapshot.warnings, []);
+  assert.deepEqual(snapshot.errors, []);
   assert.equal(snapshot.extensions[0].path, "<inline:1>");
   assert.equal(snapshot.extensions[0].tools instanceof Map, true);
   assert.equal(snapshot.runtime.pendingProviderRegistrations[0].name, "local");

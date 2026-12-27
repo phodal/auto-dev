@@ -75,7 +75,8 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
     }
 
     fun message(raw: dynamic): Message {
-        val value = remember(Message(asObject(raw)), raw)
+        // Projecting a branch recreates Message wrappers but preserves unedited field objects.
+        val value = Message(remember(asObject(raw), raw))
         // ToolCall wrappers are recreated when reading Message.calls. The block itself is stable.
         if (value.role == "assistant") (value.content as? JsonArray)?.forEachIndexed { index, block ->
             if (block is JsonObject && block.string("type") == "toolCall") rememberCall(block, raw.content[index])
@@ -86,7 +87,7 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
     private fun exportCall(call: ToolCall): dynamic = original(call.fields, call.fields)
     internal fun toolResult(value: ToolResult): dynamic = original(value, value.fields)
     fun messages(raw: dynamic): List<Message> = mapJs(raw, ::message)
-    fun export(value: Message): dynamic = original(value, value.fields)
+    fun export(value: Message): dynamic = original(value.fields, value.fields)
     fun exports(list: List<Message>): dynamic = list.map { export(it) }.toTypedArray()
     fun model(raw: dynamic): Model = if (raw == null) Model("unknown", "unknown", "unknown")
         else remember(Model(asObject(raw)), raw)

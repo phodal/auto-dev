@@ -209,11 +209,15 @@ class JsAgentSession(private val options: dynamic) {
         releaseRetry = session.subscribeRetry { event ->
             routing.onRetry(event)
             val raw = retryEvent(event)
+            if (event is RetryEvent.Finished) agent.state.messages = agent.values.exports(session.state.messages)
             if (raw != null) emit(raw)
+            // The start event observes the failed attempt. The wait observes the edited branch.
+            if (event is RetryEvent.Scheduled) agent.state.messages = agent.values.exports(session.state.messages)
         }
         releaseCompaction = session.subscribeCompaction {
             routing.onCompaction(it)
             compacting = it is CompactionEvent.Start
+            agent.state.messages = agent.values.exports(session.state.messages)
             if (it is CompactionEvent.End) compactionFinished(it)
             if (it is CompactionEvent.End && it.reason == CompactionReason.MANUAL) manualEnd = it
             else emit(compactionEvent(it))
@@ -242,6 +246,9 @@ class JsAgentSession(private val options: dynamic) {
         if (runner != null) {
             if (event.type == "message_end" && runner.emitMessageEnd != null) return@startPromise resolve(runner.emitMessageEnd(event))
             else if (runner.emit != null) resolve(runner.emit(event))
+            if (event.type == "session_start" && runner.reportUnhandledMcpServers != null) {
+                runner.reportUnhandledMcpServers()
+            }
         }
         undefined
     }
@@ -441,6 +448,7 @@ class JsAgentSession(private val options: dynamic) {
         val previousRunner = _extensionRunner
         val previousRuntime = previousLoaded?.runtime
         val previousErrors = registrationErrors.toList()
+        val previousDefaults = tools.defaults()
         try {
             // A previous failed reload already shut down and retired this generation.
             if (!extensionsRetired) {
@@ -472,15 +480,12 @@ class JsAgentSession(private val options: dynamic) {
             }
             installed = true
             extensionsRetired = false
-            refreshTools()
+            install { tools.reload(previousDefaults) }
             val event = json("type" to "session_start", "reason" to "reload")
             if (extensionsBound) {
                 if (reloadOptions?.beforeSessionStart != null) resolve(reloadOptions.beforeSessionStart())
                 check(!disposed) { "Session has been disposed" }
                 resolve(_emitExtensionEvent(event))
-            } else {
-                // Trusted tool defaults still track settings when no extension host has bound.
-                (this@JsAgentSession.asDynamic().toolSelection as? JsTrustedToolSelection)?.beforeEvent(event)
             }
             undefined
         } finally {
@@ -533,7 +538,10 @@ class JsAgentSession(private val options: dynamic) {
         navigation = owner
         return startPromise {
             try {
-                navigate(session, targetId, params) { navigation = null }
+                navigate(session, targetId, params) {
+                    navigation = null
+                    install { tools.restoreBranch() }
+                }
             } finally {
                 if (navigation === owner) navigation = null
             }
@@ -874,6 +882,8 @@ class JsAgentSession(private val options: dynamic) {
         if (response?.systemPromptOptions != null) promptOptions = response.systemPromptOptions
         val requested = toolNames(promptOptions.selectedTools)
         if (requested != null && requested != previous) setActiveToolsByName(requested.toTypedArray())
+        else install { tools.prepare() }
+        tools.clearPending()
         promptOptions.selectedTools = getActiveToolNames()
         promptOptions.hiddenTools = tools.hidden.toTypedArray()
         promptOptions.model = promptModel(model)

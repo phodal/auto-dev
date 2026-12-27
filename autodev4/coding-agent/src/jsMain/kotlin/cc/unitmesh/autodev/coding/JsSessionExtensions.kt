@@ -2,8 +2,6 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
-import cc.unitmesh.autodev.coding.tools.Exposure
-import cc.unitmesh.autodev.coding.tools.ToolAccess
 import cc.unitmesh.autodev.coding.tools.ToolSelectionPlan
 import kotlin.js.json
 
@@ -12,14 +10,12 @@ import kotlin.js.json
 @JsExport
 class JsTrustedToolSelection(options: dynamic) {
     private val settings = options.settingsManager
-    private fun defaults() = if (settings?.getDefaultTools == null) null else toolNames(settings.getDefaultTools())
-    private var previousDefaults = defaults()
-    private var previousActive = emptyList<String>()
+    internal fun defaults() = if (settings?.getDefaultTools == null) null else toolNames(settings.getDefaultTools())
     private val baseOverride = options.baseToolsOverride
     private val initial = toolNames(options.initialActiveToolNames) ?: toolNames(options.defaultToolNames)
         ?: if (baseOverride != null && options.noTools == null && options.allowedToolNames == null && options.tools == null)
             toolNames(js("Object").keys(baseOverride)) else null
-    private val plan = ToolSelectionPlan(
+    internal val plan = ToolSelectionPlan(
         toolNames(options.tools), options.noTools as? String, toolNames(options.allowedToolNames),
         toolNames(options.excludeTools).orEmpty() + toolNames(options.excludedToolNames).orEmpty(),
         initial, options.usesDefaultTools as? Boolean, toolNames(options.defaultToolModifiers).orEmpty()
@@ -27,62 +23,8 @@ class JsTrustedToolSelection(options: dynamic) {
     val config: dynamic = json(
         "allowedToolNames" to plan.allowed?.toTypedArray(),
         "excludedToolNames" to plan.excluded.toTypedArray(),
-        "initialActiveToolNames" to plan.startup(previousDefaults).toTypedArray()
+        "initialActiveToolNames" to plan.startup(defaults()).toTypedArray()
     )
-    private lateinit var session: JsAgentSession
-    private lateinit var install: (Array<String>) -> Unit
-    private var baseNames = emptySet<String>()
-
-    private fun catalog() = session.getAllTools().map {
-        ToolAccess(it.name, Exposure.parse(it.exposure as? String), it.defaultActive != false)
-    }
-
-    private fun active() = session.getActiveToolNames().toList()
-    private fun apply(tools: List<ToolAccess>, names: List<String>) {
-        val current = active()
-        val selected = plan.select(tools, current, names)
-        if (selected != current) install(selected.toTypedArray())
-    }
-
-    fun bind(session: JsAgentSession, base: Array<dynamic>, install: (Array<String>) -> Unit) {
-        this.session = session
-        this.install = install
-        baseNames = base.map { it.name as String }.toSet()
-        val tools = catalog()
-        val restored = plan.restore(session.sessionManager.current().getBranch(), tools.filter { it.name !in baseNames })
-        apply(tools, restored ?: plan.refresh(active(), tools, emptyList()))
-    }
-
-    fun select(names: Array<String>): Array<String> = plan.select(catalog(), active(), names.toList()).toTypedArray()
-
-    internal fun refresh() {
-        val previous = catalog().filter { it.activateOnRegistration }.map { it.name }.toSet()
-        session.refreshTools()
-        val tools = catalog()
-        val added = tools.filter { it.activateOnRegistration && it.name !in previous }.map { it.name }
-        apply(tools, plan.refresh(active(), tools, added))
-    }
-
-    // Selection must be final before extension handlers observe a new branch or reloaded settings.
-    fun beforeEvent(event: dynamic) {
-        when (event.type) {
-            "session_shutdown" -> if (event.reason == "reload") {
-                previousDefaults = defaults()
-                previousActive = active()
-            }
-            "session_start" -> if (event.reason == "reload") {
-                val tools = catalog()
-                val additions = tools.filter { it.name !in baseNames && it.activateOnRegistration }.map { it.name }
-                apply(tools, plan.refresh(plan.reload(previousActive, previousDefaults, defaults()), tools, additions))
-            }
-            "session_tree" -> {
-                val tools = catalog()
-                plan.restore(
-                    session.sessionManager.current().getBranch(), tools.filter { it.name !in baseNames }, navigating = true
-                )?.let { apply(tools, it) }
-            }
-        }
-    }
 }
 
 /** Bind already-loaded host callbacks. Never evaluate plugin source in the shared runtime. */
@@ -103,6 +45,7 @@ internal class JsSessionExtensions(
     private fun invalidate() {
         if (!valid) return
         valid = false
+        mcp.close()
         errors.clear()
         if (session.extensionModels === models.local) session.extensionModels = null
         // Host registrations stay until the loader retires this generation.
@@ -120,6 +63,7 @@ internal class JsSessionExtensions(
     private val commands = JsExtensionCommands(extensions, ::guard)
     private val context = guardedContext(json("modelRegistry" to models.view), ::guard, sessionContext(session, ::guard))
     private val dispatch = JsExtensionDispatch(extensions, context, ::guard, ::reportError)
+    private val mcp = McpRegistrationEvents(runtime, dispatch)
 
     private fun send(event: String, action: () -> dynamic) {
         guard()
@@ -154,8 +98,7 @@ internal class JsSessionExtensions(
         runtime.setActiveTools = { names: Array<String> -> guard(); session.setActiveToolsByName(names) }
         runtime.refreshTools = {
             guard()
-            val selection = session.asDynamic().toolSelection as? JsTrustedToolSelection
-            if (selection == null) session.refreshTools() else selection.refresh()
+            session.refreshTools()
         }
         runtime.getSessionName = { guard(); session.sessionManager.getSessionName() }
         runtime.setSessionName = { name: String -> guard(); session.setSessionName(name) }
@@ -246,6 +189,7 @@ internal class JsSessionExtensions(
             unsubscribe
         },
         "emitError" to ::reportError,
+        "reportUnhandledMcpServers" to mcp::reportUnhandled,
         "hasHandlers" to { name: String -> dispatch.hasHandlers(name) },
         "emit" to dispatch::emitCompat, "emitMessageEnd" to dispatch::messageEnd, "emitToolCall" to dispatch::emitToolCall,
         "emitUserBash" to ::userBash, "emitToolResult" to dispatch::emitToolResult, "emitBoundary" to dispatch::boundary,

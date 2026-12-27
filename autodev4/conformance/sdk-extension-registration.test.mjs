@@ -17,10 +17,10 @@ if (typeof JsExtensionLoader !== "function" || typeof jsLoadExtensionFromFactory
 const workspace = fileURLToPath(new URL("../../build/", import.meta.url));
 const declaredApiKeys = [
   "appendEntry", "appendUsage", "events", "getActiveTools", "getAllTools", "getCommands", "getFlag",
-  "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
-  "registerFlag", "registerMarkdownTransformer", "registerMessageRenderer", "registerProvider", "registerShortcut",
+  "getMcpServers", "getPendingNamespaces", "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
+  "registerFlag", "registerMarkdownTransformer", "registerMcpServer", "registerMessageRenderer", "registerPendingNamespace", "registerProvider", "registerShortcut",
   "registerTool", "registerToolRenderer", "registerVirtualModel", "sendMessage", "sendUserMessage", "setActiveTools", "setFlag",
-  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterProvider", "unregisterVirtualModel",
+  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterMcpServer", "unregisterProvider", "unregisterVirtualModel",
 ];
 
 async function fixture(t) {

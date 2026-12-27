@@ -259,7 +259,6 @@ export function checkContracts(pi: ExtensionAPI, model: Model, flag: string) {
   // @ts-expect-error The SDK API has no shell helper.
   pi.exec("ls", []);
   pi.registerShortcut("ctrl+k", { handler() {} });
-  // @ts-expect-error MCP registration is not part of this loader.
   pi.registerMcpServer("docs", { url: "https://mcp.test" });
   // @ts-expect-error Theme discovery is not part of this loader.
   createExtensionResourceLoader().then(loader => loader.getThemes());
