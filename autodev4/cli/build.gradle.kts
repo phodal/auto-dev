@@ -19,6 +19,15 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
+tasks.processResources {
+    val release = project.version.toString()
+    inputs.property("version", release)
+    filteringCharset = "UTF-8"
+    filesMatching("autodev3-cli.properties") {
+        filter { line: String -> line.replace("@AUTODEV_VERSION@", release) }
+    }
+}
+
 application {
     applicationName = "autodev3"
     mainClass.set("cc.unitmesh.autodev.cli.CliKt")

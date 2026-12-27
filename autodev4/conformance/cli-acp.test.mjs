@@ -112,6 +112,9 @@ test("CLI to ACP to read-only CLI resumes the same branch without inheriting app
     .connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout))).agent;
   const init = await agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
   assert.equal(init.agentCapabilities.loadSession, true);
+  assert.equal(init.agentInfo.name, "autodev3");
+  assert.equal(init.agentInfo.title, "AutoDev 4");
+  assert.match(init.agentInfo.version, /^4\./);
   await agent.request("session/load", { sessionId, cwd: root, mcpServers: [] });
   assert.equal(requests.length, 2);
   assert.equal(approvals.length, 0);

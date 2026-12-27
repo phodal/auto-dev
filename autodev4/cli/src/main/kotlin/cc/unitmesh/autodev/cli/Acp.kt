@@ -124,7 +124,7 @@ private class AcpHost(
                 loadSession = true,
                 sessionCapabilities = SessionCapabilities(close = SessionCloseCapabilities())
             ),
-            implementation = Implementation("autodev3", "3.0.0-SNAPSHOT", "AutoDev 3")
+            implementation = Implementation("autodev3", label("version"), "AutoDev 4")
         )
     }
 
