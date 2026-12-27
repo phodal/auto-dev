@@ -138,7 +138,8 @@ internal class JsCredentialSession(store: dynamic) {
     suspend fun read(providerId: String, signal: dynamic): dynamic {
         credAbort(signal)
         val overlay = overrides.get(providerId)
-        if (overlay != null) return json("type" to "api_key", "key" to overlay)
+        // Empty runtime keys are stored but unused, matching RuntimeCredentials.read.
+        if (!overlay.isNullOrEmpty()) return json("type" to "api_key", "key" to overlay)
         if (!enabled) return undefined
         try {
             return credCopy(credAwait(store.read(providerId, json("signal" to signal))))

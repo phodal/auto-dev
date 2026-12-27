@@ -17,6 +17,20 @@ private fun missing(options: dynamic, name: String): Boolean {
     return value == null || jsTypeOf(value) == "undefined"
 }
 
+/** Live, read-only model queries are separate from the published session snapshot. */
+@JsExport
+class JsRuntimeModels internal constructor(private val runtime: JsModelRuntime) {
+    fun getAvailable(provider: dynamic, options: dynamic): Promise<dynamic> =
+        startPromise { runtime.listAvailable(provider as? String, options, chatOnly = true) }
+
+    fun getAvailableOfType(type: String, provider: dynamic, options: dynamic): Promise<dynamic> = startPromise {
+        runtime.listAvailable(provider as? String, options).filter { operationType(it) == type }.toTypedArray()
+    }
+
+    fun getAllAvailable(provider: dynamic, options: dynamic): Promise<dynamic> =
+        startPromise { runtime.listAvailable(provider as? String, options) }
+}
+
 /** Offline model runtime. Env credentials and network discovery stay disabled. */
 @JsExport
 class JsModelRuntime(options: dynamic) {
@@ -51,9 +65,8 @@ class JsModelRuntime(options: dynamic) {
     private val stored = linkedMapOf<String, String>()
     private val auth = linkedMapOf<String, dynamic>()
     private val approved = linkedMapOf<String, MutableSet<String>>()
-    private var availabilityError: String? = null
-    private var availabilitySeq = 0
-    private val providerSeq = mutableMapOf<String, Int>()
+    private val availability = AvailabilityPassGate()
+    val models = JsRuntimeModels(this)
     private var registrationEpoch = 0
     private val registrationOptions = json("allowNetwork" to false)
     private var registrationQueued = false
@@ -286,9 +299,8 @@ class JsModelRuntime(options: dynamic) {
     }
 
     private fun invalidateProvider(id: String) {
-        ++availabilitySeq
+        availability.invalidate(id)
         sync.invalidateRefresh(id)
-        providerSeq.remove(id)
         configured.remove(id)
         auth.remove(id)
         approved.remove(id)
@@ -313,18 +325,20 @@ class JsModelRuntime(options: dynamic) {
         val signal = combine(options?.signal)
         throwIfAborted(signal)
         val wanted = provider as? String
-        try {
-            if (wanted != null) refreshProviderAvailability(wanted, signal)
-            else refreshAllAvailability(signal)
-            availabilityError = null
-        } catch (error: Throwable) {
-            if (signal?.aborted != true) availabilityError = error.message ?: error.toString()
-            throw error
-        } catch (error: dynamic) {
-            if (signal?.aborted != true) availabilityError = js("String")(error) as String
-            credThrow(error)
+        if (wanted == null) {
+            refreshAllAvailability(signal)
+            return@startPromise getAvailableSnapshot()
         }
-        getAvailableSnapshot().filter { wanted == null || it.provider == wanted }.toTypedArray()
+        val query = availability.beginQuery()
+        try {
+            val result = resolve(models.getAvailable(wanted, options))
+            throwIfAborted(signal)
+            availability.acceptSuccess(query)
+            result
+        } catch (error: dynamic) {
+            availability.acceptFailure(query, signal?.aborted == true, availabilityErrorText(error))
+            throw error
+        }
     }
 
     fun getModelsOfType(type: String, provider: dynamic = undefined): Array<dynamic> {
@@ -346,12 +360,12 @@ class JsModelRuntime(options: dynamic) {
     }
 
     fun getAvailableOfType(type: String, provider: dynamic = undefined, options: dynamic = undefined): Promise<dynamic> =
-        startPromise { listAvailable(provider as? String, options).filter { operationType(it) == type }.toTypedArray() }
+        models.getAvailableOfType(type, provider, options)
 
     fun getAllAvailable(provider: dynamic = undefined, options: dynamic = undefined): Promise<dynamic> =
-        startPromise { listAvailable(provider as? String, options) }
+        models.getAllAvailable(provider, options)
 
-    private suspend fun listAvailable(wanted: String?, options: dynamic): Array<dynamic> {
+    internal suspend fun listAvailable(wanted: String?, options: dynamic, chatOnly: Boolean = false): Array<dynamic> {
         ensureOpen()
         resolve(ready)
         val signal = combine(options?.signal)
@@ -365,6 +379,12 @@ class JsModelRuntime(options: dynamic) {
                 continue
             }
             val credential = credentials.read(id, signal)
+            if (chatOnly) {
+                val checked = inspect(id, signal, credential)
+                throwIfAborted(signal)
+                if (checked != null && providers[id] === record) result.addAll(checked.models.map(::copyModel))
+                continue
+            }
             val status = record.check(signal, credential)
             throwIfAborted(signal)
             if (status == null || providers[id] !== record) continue
@@ -548,7 +568,7 @@ class JsModelRuntime(options: dynamic) {
         val errors = mutableListOf<String>()
         catalogError?.let(errors::add)
         for ((providerId, error) in compositionErrors) errors.add("Provider \"$providerId\": $error")
-        availabilityError?.let { errors.add("Availability refresh: $it") }
+        availability.error?.let { errors.add("Availability refresh: $it") }
         return if (errors.isEmpty()) undefined else errors.joinToString("\n\n")
     }
 
@@ -601,59 +621,95 @@ class JsModelRuntime(options: dynamic) {
         }
 
     private suspend fun refreshAllAvailability(signal: dynamic) {
-        val seq = ++availabilitySeq
-        providerSeq.clear()
-        rememberStored(signal)
-        val nextConfigured = linkedSetOf<String>()
-        val nextAuth = linkedMapOf<String, dynamic>()
-        val nextAvailable = mutableListOf<dynamic>()
-        for (id in providerIds()) {
-            credAbort(signal)
-            val checked = inspect(id, signal, credentials.read(id, signal))
-            if (checked != null) {
-                nextConfigured.add(id)
-                nextAuth[id] = checked.auth
-                nextAvailable.addAll(checked.models)
+        val pass = availability.beginFull()
+        try {
+            val nextStored = listedStored(signal)
+            val nextConfigured = linkedSetOf<String>()
+            val nextAuth = linkedMapOf<String, dynamic>()
+            val nextAvailable = mutableListOf<dynamic>()
+            for (id in providerIds()) {
+                credAbort(signal)
+                val checked = inspect(id, signal, credentials.read(id, signal))
+                if (checked != null) {
+                    nextConfigured.add(id)
+                    nextAuth[id] = checked.auth
+                    nextAvailable.addAll(checked.models)
+                }
             }
+            credAbort(signal)
+            // A newer pass owns the snapshot. Drop this result instead of writing it back.
+            if (!availability.canCommitFull(pass)) return
+            stored.clear()
+            stored.putAll(nextStored)
+            configured.clear()
+            configured.addAll(nextConfigured)
+            auth.clear()
+            auth.putAll(nextAuth)
+            approved.clear()
+            for (id in providerIds()) approved[id] = linkedSetOf()
+            for (model in nextAvailable) {
+                val provider = model.provider as String
+                approved.getOrPut(provider) { linkedSetOf() }.add(model.id as String)
+            }
+            available = nextAvailable.toTypedArray()
+            availability.acceptSuccess(pass.errorSeq)
+        } catch (error: Throwable) {
+            availability.acceptFailure(pass.errorSeq, signal?.aborted == true, availabilityErrorText(error))
+            throw error
+        } catch (error: dynamic) {
+            availability.acceptFailure(pass.errorSeq, signal?.aborted == true, availabilityErrorText(error))
+            credThrow(error)
         }
-        if (seq != availabilitySeq) return
-        configured.clear()
-        configured.addAll(nextConfigured)
-        auth.clear()
-        auth.putAll(nextAuth)
-        approved.clear()
-        for (id in providerIds()) approved[id] = linkedSetOf()
-        for (model in nextAvailable) {
-            val provider = model.provider as String
-            approved.getOrPut(provider) { linkedSetOf() }.add(model.id as String)
-        }
-        available = nextAvailable.toTypedArray()
-        availabilityError = null
     }
 
     private suspend fun refreshProviderAvailability(providerId: String, signal: dynamic) {
-        val seq = ++availabilitySeq
-        providerSeq[providerId] = seq
-        val credential = credentials.read(providerId, signal)
-        val checked = inspect(providerId, signal, credential)
-        credAbort(signal)
-        if (providerSeq[providerId] != seq) return
-        if (checked != null) {
-            configured.add(providerId)
-            auth[providerId] = checked.auth
-        } else {
-            configured.remove(providerId)
-            auth.remove(providerId)
+        // Invalidate any full availability pass that started before this credential change.
+        val pass = availability.beginScoped(providerId)
+        try {
+            val credential = credentials.read(providerId, signal)
+            val checked = inspect(providerId, signal, credential)
+            credAbort(signal)
+            if (!availability.canCommitScoped(pass)) return
+            if (checked != null) {
+                configured.add(providerId)
+                auth[providerId] = checked.auth
+            } else {
+                configured.remove(providerId)
+                auth.remove(providerId)
+            }
+            if (credPresent(credential)) stored[providerId] = credential.type as String
+            else if (credentials.hasRuntimeApiKey(providerId)) stored[providerId] = "api_key"
+            else stored.remove(providerId)
+            val others = available.filter { it.provider != providerId }
+            val next = mutableListOf<dynamic>()
+            next.addAll(others)
+            if (checked != null) next.addAll(checked.models)
+            approved[providerId] = checked?.models?.map { it.id as String }?.toMutableSet() ?: linkedSetOf()
+            available = filteredAvailable(next.toTypedArray())
+            availability.acceptSuccess(pass.errorSeq)
+        } catch (error: Throwable) {
+            availability.acceptScopedFailure(pass, signal?.aborted == true, availabilityErrorText(error))
+            throw error
+        } catch (error: dynamic) {
+            availability.acceptScopedFailure(pass, signal?.aborted == true, availabilityErrorText(error))
+            credThrow(error)
         }
-        if (credPresent(credential)) stored[providerId] = credential.type as String
-        else if (credentials.hasRuntimeApiKey(providerId)) stored[providerId] = "api_key"
-        else stored.remove(providerId)
-        val others = available.filter { it.provider != providerId }
-        val next = mutableListOf<dynamic>()
-        next.addAll(others)
-        if (checked != null) next.addAll(checked.models)
-        approved[providerId] = checked?.models?.map { it.id as String }?.toMutableSet() ?: linkedSetOf()
-        available = filteredAvailable(next.toTypedArray())
+    }
+
+    private suspend fun listedStored(signal: dynamic): Map<String, String> {
+        val next = linkedMapOf<String, String>()
+        if (!credentials.enabled) return next
+        val listed = credentials.list(signal)
+        for (entry in listed) {
+            val id = entry?.providerId as? String ?: continue
+            next[id] = entry.type as? String ?: continue
+        }
+        return next
+    }
+
+    private fun availabilityErrorText(error: dynamic): String {
+        val message = error?.message
+        return if (message is String && message != "") message else js("String")(error) as String
     }
 
     private suspend fun inspect(providerId: String, signal: dynamic, credential: dynamic): Availability? {
@@ -1101,7 +1157,7 @@ class JsModelRuntime(options: dynamic) {
         val previousConfigured = configured.toSet()
         val previousAuth = auth.toMap()
         val previousApproved = approved.mapValues { (_, ids) -> ids.toMutableSet() }
-        val previousProviderSeq = providerSeq.toMap()
+        val previousProviderSeq = availability.providerGenerations()
         fun applyLayers(base: dynamic, overlay: dynamic) {
             if (base == null) natives.remove(id) else natives[id] = base
             if (overlay == null) configs.remove(id) else configs[id] = overlay
@@ -1130,8 +1186,7 @@ class JsModelRuntime(options: dynamic) {
                 auth.putAll(previousAuth)
                 approved.clear()
                 approved.putAll(previousApproved)
-                providerSeq.clear()
-                providerSeq.putAll(previousProviderSeq)
+                availability.restoreProviderGenerations(previousProviderSeq)
             }
         }
         if (committed) refreshAfterRegistration()
