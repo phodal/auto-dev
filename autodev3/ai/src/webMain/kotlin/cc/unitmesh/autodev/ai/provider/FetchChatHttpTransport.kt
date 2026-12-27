@@ -12,8 +12,12 @@ import kotlin.coroutines.resumeWithException
 import kotlin.js.*
 
 /** Streaming Fetch transport for browsers and Node.js 22+. */
-class FetchChatHttpTransport internal constructor(private val client: FetchClient) : ChatHttpTransport {
+class FetchChatHttpTransport internal constructor(
+    private val client: FetchClient,
+    private val onStatus: ((Int, String) -> Unit)? = null,
+) : ChatHttpTransport {
     constructor() : this(globalClient())
+    constructor(onStatus: (Int, String) -> Unit) : this(globalClient(), onStatus)
 
     override suspend fun post(request: ChatHttpRequest, receive: suspend (Int, Flow<ByteArray>) -> Unit) {
         currentCoroutineContext().ensureActive()
@@ -26,6 +30,7 @@ class FetchChatHttpTransport internal constructor(private val client: FetchClien
                 client.fetch(request.url, init)
             }
             reader = response.body?.getReader()
+            onStatus?.invoke(response.status, response.statusText.orEmpty())
             receive(response.status, flow {
                 val source = reader ?: return@flow
                 while (true) {
@@ -82,6 +87,7 @@ internal external interface FetchHeaders : JsAny {
 
 internal external interface FetchResponse : JsAny {
     val status: Int
+    val statusText: String?
     val body: FetchBody?
 }
 

@@ -2,7 +2,9 @@ package cc.unitmesh.autodev.ai.provider
 
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.estimate.buildBaseOptions
-import cc.unitmesh.autodev.ai.projection.transformMessages
+import cc.unitmesh.autodev.ai.identity.ClientIdentityTarget
+import cc.unitmesh.autodev.ai.identity.getIdentityHeaders
+import cc.unitmesh.autodev.ai.identity.getOpenCodeSessionHeaders
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.*
 
@@ -17,122 +19,99 @@ fun interface ChatHttpTransport {
 internal fun ModelRequest.chatRequest(): ChatHttpRequest {
     val base = requireNotNull(model.fields.string("baseUrl")).trimEnd('/')
     require(base.isNotBlank())
-    val headers = mutableMapOf("content-type" to "application/json", "accept" to "text/event-stream")
-    options.string("apiKey")?.takeIf { it.isNotBlank() }?.let { headers["authorization"] = "Bearer $it" }
-    for (source in listOf(model.fields, options)) {
-        for ((key, value) in (source["headers"] as? JsonObject).orEmpty()) {
-            val name = key.lowercase()
-            if (value == JsonNull) headers.remove(name) else headers[name] = value.jsonPrimitive.content
-        }
+    val compat = model.chatCompat()
+    val cache = ChatCache(this, compat)
+    val level = chatLevel()
+    val resolved = buildBaseOptions(model, messages, options, thinkingLevel = level)
+    val limit = resolved.string("maxTokens")?.toIntOrNull()
+    val prompt = ChatPrompt(model, messages, compat)
+    val tools = prompt.tools
+    val sendEmptyTools = tools.isEmpty() && compat.chatFlag("requiresToolsWithToolHistory") && messages.any {
+        it.role == "toolResult" || (it.role == "assistant" && it.calls.isNotEmpty())
     }
-    val compat = model.fields["compat"] as? JsonObject
-    val resolved = buildBaseOptions()
     val body = buildJsonObject {
         put("model", model.id)
         put("stream", true)
-        if (compat?.get("supportsUsageInStreaming") != JsonPrimitive(false)) {
+        if (compat.chatFlag("supportsUsageInStreaming")) {
             putJsonObject("stream_options") { put("include_usage", true) }
         }
-        if (compat?.get("supportsStore") == JsonPrimitive(true)) put("store", false)
-        options["temperature"]?.let { put("temperature", it) }
-        resolved["maxTokens"]?.let {
-            val legacy = compat?.string("maxTokensField") == "max_tokens"
-            put(if (legacy) "max_tokens" else "max_completion_tokens", it)
+        if (compat.chatFlag("supportsStore")) put("store", false)
+        cache.key?.let { put("prompt_cache_key", it) }
+        if (cache.long) put("prompt_cache_retention", "24h")
+        if (limit != null) {
+            val legacy = compat.string("maxTokensField") == "max_tokens"
+            put(if (legacy) "max_tokens" else "max_completion_tokens", limit)
         }
-        options["toolChoice"]?.let { put("tool_choice", it) }
-        if (thinkingLevel != "off" && model.fields["reasoning"] == JsonPrimitive(true) &&
-            compat?.get("supportsReasoningEffort") != JsonPrimitive(false)
-        ) put("reasoning_effort", thinkingLevel)
-
-        put("messages", chatMessages(transformMessages(messages, model)))
-        val tools = Transcript.tools(messages)
-        if (tools.isNotEmpty()) putJsonArray("tools") {
-            for (tool in tools.values) addJsonObject {
-                put("type", "function")
-                putJsonObject("function") {
-                    for (key in listOf("name", "description")) put(key, tool.getValue(key))
-                    val supported = compat?.get("supportsStrictMode") != JsonPrimitive(false)
-                    val strict = tool.strictParameters(supported)
-                    put("parameters", strict ?: tool.getValue("parameters"))
-                    if (supported && "constrainedSampling" in tool) put("strict", strict != null)
-                }
-            }
+        options["temperature"]?.let {
+            require(it is JsonPrimitive && !it.isString && it.doubleOrNull?.isFinite() == true)
+            put("temperature", it)
         }
-        (resolved["samplingParams"] as? JsonObject)?.forEach { (name, value) ->
-            // The selected model, tool capability set, and history are owned by the host.
-            require(name !in setOf("model", "messages", "tools", "stream", "apiKey", "headers"))
-            put(name, value)
-        }
+        put("messages", cache.messages(prompt.messages(compactText = true)))
+        if (tools.isNotEmpty()) {
+            put("tools", cache.tools(tools))
+            if (compat.chatFlag("zaiToolStream")) put("tool_stream", true)
+        } else if (sendEmptyTools) put("tools", JsonArray(emptyList()))
+        options["toolChoice"]?.let { put("tool_choice", toolChoice(it)) }
+        compat.string("vllmPriority")?.toIntOrNull()?.let { put("priority", it) }
+        chatThinking(this@chatRequest, compat, level, limit)
+        chatRouting(compat)
+        chatSampling(resolved["samplingParams"] as? JsonObject)
     }
-    return ChatHttpRequest("$base/chat/completions", headers, body.toString())
+    return ChatHttpRequest("$base/chat/completions", chatHeaders(cache.affinity, compat, prompt.history), body.toString())
 }
 
-private fun chatMessages(messages: List<Message>) = buildJsonArray {
-    val prompt = Transcript.systemPrompt(messages)
-    if (prompt.isNotEmpty()) addJsonObject {
-        put("role", "system")
-        put("content", prompt)
+private fun toolChoice(choice: JsonElement): JsonElement {
+    if (choice is JsonPrimitive) {
+        require(choice.content in listOf("auto", "none", "required"))
+        return choice
     }
-    val attachments = mutableListOf<JsonObject>()
-    fun flushAttachments() {
-        if (attachments.isEmpty()) return
-        addJsonObject {
-            put("role", "user")
-            put("content", JsonArray(attachments.toList()))
-        }
-        attachments.clear()
+    require(choice is JsonObject)
+    val type = requireNotNull(choice.string("type"))
+    require(type == "function" || type == "custom")
+    val name = requireNotNull((choice[type] as? JsonObject)?.string("name"))
+    return buildJsonObject {
+        put("type", type)
+        putJsonObject(type) { put("name", name) }
     }
-    for (message in messages) {
-        if (message.role != "toolResult") flushAttachments()
-        when (message.role) {
-            "user" -> addJsonObject {
-                put("role", "user")
-                val blocks = message.fields.objects("content")
-                if (blocks.none { it.string("type") == "image" }) put("content", message.text)
-                else putJsonArray("content") {
-                    for (block in blocks) when (block.string("type")) {
-                        "text" -> add(textBlock(block.getValue("text").jsonPrimitive.content))
-                        "image" -> add(imagePart(block))
-                    }
-                }
-            }
-            "assistant" -> {
-                if (message.stopReason in listOf(StopReason.ERROR, StopReason.ABORTED)) continue
-                val calls = message.calls
-                val text = message.text
-                if (text.isEmpty() && calls.isEmpty()) continue
-                addJsonObject {
-                    put("role", "assistant")
-                    put("content", if (text.isEmpty()) JsonNull else JsonPrimitive(text))
-                    if (calls.isNotEmpty()) putJsonArray("tool_calls") {
-                        for (call in calls) addJsonObject {
-                            put("id", call.id)
-                            put("type", "function")
-                            putJsonObject("function") {
-                                put("name", call.name)
-                                put("arguments", call.arguments.toString())
-                            }
-                        }
-                    }
-                }
-            }
-            "toolResult" -> addJsonObject {
-                val images = message.fields.objects("content").filter { it.string("type") == "image" }
-                attachments.addAll(images.map(::imagePart))
-                put("role", "tool")
-                put("tool_call_id", message.fields.getValue("toolCallId"))
-                put("content", message.text.ifBlank {
-                    if (images.isEmpty()) "(no tool output)" else "(see attached image)"
-                })
-            }
-        }
-    }
-    flushAttachments()
 }
 
-private fun imagePart(block: JsonObject) = buildJsonObject {
-    val mime = requireNotNull(block.string("mimeType"))
-    val data = requireNotNull(block.string("data"))
-    put("type", "image_url")
-    putJsonObject("image_url") { put("url", "data:$mime;base64,$data") }
+private fun ModelRequest.chatHeaders(
+    session: String?, compat: JsonObject, history: List<Message>,
+): Map<String, String> = buildMap {
+    put("content-type", "application/json")
+    put("accept", "text/event-stream")
+    val target = ClientIdentityTarget(model.provider, model.fields.string("baseUrl").orEmpty())
+    val identity = options["identity"] as? JsonObject
+    getIdentityHeaders(target, identity).forEach { (name, value) -> put(name.lowercase(), value) }
+    getOpenCodeSessionHeaders(target, sessionId)?.let { putAll(it) }
+    options.string("apiKey")?.takeIf { it.isNotBlank() }?.let { put("authorization", "Bearer $it") }
+    fun merge(source: JsonObject) {
+        for ((key, value) in (source["headers"] as? JsonObject).orEmpty()) {
+            val name = key.lowercase()
+            if (value == JsonNull) remove(name) else put(name, value.jsonPrimitive.content)
+        }
+    }
+    merge(model.fields)
+    if (model.provider == "github-copilot") {
+        put("x-initiator", if (history.isEmpty() || history.last().role == "user") "user" else "agent")
+        put("openai-intent", "conversation-edits")
+        val vision = history.any { message ->
+            (message.role == "user" || message.role == "toolResult") &&
+                message.fields.objects("content").any { it.string("type") == "image" }
+        }
+        if (vision) put("copilot-vision-request", "true")
+    }
+    if (session != null) {
+        val format = compat.string("sessionAffinityFormat")
+        if (format == "openrouter") put("x-session-id", session)
+        else {
+            if (format == "openai") put("session_id", session)
+            put("x-client-request-id", session)
+            put("x-session-affinity", session)
+        }
+    }
+    merge(options)
+    require(all { (name, value) ->
+        name.isNotBlank() && name.none { it <= ' ' || it == ':' } && value.none { it == '\r' || it == '\n' }
+    })
 }
