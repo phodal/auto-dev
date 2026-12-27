@@ -1,8 +1,11 @@
 package cc.unitmesh.autodev.coding
 
-import cc.unitmesh.autodev.agent.resolve
+import cc.unitmesh.autodev.agent.resolve as awaitValue
 import cc.unitmesh.autodev.agent.startPromise
+import cc.unitmesh.autodev.coding.resources.GitPackageSource
 import cc.unitmesh.autodev.coding.resources.IgnoreRules
+import cc.unitmesh.autodev.coding.resources.LocalPackageSource
+import cc.unitmesh.autodev.coding.resources.NpmPackageSource
 import cc.unitmesh.autodev.coding.resources.ResourceMatchPath
 import cc.unitmesh.autodev.coding.resources.applyPatterns as applyResourcePatterns
 import cc.unitmesh.autodev.coding.resources.autoloadMap as autoloadResourceMap
@@ -11,16 +14,17 @@ import cc.unitmesh.autodev.coding.resources.enabledByOverrides as resourceEnable
 import cc.unitmesh.autodev.coding.resources.globCollectMatch
 import cc.unitmesh.autodev.coding.resources.globPattern
 import cc.unitmesh.autodev.coding.resources.overridePattern
+import cc.unitmesh.autodev.coding.resources.parsePackageSource
 import cc.unitmesh.autodev.coding.resources.resourcePosix
+import cc.unitmesh.autodev.coding.resources.satisfiesPackageVersion
 import cc.unitmesh.autodev.coding.resources.stripDotPrefix
 import kotlin.js.Promise
 import kotlin.js.json
 
 private const val CONFIG_DIR = ".pi"
-private val npmName = Regex("""((?:@[a-zA-Z0-9_-][a-zA-Z0-9_.-]*/)?[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)(?:@([a-zA-Z0-9._+-]+))?""")
 private const val BUILTIN_PREFIX = "builtin:"
 private val RESOURCE_TYPES = listOf("extensions", "skills", "prompts", "themes")
-private val REMOTE_PREFIXES = listOf("npm:", "git:", "github:", "http:", "https:", "ssh:")
+private val REMOTE_PREFIXES = listOf("npm:", "git:", "github:", "http:", "https:", "ssh:", "git@")
 private val IGNORE_NAMES = listOf(".gitignore", ".ignore", ".fdignore")
 
 private fun missing(value: dynamic): Boolean = value == null || jsTypeOf(value) == "undefined"
@@ -35,13 +39,6 @@ private fun strings(value: dynamic): List<String> =
 
 private fun posix(path: String, separator: String): String = resourcePosix(path, separator)
 
-private fun localSource(value: String): Boolean {
-    val trimmed = value.trim()
-    if (trimmed.startsWith(BUILTIN_PREFIX)) return false
-    val lower = trimmed.lowercase()
-    return REMOTE_PREFIXES.none { lower.startsWith(it) } && !trimmed.startsWith("git@")
-}
-
 private class Resolved(
     val path: String,
     val enabled: Boolean,
@@ -54,10 +51,16 @@ private class Resolved(
 )
 
 /**
- * Trusted local ResolvedPaths for Node. Remote installs stay unsupported.
+ * Trusted local ResolvedPaths for Node. Landed npm and git caches are read-only.
+ * Missing remotes install only through an explicit host after onMissing allows it.
  * Project files and settings are read only when isProjectTrusted() is true.
  */
-internal class JsLocalPackagePaths(private val options: dynamic, private val host: dynamic) {
+internal class JsLocalPackagePaths(
+    private val options: dynamic,
+    private val host: dynamic,
+    private val installOnMissing: Boolean = false,
+    private val emitProgress: (String, String, String, String?) -> Unit = { _, _, _, _ -> },
+) {
     private val discovery = JsExtensionDiscovery(host)
     // Explicit homeDir only. Never read HOME, os.homedir, or host.homeDir.
     private val homeDir = text(options?.homeDir)?.let { locate(it) }
@@ -66,7 +69,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     private val settings = options?.settingsManager
     private val builtins = strings(options?.builtinExtensions)
 
-    fun resolve(): Promise<dynamic> = startPromise {
+    fun resolve(onMissing: dynamic = undefined): Promise<dynamic> = startPromise {
         val trusted = projectTrusted()
         val global = settingsLayer("global")
         val project = if (trusted) settingsLayer("project") else null
@@ -77,7 +80,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         val found = linkedMapOf<String, MutableList<Resolved>>()
         for (type in RESOURCE_TYPES) found[type] = mutableListOf()
         val failures = mutableListOf<dynamic>()
-        resolvePackages(selected, found, failures)
+        resolvePackages(selected, found, failures, onMissing)
 
         val projectBase = discovery.join(cwd, CONFIG_DIR)
         for (type in RESOURCE_TYPES) {
@@ -119,7 +122,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
             add(found, "extensions", source, "builtin", scope, "top-level", true, null, null, null)
         }
         val packages = listed.filter { !it.startsWith(BUILTIN_PREFIX) }.map { it to scope }
-        resolvePackages(packages, found, failures)
+        resolvePackages(packages, found, failures, undefined)
         export(found, failures)
     }
 
@@ -127,6 +130,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         sources: List<Pair<dynamic, String>>,
         found: MutableMap<String, MutableList<Resolved>>,
         failures: MutableList<dynamic>,
+        onMissing: dynamic,
     ) {
         for ((pkg, scope) in sources) {
             val source = packageSource(pkg)
@@ -134,46 +138,175 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
             val resolvedSource = delta?.first ?: source
             val resolvedScope = delta?.second ?: scope
             val baseDir = baseDirFor(resolvedScope)
-            val location = when {
-                localSource(resolvedSource) -> resolvedSource
-                else -> {
-                    val cached = cachedNpmPackage(resolvedSource, resolvedScope, baseDir)
-                    cached ?: requestPackage(resolvedSource, resolvedScope, failures) ?: continue
+            val location = when (val parsed = parsePackageSource(resolvedSource)) {
+                is LocalPackageSource -> {
+                    // A malformed remote or unsupported URL is never a filesystem path.
+                    if (REMOTE_PREFIXES.any { resolvedSource.trimStart().startsWith(it, ignoreCase = true) }) {
+                        failures.add(json("source" to source, "scope" to scope, "message" to "unsupported remote package source"))
+                        continue
+                    }
+                    parsed.path
+                }
+                is NpmPackageSource -> {
+                    val cached = cachedNpmPackage(parsed, resolvedScope)
+                    cached ?: requestPackage(resolvedSource, resolvedScope, failures, onMissing) ?: continue
+                }
+                is GitPackageSource -> {
+                    val cached = cachedGitPackage(parsed, resolvedScope)
+                    cached ?: requestPackage(resolvedSource, resolvedScope, failures, onMissing) ?: continue
                 }
             }
             resolveLocalPackage(location, pkg, found, source, scope, baseDir)
         }
     }
 
-    // Only consume packages already materialized in this scope. Never interpret npm
-    // ranges, dist tags or file specifiers as filesystem paths.
-    private fun cachedNpmPackage(source: String, scope: String, base: String): String? {
-        if (scope == "temporary" || !source.startsWith("npm:")) return null
-        val match = npmName.matchEntire(source.removePrefix("npm:")) ?: return null
-        val (name, version) = match.destructured
-        val root = discovery.join(discovery.join(base, "npm", "node_modules"), name)
-        val manifest = discovery.join(root, "package.json")
-        if (!discovery.isFile(manifest)) return null
-        val metadata = js("JSON").parse(discovery.read(manifest))
-        if (metadata.name != name || (version.isNotEmpty() && metadata.version != version)) return null
-        return root
+    // Read packages already materialized under the managed install root. Range
+    // matching uses the installed version; dist-tags accept any landed version.
+    private fun cachedNpmPackage(source: NpmPackageSource, scope: String): String? {
+        val installRoot = npmInstallRoot(scope) ?: return null
+        val root = managedChild(installRoot, "node_modules", source.name) ?: return null
+        val bounded = boundedCache(installRoot, root) ?: return null
+        return if (npmManifestMatches(source, bounded)) bounded else null
     }
 
-    private suspend fun requestPackage(source: String, scope: String, failures: MutableList<dynamic>): String? {
-        var message = "unsupported remote package source"
-        if (jsTypeOf(host.installPackage) == "function") {
-            try {
-                val root = resolve(host.installPackage(json("source" to source, "scope" to scope)))
-                require(root is String && host.path.isAbsolute(root) == true && discovery.isDirectory(root)) {
-                    "Package host must supply an installed directory"
-                }
-                return root
-            } catch (e: dynamic) {
-                message = e?.message as? String ?: "package installation failed"
+    private fun cachedGitPackage(source: GitPackageSource, scope: String): String? {
+        if (scope == "temporary") {
+            val root = temporaryGitPath(source) ?: return null
+            val installRoot = discovery.join(discovery.join(agentDir, "tmp"), "extensions")
+            return boundedCache(installRoot, root)
+        }
+        val installRoot = gitInstallRoot(scope) ?: return null
+        val root = managedChild(installRoot, source.host, source.path) ?: return null
+        return boundedCache(installRoot, root)
+    }
+
+    private suspend fun requestPackage(
+        source: String,
+        scope: String,
+        failures: MutableList<dynamic>,
+        onMissing: dynamic,
+    ): String? {
+        val action = when {
+            jsTypeOf(onMissing) == "function" -> awaitValue(onMissing(source)) as? String
+                ?: error("Invalid missing package action")
+            installOnMissing -> "install"
+            else -> null
+        }
+        when (action) {
+            "skip" -> return null
+            "error" -> error("Missing source: $source")
+            "install", null -> Unit
+            else -> error("Invalid missing package action")
+        }
+        if (action != "install") {
+            failures.add(json("source" to source, "scope" to scope, "message" to "unsupported remote package source"))
+            return null
+        }
+        emitProgress("start", "install", source, "Installing $source...")
+        try {
+            if (jsTypeOf(host.installPackage) != "function") {
+                error("Package install, remove and update require an explicit host")
+            }
+            val root = awaitValue(host.installPackage(json("source" to source, "scope" to scope)))
+            require(root is String && host.path.isAbsolute(root) == true && discovery.isDirectory(root)) {
+                "Package host must supply an installed directory"
+            }
+            val accepted = verifiedInstall(source, scope, root)
+            emitProgress("complete", "install", source, null)
+            return accepted
+        } catch (e: dynamic) {
+            val message = e?.message as? String ?: "package installation failed"
+            emitProgress("error", "install", source, message)
+            failures.add(json("source" to source, "scope" to scope, "message" to message))
+            return null
+        }
+    }
+
+    // Hosts may return any absolute package directory. Managed npm leaves still
+    // cannot escape the install root, and npm manifests must match name and range.
+    private fun verifiedInstall(source: String, scope: String, root: String): String {
+        val parsed = parsePackageSource(source)
+        if (parsed !is NpmPackageSource) return root
+        val installRoot = npmInstallRoot(scope)
+        val located = if (installRoot != null && lexicallyInside(installRoot, root)) {
+            boundedCache(installRoot, root) ?: error("Installed npm package escaped the install root")
+        } else root
+        if (!npmManifestMatches(parsed, located)) error("Installed npm package does not match $source")
+        return located
+    }
+
+    private fun npmManifestMatches(source: NpmPackageSource, root: String): Boolean {
+        val manifest = discovery.join(root, "package.json")
+        if (!discovery.isFile(manifest) || !discovery.insideRoot(root, manifest)) return false
+        val metadata = try {
+            js("JSON").parse(discovery.read(manifest))
+        } catch (_: dynamic) {
+            return false
+        }
+        val installedName = metadata.name as? String
+        val installedVersion = metadata.version as? String
+        if (installedName != source.name || installedVersion.isNullOrEmpty()) return false
+        if (source.range != null && !satisfiesPackageVersion(installedVersion, source.range)) return false
+        return true
+    }
+
+    private fun npmInstallRoot(scope: String): String? = when (scope) {
+        "project" -> discovery.join(baseDirFor("project"), "npm")
+        "user" -> discovery.join(agentDir, "npm")
+        "temporary" -> temporaryDir("npm")
+        else -> null
+    }
+
+    private fun gitInstallRoot(scope: String): String? = when (scope) {
+        "project" -> discovery.join(baseDirFor("project"), "git")
+        "user" -> discovery.join(agentDir, "git")
+        else -> null
+    }
+
+    private fun temporaryDir(prefix: String): String? {
+        if (jsTypeOf(host.hashSha256) != "function") return null
+        val hash = (host.hashSha256("$prefix-") as String).take(8)
+        val extensions = discovery.join(discovery.join(agentDir, "tmp"), "extensions")
+        return managedChild(extensions, prefix, hash)
+    }
+
+    private fun temporaryGitPath(source: GitPackageSource): String? {
+        if (jsTypeOf(host.hashSha256) != "function") return null
+        val prefix = "git-${source.host}"
+        val material = "$prefix-${source.path}${if (source.ref.isNullOrEmpty()) "" else "@${source.ref}"}"
+        val hash = (host.hashSha256(material) as String).take(8)
+        val extensions = discovery.join(discovery.join(agentDir, "tmp"), "extensions")
+        return managedChild(extensions, prefix, hash, source.path)
+    }
+
+    private fun managedChild(root: String, vararg parts: String): String? {
+        var resolved = discovery.resolve("", root)
+        val resolvedRoot = resolved
+        for (part in parts) {
+            if (part.isEmpty()) continue
+            for (segment in part.split('/', '\\')) {
+                if (segment.isEmpty() || segment == ".") continue
+                if (segment == "..") return null
+                resolved = discovery.join(resolved, segment)
             }
         }
-        failures.add(json("source" to source, "scope" to scope, "message" to message))
-        return null
+        return if (lexicallyInside(resolvedRoot, resolved)) resolved else null
+    }
+
+    private fun boundedCache(installRoot: String, candidate: String): String? {
+        if (!discovery.exists(candidate) || !discovery.isDirectory(candidate)) return null
+        if (!lexicallyInside(installRoot, candidate)) return null
+        if (!discovery.insideRoot(installRoot, candidate)) return null
+        return candidate
+    }
+
+    private fun lexicallyInside(root: String, candidate: String): Boolean {
+        val resolvedRoot = discovery.comparison(discovery.resolve("", root))
+        val resolvedPath = discovery.comparison(discovery.resolve("", candidate))
+        if (resolvedPath == resolvedRoot) return true
+        val separator = discovery.separator()
+        val prefix = if (resolvedRoot.endsWith(separator)) resolvedRoot else resolvedRoot + separator
+        return resolvedPath.startsWith(prefix)
     }
 
     private fun resolveLocalPackage(
@@ -736,10 +869,12 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         return packageSource(user.first) to "user"
     }
 
-    private fun packageIdentity(source: String, scope: String): String {
-        if (!localSource(source)) return source.trim().lowercase()
-        return "local:" + discovery.pathKey(resolveFrom(baseDirFor(scope), source))
-    }
+    private fun packageIdentity(source: String, scope: String): String =
+        when (val parsed = parsePackageSource(source)) {
+            is NpmPackageSource -> "npm:${parsed.name}"
+            is GitPackageSource -> "git:${parsed.host}/${parsed.path}"
+            is LocalPackageSource -> "local:" + discovery.pathKey(resolveFrom(baseDirFor(scope), parsed.path))
+        }
 
     private fun packageSource(pkg: dynamic): String = when {
         pkg is String -> pkg
