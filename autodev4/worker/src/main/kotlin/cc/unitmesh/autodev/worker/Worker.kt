@@ -19,6 +19,7 @@ import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 data class PathRequest(val path: String, val callId: String = "worker")
@@ -50,6 +51,9 @@ data class GrepRequest(
 data class ProcessRequest(val command: String, val timeoutSeconds: Double? = null, val callId: String = "worker")
 
 @Serializable
+data class CancelRequest(val callId: String)
+
+@Serializable
 data class TextResponse(val content: String)
 
 @Serializable
@@ -79,6 +83,7 @@ fun Application.worker(workspace: Path) {
     val files = JvmFileOperations(workspace)
     val search = JvmSearchOperations(workspace)
     val process = JvmProcessOperations(workspace)
+    val running = ConcurrentHashMap<String, AbortSignal>()
     routing {
         post("/v1/files/read") {
             val body = call.receive<PathRequest>()
@@ -112,11 +117,22 @@ fun Application.worker(workspace: Path) {
         }
         post("/v1/process/run") {
             val body = call.receive<ProcessRequest>()
-            val output = StringBuilder()
-            val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, AbortSignal())) {
-                output.append(it)
+            val signal = AbortSignal()
+            running[body.callId] = signal
+            try {
+                val output = StringBuilder()
+                val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, signal)) {
+                    output.append(it)
+                }
+                call.respond(ProcessResponse(code, output.toString()))
+            } finally {
+                running.remove(body.callId, signal)
             }
-            call.respond(ProcessResponse(code, output.toString()))
+        }
+        post("/v1/process/cancel") {
+            val body = call.receive<CancelRequest>()
+            running[body.callId]?.abort()
+            call.respond(HttpStatusCode.NoContent)
         }
     }
 }

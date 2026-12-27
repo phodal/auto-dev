@@ -23,6 +23,10 @@ import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -144,11 +148,29 @@ private class RemoteProcessOperations(
         emit: suspend (String) -> Unit,
     ): Int? {
         context.checkActive()
-        val response = client.post("$baseUrl/v1/process/run") {
-            contentType(ContentType.Application.Json)
-            setBody(ProcessRequest(command, timeoutSeconds, context.callId))
-        }.requireSuccess().body<ProcessResponse>()
-        if (response.output.isNotEmpty()) emit(response.output)
-        return response.exitCode
+        return coroutineScope {
+            val watcher = launch {
+                while (isActive && !context.signal.aborted) delay(25)
+                if (context.signal.aborted) {
+                    try {
+                        client.post("$baseUrl/v1/process/cancel") {
+                            contentType(ContentType.Application.Json)
+                            setBody(CancelRequest(context.callId))
+                        }.requireSuccess()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            try {
+                val response = client.post("$baseUrl/v1/process/run") {
+                    contentType(ContentType.Application.Json)
+                    setBody(ProcessRequest(command, timeoutSeconds, context.callId))
+                }.requireSuccess().body<ProcessResponse>()
+                if (response.output.isNotEmpty()) emit(response.output)
+                response.exitCode
+            } finally {
+                watcher.cancel()
+            }
+        }
     }
 }
