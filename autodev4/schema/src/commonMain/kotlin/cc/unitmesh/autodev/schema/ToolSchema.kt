@@ -39,6 +39,14 @@ internal fun validateWithPattern(
 }
 
 private const val REF = "\$ref"
+// Only references emitted by the graph walker carry this identity. Equal JSON
+// from a user document must keep the normal semantics of an explicit $ref.
+private val graphMarker = JsonPrimitive("shared schema reference")
+internal fun schemaGraphReference(uri: String): JsonObject =
+    JsonObject(mapOf(REF to JsonPrimitive(uri), "\$comment" to graphMarker))
+
+private fun JsonObject.isGraphReference() = this["\$comment"] === graphMarker
+
 // A recursive value can enter an object, a union and a reference per path segment.
 private const val MAX_DEPTH = 192
 private val denied = JsonPrimitive(false)
@@ -83,16 +91,25 @@ private fun JsonElement.matches(type: String): Boolean = when (type) {
 }
 
 private fun JsonElement.same(other: JsonElement): Boolean {
-    if (this == other) return true
-    val left = number()
-    val right = other.number()
-    if (left != null && right != null) return left == right
+    if (this === other) return true
     if (this is JsonArray && other is JsonArray) {
         return size == other.size && indices.all { this[it].same(other[it]) }
     }
     if (this is JsonObject && other is JsonObject) {
+        // Pi compares Uint8Array by its enumerable indices, never by our marker keys.
+        val leftBytes = isBytesValue()
+        val rightBytes = other.isBytesValue()
+        if (leftBytes != rightBytes) {
+            val data = (if (leftBytes) this else other).getValue(SCHEMA_BYTES_DATA) as JsonArray
+            val obj = if (leftBytes) other else this
+            return obj.size == data.size && data.indices.all { i -> obj[i.toString()]?.same(data[i]) == true }
+        }
         return keys == other.keys && keys.all { getValue(it).same(other.getValue(it)) }
     }
+    if (this == other) return true
+    val left = number()
+    val right = other.number()
+    if (left != null && right != null) return left == right
     return false
 }
 
@@ -480,11 +497,20 @@ internal class ToolSchema(
 
     private enum class Pass { DropOptionalNulls, CoerceTypes }
 
-    // Only value conversion follows references. The other passes inspect declared members.
+    // Only value conversion follows explicit references. Graph aliases represent inline schemas.
     fun convert(rule: JsonElement, value: JsonElement): JsonElement {
         val stripped = transform(rule, value, Pass.DropOptionalNulls)
         val converted = convertOnly(stripped, rule)
         return transform(rule, converted, Pass.CoerceTypes)
+    }
+
+    private fun graphTarget(node: JsonObject, base: String): Resolved? =
+        if (node.isGraphReference()) resolve(node.getValue(REF).jsonPrimitive.content, base) else null
+
+    private fun declaredRef(property: JsonElement, base: String): Boolean {
+        if (property !is JsonObject || REF !in property) return false
+        val original = graphTarget(property, base)?.node ?: property
+        return original is JsonObject && REF in original
     }
 
     private fun transform(
@@ -492,6 +518,7 @@ internal class ToolSchema(
     ): JsonElement {
         if (rule !is JsonObject || depth >= MAX_DEPTH) return input
         val b = index.baseFor(rule, base)
+        graphTarget(rule, b)?.let { return transform(it.node, input, pass, depth + 1, it.base) }
         fun visit(child: JsonElement, value: JsonElement) = transform(child, value, pass, depth + 1, b)
         fun accepts(child: JsonElement, value: JsonElement) = validate(child, value, base = b).isEmpty()
         val stripping = pass == Pass.DropOptionalNulls
@@ -532,7 +559,7 @@ internal class ToolSchema(
         for ((key, original) in obj) {
             val property = properties?.get(key)
             if (stripping && original == JsonNull && property != null && key !in required &&
-                (property as? JsonObject)?.containsKey(REF) != true && !accepts(property, original)) {
+                !declaredRef(property, b) && !accepts(property, original)) {
                 if (out == null) out = obj.toMutableMap()
                 out.remove(key)
                 continue
@@ -844,7 +871,9 @@ internal class ToolSchema(
         val resolved = branches.map { branch ->
             val node = branch as? JsonObject ?: return null
             val ref = (node[REF] as? JsonPrimitive)?.contentOrNull
-            if (ref != null && node.size == 1) resolve(ref, index.baseFor(node, base))?.node ?: return null else node
+            if (ref != null && (node.size == 1 || node.isGraphReference())) {
+                resolve(ref, index.baseFor(node, base))?.node ?: return null
+            } else node
         }
         val first = (resolved.firstOrNull() as? JsonObject)?.get("properties") as? JsonObject ?: return null
         for (key in first.keys) {
@@ -990,19 +1019,29 @@ internal class ToolSchema(
 
 private fun percentDecode(text: String): String? {
     if ('%' !in text) return text
-    val input = text.encodeToByteArray()
-    val output = ByteArray(input.size)
-    var index = 0
-    var count = 0
-    while (index < input.size) {
-        val c = input[index++]
-        if (c != '%'.code.toByte()) output[count++] = c
-        else {
-            if (index + 2 > input.size) return null
-            val high = input[index++].toInt().toChar().digitToIntOrNull(16) ?: return null
-            val low = input[index++].toInt().toChar().digitToIntOrNull(16) ?: return null
-            output[count++] = (high * 16 + low).toByte()
+    // Decode only escaped byte runs. Re-encoding the entire fragment loses
+    // unpaired UTF-16 code units from property names supplied by JS.
+    val bytes = ByteArray(text.length / 3)
+    val result = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+        if (text[i] != '%') {
+            result.append(text[i++])
+            continue
+        }
+        var count = 0
+        while (i < text.length && text[i] == '%') {
+            if (i + 2 >= text.length) return null
+            val high = text[i + 1].digitToIntOrNull(16) ?: return null
+            val low = text[i + 2].digitToIntOrNull(16) ?: return null
+            bytes[count++] = (high * 16 + low).toByte()
+            i += 3
+        }
+        try {
+            result.append(bytes.decodeToString(0, count, throwOnInvalidSequence = true))
+        } catch (_: CharacterCodingException) {
+            return null
         }
     }
-    return output.decodeToString(0, count)
+    return result.toString()
 }

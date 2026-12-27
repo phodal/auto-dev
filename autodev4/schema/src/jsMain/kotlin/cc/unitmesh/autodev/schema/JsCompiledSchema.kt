@@ -284,9 +284,7 @@ private class SchemaWalk(
         resourcePointer = pointer
     }
 
-    private fun autoRef(visit: SchemaVisit): JsonObject = buildJsonObject {
-        put("\$ref", JsonPrimitive(schemaAutoRef(visit, base)))
-    }
+    private fun autoRef(visit: SchemaVisit): JsonObject = schemaGraphReference(schemaAutoRef(visit, base))
 }
 
 private fun childKind(kind: SchemaKind, key: String, child: dynamic): SchemaKind = when (kind) {
@@ -302,9 +300,23 @@ private fun childKind(kind: SchemaKind, key: String, child: dynamic): SchemaKind
 }
 
 private fun schemaAutoRef(visit: SchemaVisit, currentBase: String): String {
-    val fragment = schemaRelativeFragment(visit.resourcePointer, visit.pointer)
+    val fragment = encodeUriFragment(schemaRelativeFragment(visit.resourcePointer, visit.pointer))
     if (visit.resource == currentBase) return fragment
     return if (fragment == "#") visit.resource else visit.resource + fragment
+}
+
+// URI-encode each token after JSON Pointer escaping, keeping the #/ separators.
+private fun encodeUriFragment(fragment: String): String {
+    if (fragment == "#" || !fragment.startsWith("#/")) return fragment
+    val tokens = fragment.removePrefix("#/").split('/')
+    return tokens.joinToString(separator = "/", prefix = "#/") { token ->
+        try {
+            js("encodeURIComponent")(token).unsafeCast<String>()
+        } catch (_: dynamic) {
+            // JS permits unpaired surrogates in keys, which encodeURIComponent rejects.
+            token.replace("%", "%25").replace("#", "%23")
+        }
+    }
 }
 
 private fun schemaRelativeFragment(resourcePointer: String, pointer: String): String {
