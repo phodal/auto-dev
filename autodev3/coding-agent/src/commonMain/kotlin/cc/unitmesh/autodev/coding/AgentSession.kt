@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.estimate.effectiveLevel
 import cc.unitmesh.autodev.coding.compaction.*
 import cc.unitmesh.autodev.coding.prompt.diffSystemPromptSections
 import cc.unitmesh.autodev.coding.session.SessionManager
@@ -87,6 +88,12 @@ class AgentSession(
     private val contextWindow get() = recovery.contextWindow
     fun contextUsage() = getContextUsage(manager, contextWindow)
     fun stats(sessionFile: String? = null) = getSessionStats(manager, contextWindow, sessionFile)
+    fun getLastAssistantText(): String? {
+        val reply = state.messages.lastOrNull { message ->
+            message.role == "assistant" && (message.stopReason == StopReason.STOP || message.text.isNotBlank())
+        } ?: return null
+        return contentText(reply.content, "").trim().ifEmpty { null }
+    }
     private val disposed = MutableStateFlow(false)
 
     private fun history() = manager.buildSessionContext().messages.map(::Message)
@@ -184,7 +191,13 @@ class AgentSession(
         val messages = mutableListOf<Message>()
         try {
             recovery.begin()
-            if (input != null) recovery.beforeRequest(signal)
+            if (input != null) {
+                recovery.beforeRequest(signal)
+                val stored = manager.buildSessionContext().thinkingLevel
+                if (effectiveLevel(state.model, stored) != effectiveLevel(state.model, state.thinkingLevel)) {
+                    manager.appendThinkingLevelChange(state.thinkingLevel)
+                }
+            }
             var pending = input
             suspend fun respond() = retryAssistantCall(retryPolicy, signal, { event ->
                 if (event is RetryEvent.Scheduled) {
@@ -231,6 +244,14 @@ class AgentSession(
     fun setTools(tools: List<AgentTool>) = exclusive { agent.replaceTools(uniqueTools(tools)) }
     fun setCompactionPolicy(policy: CompactionPolicy?) = exclusive { compactionPolicy = policy }
 
+    fun refreshContext() = exclusive { agent.replaceMessages(history()) }
+
+    fun appendBashResult(message: Message) = exclusive {
+        require(message.role == "bashExecution")
+        manager.appendMessage(message.fields)
+        agent.replaceMessages(history())
+    }
+
     fun appendCustomMessage(message: Message) = exclusive {
         require(message.role == "custom")
         manager.appendCustomMessageEntry(
@@ -251,6 +272,24 @@ class AgentSession(
         manager.branch(entryId)
         agent.clearAllQueues()
         agent.replaceMessages(history())
+    }
+
+    suspend fun navigateTree(
+        targetId: String,
+        options: NavigationOptions = NavigationOptions(),
+        summarizer: Summarizer? = compactionPolicy?.summarizer,
+        signal: AbortSignal = AbortSignal(),
+        prepare: suspend (TreePreparation) -> TreeDecision = { TreeDecision() }
+    ): NavigationResult = exclusive(signal) {
+        val previous = manager.leafId
+        try {
+            manager.navigate(targetId, options, summarizer, signal, prepare)
+        } finally {
+            if (manager.leafId != previous) {
+                agent.clearAllQueues()
+                agent.replaceMessages(history())
+            }
+        }
     }
 
     fun editContext(entryId: String, replacement: JsonObject?) = exclusive {

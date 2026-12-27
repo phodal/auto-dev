@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
+import cc.unitmesh.autodev.ai.Transcript
 import kotlin.js.json
 
 /** Bind already-loaded host callbacks. Never evaluate plugin source in the shared runtime. */
@@ -13,7 +14,8 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         "cwd" to session.cwd,
         "sessionManager" to session.sessionManager,
         "getSystemPrompt" to { session.systemPrompt },
-        "isIdle" to { !session.isStreaming },
+        "getSystemPromptOptions" to { session.getSystemPromptOptions() },
+        "isIdle" to { session.isIdle },
         "hasPendingMessages" to { session.pendingMessageCount > 0 },
         "getContextUsage" to { session.getContextUsage() },
         "abort" to { session.abort() }
@@ -22,6 +24,18 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     init {
         runtime.createContext = { context }
         runtime.getActiveTools = { session.getActiveToolNames() }
+        runtime.getThinkingLevel = { session.thinkingLevel }
+        runtime.setThinkingLevel = { level: String -> session.setThinkingLevel(level) }
+        runtime.setModel = { model: dynamic ->
+            startPromise {
+                try {
+                    resolve(session.setModel(model))
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
         runtime.getAllTools = { session.getAllTools() }
         runtime.getSettings = { session.settingsManager?.getSettings() ?: json() }
         runtime.setActiveTools = { names: Array<String> -> session.setActiveToolsByName(names) }
@@ -29,17 +43,13 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         runtime.getSessionName = { session.sessionManager.getSessionName() }
         runtime.setSessionName = { name: String -> session.sessionManager.appendSessionInfo(name) }
         runtime.appendEntry = { name: String, data: dynamic -> session.sessionManager.appendCustomEntry(name, data) }
+        runtime.appendUsage = { data: dynamic ->
+            session.sessionManager.appendUsage(data.kind, data.provider, data.model, data.usage, data.note)
+        }
         runtime.setLabel = { id: String, name: dynamic -> session.sessionManager.appendLabelChange(id, name) }
         runtime.sendMessage = { message: dynamic, options: dynamic -> session.sendCustomMessage(message, options) }
         runtime.sendUserMessage = { content: dynamic, options: dynamic ->
-            val parts = if (content is String) emptyList() else content.unsafeCast<Array<dynamic>>().toList()
-            val text = content as? String ?: parts.filter { it.type == "text" }.joinToString("\n") { it.text as String }
-            val params = json(
-                "source" to "extension",
-                "images" to parts.filter { it.type == "image" }.toTypedArray(),
-                "streamingBehavior" to (options?.deliverAs ?: "steer")
-            )
-            session.prompt(text, params).catch { failure ->
+            session.sendUserMessage(content, options).catch { failure ->
                 if (runtime.reportError != null) runtime.reportError(json(
                     "event" to "sendUserMessage", "error" to failure.message
                 )) else session.reportExtensionError(failure.message)
@@ -90,12 +100,27 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     }
 
     private fun emitContext(messages: dynamic) = startPromise {
-        val event = json("type" to "context", "messages" to messages).asDynamic()
+        var current: Array<dynamic> = js("structuredClone")(messages)
         for (handler in handlers("context")) {
-            val result = resolve(handler(event, context))
-            if (result?.messages != null) event.messages = result.messages
+            val visible = current.filter { it.role != "system" }
+            val event = json("type" to "context", "messages" to visible.toTypedArray()).asDynamic()
+            val returned: Array<dynamic> = resolve(handler(event, context))?.messages ?: event.messages
+            if (returned.size == visible.size && returned.indices.all { returned[it] === visible[it] }) continue
+            val values = session.agent.values
+            val head = Transcript.currentSystem(values.messages(current))
+            current = if (head == null) returned else values.exports(listOf(head)).concat(returned)
         }
-        event.messages
+        for (handler in handlers("context_with_system")) {
+            val hadHead = current.firstOrNull()?.role == "system"
+            val event = json("type" to "context_with_system", "messages" to current)
+            current = resolve(handler(event, context))?.messages ?: current
+            if (hadHead && current.firstOrNull()?.role != "system") {
+                val error = json("event" to "context_with_system", "error" to
+                    "Handler removed the leading system message; preserve it to retain the prompt and initial tools.")
+                for (subscriber in errors.toList()) subscriber(error)
+            }
+        }
+        current
     }
 
     private fun input(text: String, images: dynamic, source: String, delivery: dynamic) = startPromise {

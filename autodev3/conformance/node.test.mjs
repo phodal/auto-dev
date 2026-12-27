@@ -54,7 +54,9 @@ test("Node SDK streams HTTP, calls host tools, journals and reopens without Pi i
   t.after(() => session.dispose());
   const events = [];
   session.subscribe(e => events.push(e));
-  assert.equal(await session.prompt("update note"), "started");
+  const preflight = [];
+  assert.equal(await session.prompt("update note", { preflightResult: result => preflight.push(result) }), undefined);
+  assert.deepEqual(preflight, ["started"]);
   assert.equal(events.at(-2).type, "agent_end");
   assert.deepEqual(events.at(-1), { type: "agent_settled", aborted: false });
   assert.equal(session.messages.at(-1).content[0]?.text, "ok", session.messages.at(-1).errorMessage);

@@ -105,8 +105,20 @@ function run(name, suite, upstream) {
   return results.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 }
 
-const summary = {revision, typeCheck: typeCheck(), suites: {}, passed: 0, skipped: []};
+const summary = {revision, typeCheck: typeCheck(), suites: {}, coverage: {}, passed: 0, skipped: []};
+const selected = new Set();
 for (const [name, suite] of Object.entries(suites)) {
+  const inventory = summary.coverage[suite.package] ??= {
+    upstreamTestFiles: readdirSync(path.join(packages, suite.package, "test"), {recursive: true})
+      .filter(file => file.endsWith(".test.ts")).length,
+    runtimeFiles: 0, typeFiles: suite.package === "agent" ? 1 : 0,
+  };
+  for (const file of suite.files) {
+    const key = suite.package + "/test/" + file + ".test.ts";
+    assert(!selected.has(key), "Duplicate coverage for " + key);
+    selected.add(key);
+    inventory.runtimeFiles++;
+  }
   const expected = run(name, suite, true);
   const results = run(name, suite, false);
   assert.deepEqual(results, expected, "Changed case list, outcome or skip status for " + name);
@@ -115,13 +127,20 @@ for (const [name, suite] of Object.entries(suites)) {
     return [test, sha(path.join(packages, test))];
   }));
   const passed = results.filter(([, , status]) => status === "passed").length;
-  summary.suites[name] = { passed, skipped: results.length - passed, hashes };
+  const byFile = Object.fromEntries(Object.keys(hashes).map(key => [key, { passed: 0, skipped: 0 }]));
+  for (const [file, , status] of results) byFile[suite.package + "/" + file][status]++;
+  summary.suites[name] = { passed, skipped: results.length - passed, hashes, byFile };
   summary.passed += passed;
   for (const [file, title, status] of results) {
-    if (status === "skipped") summary.skipped.push({ file, title });
+    if (status === "skipped") summary.skipped.push({ file: suite.package + "/" + file, title });
   }
   console.log(name, passed + " passed,", results.length - passed + " skipped");
 }
+// Live-provider checks remain visible, and an accidental new skip must fail conformance.
+assert.deepEqual(summary.skipped, [
+  "LLM summarization should generate a compaction result for the large session",
+  "LLM summarization should produce valid session after compaction",
+].map(title => ({file: "coding-agent/test/compaction.test.ts", title})));
 checkReference();
 const output = path.join(runDirectory, "summary.json");
 writeFileSync(output, JSON.stringify(summary, null, 2) + "\n");

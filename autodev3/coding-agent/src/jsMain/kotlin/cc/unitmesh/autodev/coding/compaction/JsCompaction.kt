@@ -99,6 +99,10 @@ fun jsExtractFileOpsFromMessage(message: dynamic, target: dynamic) {
 @JsExport
 fun jsPrepareCompaction(entries: dynamic, options: dynamic = undefined): dynamic {
     val p = prepareCompaction(records(entries), settings(options)) ?: return undefined
+    return exportPreparation(p)
+}
+
+internal fun exportPreparation(p: CompactionPreparation): dynamic {
     return json(
         "firstKeptEntryId" to p.firstKeptEntryId, "messagesToSummarize" to p.messagesToSummarize.exportMessages(),
         "turnPrefixMessages" to p.turnPrefixMessages.exportMessages(), "isSplitTurn" to p.isSplitTurn,

@@ -38,8 +38,11 @@ private fun identity(overrides: dynamic): dynamic {
 
 private fun iteratorOf(source: dynamic): dynamic = js("source[Symbol.asyncIterator]()")
 
-private fun JsValues.stream(options: dynamic, provider: dynamic) = ModelStream { request, emit ->
+internal fun JsValues.stream(options: dynamic, provider: dynamic, standalone: Boolean = false) = ModelStream { request, emit ->
     val params = copyJs(options)
+    if (request.options.isNotEmpty()) js("Object").assign(params, asJs(request.options))
+    // The host owns routing. A supplied agent can deliberately omit its provider cache key.
+    if (standalone) params.sessionId = request.sessionId ?: undefined
     params.model = exportModel(request.model)
     params.identity = identity(options.identity)
     params.reasoning = request.thinkingLevel.takeUnless { it == "off" } ?: undefined

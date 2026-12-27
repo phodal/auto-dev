@@ -89,6 +89,9 @@ class JsAgent(val options: dynamic) {
     }
 
     @JsExport.Ignore
+    fun standaloneStream(params: dynamic, provider: dynamic): ModelStream = values.stream(params, provider, standalone = true)
+
+    @JsExport.Ignore
     fun sessionConfig(): LoopConfig = values.config(
         copyJs(options), values.model(state.model), state.thinkingLevel,
         options.streamFunction, stateful = true

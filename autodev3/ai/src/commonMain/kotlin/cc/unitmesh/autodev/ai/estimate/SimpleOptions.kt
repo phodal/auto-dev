@@ -24,13 +24,17 @@ fun clampMaxTokensToContext(model: Model, messages: List<Message>, maxTokens: In
 
 private val levels = listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
-private fun effectiveLevel(model: Model, requested: String): String {
-    if (model.fields["reasoning"] != JsonPrimitive(true)) return "off"
+fun availableThinkingLevels(model: Model): List<String> {
+    if (model.fields["reasoning"] != JsonPrimitive(true)) return listOf("off")
     val mapping = model.fields["thinkingLevelMap"] as? JsonObject
-    val supported = levels.filter { level ->
+    return levels.filter { level ->
         val mapped = mapping?.get(level)
         mapped != JsonNull && (level != "xhigh" && level != "max" || mapped != null)
     }
+}
+
+fun effectiveLevel(model: Model, requested: String): String {
+    val supported = availableThinkingLevels(model)
     val index = levels.indexOf(requested)
     return supported.firstOrNull { levels.indexOf(it) >= index } ?: supported.lastOrNull() ?: "off"
 }

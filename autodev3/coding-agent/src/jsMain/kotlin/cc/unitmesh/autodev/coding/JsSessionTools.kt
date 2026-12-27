@@ -20,7 +20,8 @@ internal class JsSessionTools(private val options: dynamic, private val loaded: 
         options.hostTools != null -> options.hostTools
         else -> options.agent.state.tools
     }
-    private val extensions: Array<dynamic> = loaded?.extensions ?: js("[]")
+    private var extensions: Array<dynamic> = loaded?.extensions ?: js("[]")
+    fun replaceExtensions(next: dynamic) { extensions = next?.extensions ?: js("[]") }
     private val custom: Array<dynamic> = options.customTools ?: js("[]")
     private val tools get() = catalog.values.map { it.access }
     var active: List<String> = emptyList()

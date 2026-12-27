@@ -4,6 +4,7 @@ package cc.unitmesh.autodev.coding.compaction
 
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.coding.session.entryId
 import cc.unitmesh.autodev.coding.session.text
 import cc.unitmesh.autodev.coding.session.type
 import kotlin.uuid.Uuid
@@ -126,7 +127,22 @@ data class CompactionResult(
     val tokensBefore: Int,
     val usage: JsonObject?,
     val details: CompactionDetails,
-)
+    val fromExtension: Boolean = false,
+    val extensionDetails: JsonElement? = null,
+    val estimatedTokensAfter: Int? = null
+) {
+    val storedDetails get() = if (fromExtension) extensionDetails else details.toJson()
+}
+
+/** Extensions can cancel or supply a summary, but cannot switch sessions or branches during preparation. */
+sealed interface CompactionDecision {
+    data object Default : CompactionDecision
+    data object Cancel : CompactionDecision
+    data class Replace(
+        val summary: String, val firstKeptEntryId: String, val tokensBefore: Int,
+        val usage: JsonObject? = null, val details: JsonElement? = null
+    ) : CompactionDecision
+}
 
 suspend fun compact(
     preparation: CompactionPreparation,
@@ -158,6 +174,7 @@ suspend fun SessionManager.compactSession(
     contextWindow: Int? = null,
     signal: AbortSignal = AbortSignal(),
     customInstructions: String? = null,
+    beforeCompact: suspend (CompactionPreparation) -> CompactionDecision = { CompactionDecision.Default },
 ): CompactionResult? {
     signal.checkActive()
     if (leafEntry?.type == "compaction" || (contextWindow != null && !settings.enabled)) return null
@@ -167,9 +184,21 @@ suspend fun SessionManager.compactSession(
     val tokens = estimateProjectedContextTokens(projection, path).tokens
     if (contextWindow != null && !shouldCompact(tokens, contextWindow, settings)) return null
     val preparation = prepare(projection, settings, tokens) ?: return null
-    val result = compact(preparation, summarizer, signal, customInstructions)
+    val decision = beforeCompact(preparation)
+    signal.checkActive()
+    val result = when (decision) {
+        CompactionDecision.Cancel -> throw CancellationException("Compaction cancelled")
+        CompactionDecision.Default -> compact(preparation, summarizer, signal, customInstructions)
+        is CompactionDecision.Replace -> {
+            require(decision.summary.isNotBlank() && decision.tokensBefore >= 0) { "Invalid compaction summary" }
+            require(path.any { it.entryId == decision.firstKeptEntryId }) { "Compaction must retain an entry on this branch" }
+            CompactionResult(decision.summary, decision.firstKeptEntryId, decision.tokensBefore, decision.usage,
+                CompactionDetails(emptyList(), emptyList()), fromExtension = true, extensionDetails = decision.details)
+        }
+    }
     check(session == sessionId && path == getBranch()) { "Session changed during compaction" }
     signal.checkActive()
-    appendCompaction(result.summary, result.firstKeptEntryId, tokens, result.details.toJson(), usage = result.usage)
-    return result
+    appendCompaction(result.summary, result.firstKeptEntryId, result.tokensBefore, result.storedDetails,
+        fromHook = result.fromExtension, usage = result.usage)
+    return result.copy(estimatedTokensAfter = buildSessionContext().messages.sumOf(::estimateTokens))
 }

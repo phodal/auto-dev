@@ -52,7 +52,7 @@ internal class JsSessionToolRunner(
                     }
                 )
                 try {
-                    resolve(definition.execute(id, args, signal, update, context))
+                    session.normalizeToolResult(resolve(definition.execute(id, args, signal, update, context)))
                 } finally {
                     live = false
                 }
@@ -73,6 +73,20 @@ internal class JsSessionToolRunner(
                 if (parent != null) event["parentToolCallId"] = parent
                 val response = resolve(runner.emitToolCall(event))
                 BeforeTool(response?.block == true, response?.reason as? String, response?.terminate == true, asObject(arguments))
+            }
+        },
+        after = { input, outcome ->
+            val first = config.hooks.after(input, outcome)
+            if (runner?.emit == null || (runner.hasHandlers != null && runner.hasHandlers("tool_result") == false)) first
+            else {
+                val event = js("Object").assign(json("isError" to outcome.isError),
+                    asJs(outcome.result.fields), first?.let(::asJs), json(
+                        "type" to "tool_result", "toolCallId" to input.call.id,
+                        "toolName" to input.call.name, "input" to asJs(input.arguments)
+                    ))
+                if (parent != null) event.parentToolCallId = parent
+                val patch = resolve(runner.emit(event))
+                if (patch == null) first else JsonObject(first.orEmpty() + asObject(patch))
             }
         },
         missing = { call ->

@@ -13,7 +13,9 @@ import kotlinx.serialization.json.JsonObject
 data class CompactionPolicy(
     val summarizer: Summarizer,
     val settings: CompactionSettings = DEFAULT_COMPACTION_SETTINGS,
-    val contextWindow: Int? = null
+    val contextWindow: Int? = null,
+    val beforeCompact: suspend (CompactionPreparation, CompactionReason, AbortSignal, String?) -> CompactionDecision =
+        { _, _, _, _ -> CompactionDecision.Default }
 )
 
 enum class CompactionReason { MANUAL, THRESHOLD, OVERFLOW }
@@ -58,12 +60,19 @@ internal class SessionCompaction(
         if (reason != CompactionReason.MANUAL && !config.settings.enabled) return null
         emit(CompactionEvent.Start(reason))
         val result = try {
-            manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions)
-                ?.also { refresh() }
+            manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
+                config.beforeCompact(it, reason, signal, instructions)
+            }?.also { refresh() }
         } catch (failure: Exception) {
             val cancelled = failure is CancellationException || signal.aborted
-            emit(CompactionEvent.End(reason, aborted = cancelled, errorMessage = failure.message))
-            if (reason == CompactionReason.MANUAL || cancelled || failure !is SummaryFailure) throw failure
+            val message = when {
+                cancelled -> "Compaction cancelled"
+                reason != CompactionReason.MANUAL -> "Auto-compaction failed: ${failure.message}"
+                else -> failure.message
+            }
+            emit(CompactionEvent.End(reason, aborted = cancelled, errorMessage = message))
+            if (cancelled && reason == CompactionReason.MANUAL) throw CancellationException("Compaction cancelled")
+            if (reason == CompactionReason.MANUAL || signal.aborted || (!cancelled && failure !is SummaryFailure)) throw failure
             return null
         }
         emit(CompactionEvent.End(reason, result, willRetry = retry && result != null))
