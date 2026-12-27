@@ -176,6 +176,36 @@ class CodeModeHostTest {
         }
     }
 
+    @Test fun guestCatalogHidesNonReadToolsWhenWriteAndShellAreEnabled() = workspace { root, home ->
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = serve(
+            """
+            return JSON.stringify({
+              keys: Object.keys(tools),
+              all: ALL_TOOLS.map((tool) => tool.name)
+            });
+            """.trimIndent(),
+            requests
+        )
+        try {
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-catalog",
+                effects = setOf(Effect.READ, Effect.WRITE, Effect.PROCESS),
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true
+            ).use { agent ->
+                val result = agent.prompt("list guest tools").messages.single { it.role == "toolResult" }
+                assertEquals(JsonPrimitive(false), result.fields["isError"] ?: JsonPrimitive(false), result.text)
+                for (hidden in listOf("write", "edit", "bash", "codemode")) {
+                    assertFalse(result.text.contains("\"$hidden\""), result.text)
+                }
+                assertContains(result.text, "read")
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun recursiveCodemodeIsRejectedAndOutputIsTruncated() = workspace { root, home ->
         val requests = CopyOnWriteArrayList<JsonObject>()
         val server = serve(

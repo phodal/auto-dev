@@ -49,12 +49,6 @@ class CodeModeBroker(
         else GuestToolSpec(tool.name, tool.declaration.description, tool.declaration.parameters)
     }
 
-    /** Guest `tools` includes session tools except `codemode` so a rejected call still hits the broker. */
-    fun sessionTools(): List<GuestToolSpec> = tools().mapNotNull { tool ->
-        if (tool.name == CODEMODE_TOOL) null
-        else GuestToolSpec(tool.name, tool.declaration.description, tool.declaration.parameters)
-    }
-
     fun guestHost(parentToolCallId: String, signal: AbortSignal): CodeModeGuestHost {
         val discovery = CodeModeDiscovery { allowedTools() }
         return object : CodeModeGuestHost {

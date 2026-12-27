@@ -19,12 +19,24 @@ const PRELUDE = `(function (bridge, toolsJson) {
     });
   }
   const catalog = JSON.parse(toolsJson);
-  const tools = Object.create(null);
+  const allowed = Object.create(null);
   for (const tool of catalog) {
-    tools[tool.name] = (args) => request("tool", tool.name, args == null ? {} : args);
+    allowed[tool.name] = (args) => request("tool", tool.name, args == null ? {} : args);
   }
-  tools.codemode = (args) => request("tool", "codemode", args == null ? {} : args);
-  Object.freeze(tools);
+  const tools = new Proxy(allowed, {
+    get(target, prop) {
+      if (typeof prop !== "string") return target[prop];
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return target[prop];
+      return (args) => request("tool", prop, args == null ? {} : args);
+    },
+    ownKeys() { return Object.keys(allowed); },
+    getOwnPropertyDescriptor(target, prop) {
+      if (Object.prototype.hasOwnProperty.call(target, prop)) {
+        return { configurable: true, enumerable: true, value: target[prop] };
+      }
+      return undefined;
+    }
+  });
   const helpers = Object.freeze({
     settle(id, ok, payload) {
       const waiter = pending.get(Number(id));
@@ -136,6 +148,14 @@ if (start.type !== "start") {
 
 const deadline = Date.now() + (Number(start.timeoutMs) > 0 ? Number(start.timeoutMs) : 60_000);
 let interrupted = false;
+let finished = false;
+const deadlineWatch = setInterval(() => {
+  if (finished || Date.now() <= deadline) return;
+  interrupted = true;
+  finished = true;
+  post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+  process.exit(0);
+}, 25);
 const vm = await QuickJS.create({
   wasm,
   memoryLimit: start.memoryLimitBytes ?? 32 * 1024 * 1024,
@@ -147,7 +167,10 @@ const vm = await QuickJS.create({
 let api;
 let settle;
 let stalled;
-let finished = false;
+const MAX_OUTPUT_BYTES = 50 * 1024;
+const MAX_OUTPUT_LINES = 2000;
+let emittedBytes = 0;
+let emittedLines = 0;
 
 function drain() {
   vm.executePendingJobs();
@@ -165,9 +188,16 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
         args: JSON.parse(d && !d.isUndefined ? d.toString() : "{}"),
       });
       break;
-    case "output":
-      post({ type: "output", text: b.toString() });
+    case "output": {
+      const text = b.toString();
+      if (emittedBytes >= MAX_OUTPUT_BYTES || emittedLines >= MAX_OUTPUT_LINES) break;
+      const remaining = MAX_OUTPUT_BYTES - emittedBytes;
+      const clipped = text.length > remaining ? text.slice(0, remaining) : text;
+      emittedBytes += clipped.length + 1;
+      emittedLines += 1;
+      post({ type: "output", text: clipped });
       break;
+    }
     case "done":
       finished = true;
       post({
@@ -218,8 +248,24 @@ try {
 }
 
 while (!finished) {
-  const raw = await nextLine();
-  if (raw == null) break;
+  if (Date.now() > deadline) {
+    interrupted = true;
+    finished = true;
+    post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+    break;
+  }
+  const raw = await Promise.race([
+    nextLine(),
+    new Promise((resolve) => setTimeout(() => resolve(null), Math.max(1, deadline - Date.now()))),
+  ]);
+  if (raw == null) {
+    if (!finished && Date.now() > deadline) {
+      interrupted = true;
+      finished = true;
+      post({ type: "done", ok: false, payload: JSON.stringify({ name: "Error", message: "interrupted" }) });
+    }
+    break;
+  }
   const message = JSON.parse(raw);
   if (message.type === "abort") {
     interrupted = true;
@@ -248,5 +294,6 @@ while (!finished) {
   }
 }
 
+clearInterval(deadlineWatch);
 vm.dispose();
 process.exit(0);

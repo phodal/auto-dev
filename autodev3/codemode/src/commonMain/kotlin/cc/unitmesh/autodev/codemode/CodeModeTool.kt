@@ -30,7 +30,7 @@ fun createCodemodeTool(
     val engine = engines.engine(language)
     check(engine.language == language) { "Engine language ${engine.language} does not match $language" }
     val result = engine.execute(
-        CodeModeRequest(language, source, broker.sessionTools(), limits.copy(timeoutMs = timeout)),
+        CodeModeRequest(language, source, broker.allowedTools(), limits.copy(timeoutMs = timeout)),
         broker.guestHost(id, signal),
         signal
     )

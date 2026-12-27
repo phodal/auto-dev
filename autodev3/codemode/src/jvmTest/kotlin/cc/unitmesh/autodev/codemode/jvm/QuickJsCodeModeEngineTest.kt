@@ -6,12 +6,16 @@ import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.ai.ToolDeclaration
 import cc.unitmesh.autodev.codemode.*
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
+import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
+import kotlin.time.TimeSource
 
 class QuickJsCodeModeEngineTest {
     private val engine = QuickJsCodeModeEngine()
@@ -94,6 +98,51 @@ class QuickJsCodeModeEngineTest {
         job.join()
         assertEquals("aborted", result.error?.kind)
         assertFalse(QuickJsCodeModeEngine.alive(result.pid!!))
+    }
+
+    @Test fun timeoutFiresWhileAwaitingAHangingHostTool() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement): JsonPrimitive {
+                awaitCancellation()
+            }
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val started = TimeSource.Monotonic.markNow()
+        val result = withTimeout(5_000) {
+            engine.execute(
+                CodeModeRequest(
+                    GuestLanguage.JAVASCRIPT,
+                    "await tools.hang({}); return \"late\";",
+                    listOf(GuestToolSpec("hang", "never returns")),
+                    CodeModeLimits(timeoutMs = 400)
+                ),
+                host,
+                AbortSignal()
+            )
+        }
+        assertEquals("timeout", result.error?.kind)
+        assertTrue(started.elapsedNow().inWholeMilliseconds < 3_000)
+        assertFalse(QuickJsCodeModeEngine.alive(result.pid!!))
+    }
+
+    @Test fun streamingOutputIsBoundedBeforeReturn() = runBlocking {
+        val host = object : CodeModeGuestHost {
+            override suspend fun callTool(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+            override suspend fun discover(name: String, args: kotlinx.serialization.json.JsonElement) = JsonPrimitive("ok")
+        }
+        val result = engine.execute(
+            CodeModeRequest(
+                GuestLanguage.JAVASCRIPT,
+                "for (let i = 0; i < 4000; i++) text('x'.repeat(200)); return 'done';",
+                emptyList()
+            ),
+            host,
+            AbortSignal()
+        )
+        val bytes = result.output.sumOf { it.encodeToByteArray().size + 1 }
+        assertTrue(bytes <= DEFAULT_MAX_BYTES + 64, "accumulated $bytes bytes")
+        assertTrue(result.output.size <= 2000)
+        assertTrue(result.ok, result.error?.message)
     }
 
     @Test fun recursiveCodemodeAndUnknownToolsAreRejectedThroughTheBroker() = runBlocking {

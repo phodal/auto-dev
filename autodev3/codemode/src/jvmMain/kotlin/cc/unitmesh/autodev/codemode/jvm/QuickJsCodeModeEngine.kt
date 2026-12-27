@@ -2,19 +2,24 @@ package cc.unitmesh.autodev.codemode.jvm
 
 import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.codemode.*
+import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_BYTES
+import cc.unitmesh.autodev.coding.tools.DEFAULT_MAX_LINES
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 /**
  * JavaScript engine that runs guest code in QuickJS compiled to WASM.
@@ -40,42 +45,43 @@ class QuickJsCodeModeEngine(
         check(Files.isRegularFile(script)) { "Code Mode sidecar is missing: $script" }
         val process = ProcessBuilder(nodeBinary, script.toString())
             .directory(sidecarHome.toFile())
-            .redirectErrorStream(false)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
         val pid = process.pid()
         val writer = process.outputStream.bufferedWriter()
         val reader = process.inputStream.bufferedReader()
         val writes = Mutex()
-        val output = mutableListOf<String>()
-        val started = System.nanoTime()
+        val output = BoundedOutput()
+        val timedOut = AtomicBoolean(false)
+        drainStderr(process)
         try {
-            val finished = withTimeoutOrNull(request.limits.timeoutMs + 1_000) {
-                coroutineScope {
-                    val abortWatch = launch {
-                        while (!signal.aborted && process.isAlive) {
-                            kotlinx.coroutines.delay(20)
-                        }
-                        if (signal.aborted) {
-                            try {
-                                writes.withLock { writeLine(writer, buildJsonObject { put("type", "abort") }) }
-                            } catch (_: Exception) {
-                            }
-                            stop(process)
-                        }
-                    }
-                    try {
-                        pump(reader, writer, writes, request, host, signal, output)
-                    } finally {
-                        abortWatch.cancel()
+            coroutineScope {
+                val abortWatch = launch {
+                    while (!signal.aborted && process.isAlive) delay(20)
+                    if (signal.aborted) stop(process)
+                }
+                val deadlineWatch = launch {
+                    delay(request.limits.timeoutMs)
+                    if (process.isAlive) {
+                        timedOut.set(true)
+                        stop(process)
                     }
                 }
-            }
-            val elapsedMs = (System.nanoTime() - started) / 1_000_000
-            when {
-                signal.aborted -> CodeModeResult(false, output, error = CodeModeError("aborted", "Code Mode execution aborted"), pid = pid)
-                finished == null || elapsedMs >= request.limits.timeoutMs && !finished.ok ->
-                    CodeModeResult(false, output, error = CodeModeError("timeout", "Code Mode execution timed out"), pid = pid)
-                else -> finished.copy(pid = pid)
+                try {
+                    val finished = pump(reader, writer, writes, request, host, signal, output)
+                    when {
+                        signal.aborted -> CodeModeResult(
+                            false, output.snapshot(), error = CodeModeError("aborted", "Code Mode execution aborted"), pid = pid
+                        )
+                        timedOut.get() -> CodeModeResult(
+                            false, output.snapshot(), error = CodeModeError("timeout", "Code Mode execution timed out"), pid = pid
+                        )
+                        else -> finished.copy(output = output.snapshot(), pid = pid)
+                    }
+                } finally {
+                    abortWatch.cancel()
+                    deadlineWatch.cancel()
+                }
             }
         } finally {
             stop(process)
@@ -89,95 +95,151 @@ class QuickJsCodeModeEngine(
         request: CodeModeRequest,
         host: CodeModeGuestHost,
         signal: AbortSignal,
-        output: MutableList<String>
+        output: BoundedOutput
     ): CodeModeResult = coroutineScope {
-        val ready = readLine(reader) ?: error("Code Mode sidecar exited before ready")
-        check(ready.string("type") == "ready") { "Code Mode sidecar did not become ready" }
-        writes.withLock {
-            writeLine(writer, buildJsonObject {
-                put("type", "start")
-                put("code", request.source)
-                put("timeoutMs", request.limits.timeoutMs)
-                put("memoryLimitBytes", request.limits.memoryLimitBytes)
-                putJsonArray("tools") {
-                    for (tool in request.tools) addJsonObject {
-                        put("name", tool.name)
-                        put("description", tool.description)
+        val calls = mutableListOf<Job>()
+        try {
+            val ready = readLine(reader) ?: error("Code Mode sidecar exited before ready")
+            check(ready.string("type") == "ready") { "Code Mode sidecar did not become ready" }
+            writes.withLock {
+                writeLine(writer, buildJsonObject {
+                    put("type", "start")
+                    put("code", request.source)
+                    put("timeoutMs", request.limits.timeoutMs)
+                    put("memoryLimitBytes", request.limits.memoryLimitBytes)
+                    putJsonArray("tools") {
+                        for (tool in request.tools) addJsonObject {
+                            put("name", tool.name)
+                            put("description", tool.description)
+                        }
                     }
-                }
-            })
-        }
-        while (true) {
-            if (signal.aborted) {
-                return@coroutineScope CodeModeResult(false, output, error = CodeModeError("aborted", "Code Mode execution aborted"))
+                })
             }
-            val message = readLine(reader) ?: return@coroutineScope CodeModeResult(
-                false, output, error = CodeModeError("sandbox", "Code Mode sidecar exited unexpectedly")
-            )
-            when (message.string("type")) {
-                "output" -> output.add(message.string("text").orEmpty())
-                "call" -> {
-                    val id = message["id"]!!.jsonPrimitive.int
-                    val kind = message.string("kind")
-                    val name = message.string("name").orEmpty()
-                    val args = message["args"] ?: JsonObject(emptyMap())
-                    launch {
-                        val reply = try {
-                            val value = if (kind == "discover") host.discover(name, args) else host.callTool(name, args)
-                            buildJsonObject {
-                                put("type", "result")
-                                put("id", id)
-                                put("ok", true)
-                                put("value", value)
+            while (true) {
+                if (signal.aborted) {
+                    return@coroutineScope CodeModeResult(
+                        false, output.snapshot(), error = CodeModeError("aborted", "Code Mode execution aborted")
+                    )
+                }
+                val message = readLine(reader) ?: return@coroutineScope CodeModeResult(
+                    false, output.snapshot(), error = CodeModeError("sandbox", "Code Mode sidecar exited unexpectedly")
+                )
+                when (message.string("type")) {
+                    "output" -> output.add(message.string("text").orEmpty())
+                    "call" -> {
+                        val id = message["id"]!!.jsonPrimitive.int
+                        val kind = message.string("kind")
+                        val name = message.string("name").orEmpty()
+                        val args = message["args"] ?: JsonObject(emptyMap())
+                        calls += launch {
+                            val reply = try {
+                                val value = if (kind == "discover") host.discover(name, args) else host.callTool(name, args)
+                                buildJsonObject {
+                                    put("type", "result")
+                                    put("id", id)
+                                    put("ok", true)
+                                    put("value", value)
+                                }
+                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                buildJsonObject {
+                                    put("type", "result")
+                                    put("id", id)
+                                    put("ok", false)
+                                    put("error", failure.message ?: failure.javaClass.simpleName)
+                                }
                             }
-                        } catch (failure: Exception) {
-                            buildJsonObject {
-                                put("type", "result")
-                                put("id", id)
-                                put("ok", false)
-                                put("error", failure.message ?: failure.javaClass.simpleName)
+                            try {
+                                writes.withLock { writeLine(writer, reply) }
+                            } catch (_: Exception) {
                             }
                         }
-                        writes.withLock { writeLine(writer, reply) }
                     }
-                }
-                "done" -> {
-                    val ok = message["ok"] == JsonPrimitive(true)
-                    val payload = message.string("payload").orEmpty()
-                    return@coroutineScope if (ok) {
-                        val value = payload.takeIf { it.isNotEmpty() }?.let { Json.parseToJsonElement(it) }
-                        CodeModeResult(true, output.toList(), value)
-                    } else {
-                        CodeModeResult(false, output.toList(), error = parseError(payload))
+                    "done" -> {
+                        val ok = message["ok"] == JsonPrimitive(true)
+                        val payload = message.string("payload").orEmpty()
+                        return@coroutineScope if (ok) {
+                            val value = payload.takeIf { it.isNotEmpty() }?.let { Json.parseToJsonElement(it) }
+                            CodeModeResult(true, output.snapshot(), value)
+                        } else {
+                            CodeModeResult(false, output.snapshot(), error = parseError(payload))
+                        }
                     }
+                    "crash" -> return@coroutineScope CodeModeResult(
+                        false, output.snapshot(),
+                        error = CodeModeError("sandbox", message.string("message") ?: "Code Mode sidecar crashed")
+                    )
                 }
-                "crash" -> return@coroutineScope CodeModeResult(
-                    false, output.toList(),
-                    error = CodeModeError("sandbox", message.string("message") ?: "Code Mode sidecar crashed")
-                )
             }
+            error("Code Mode sidecar loop ended")
+        } finally {
+            calls.forEach { it.cancel() }
         }
-        error("Code Mode sidecar loop ended")
     }
 
     companion object {
+        const val MAX_IPC_LINE_CHARS = 256 * 1024
+
         fun stop(process: Process) {
-            if (!process.isAlive) {
+            val children = process.descendants().toList()
+            if (process.isAlive) {
+                process.destroy()
+                if (!process.waitFor(1, TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(2, TimeUnit.SECONDS)
+                }
+            } else {
                 process.waitFor(1, TimeUnit.SECONDS)
-                return
             }
-            process.destroy()
-            if (!process.waitFor(1, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
-                process.waitFor(2, TimeUnit.SECONDS)
-            }
-            process.descendants().forEach { child ->
+            for (child in children) {
                 child.destroyForcibly()
             }
         }
 
         fun alive(pid: Long) = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+
+        private fun drainStderr(process: Process) {
+            thread(name = "codemode-sidecar-stderr", isDaemon = true) {
+                process.errorStream.use { stream ->
+                    val buffer = ByteArray(4096)
+                    var kept = 0
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        kept += read
+                        if (kept > 64 * 1024) {
+                            // Keep draining so a noisy sidecar cannot fill the pipe.
+                        }
+                    }
+                }
+            }
+        }
     }
+}
+
+internal class BoundedOutput(
+    private val maxLines: Int = DEFAULT_MAX_LINES,
+    private val maxBytes: Int = DEFAULT_MAX_BYTES
+) {
+    private val items = mutableListOf<String>()
+    private var bytes = 0
+    var truncated: Boolean = false
+        private set
+
+    fun add(text: String) {
+        if (truncated) return
+        val clipped = if (text.length > maxBytes) text.take(maxBytes) else text
+        val size = clipped.encodeToByteArray().size
+        if (items.size >= maxLines || bytes + size > maxBytes) {
+            truncated = true
+            return
+        }
+        items.add(clipped)
+        bytes += size + 1
+    }
+
+    fun snapshot(): List<String> = items.toList()
 }
 
 class JvmCodeModeEngines(
@@ -217,7 +279,11 @@ object SidecarHome {
 }
 
 private suspend fun readLine(reader: BufferedReader): JsonObject? = withContext(Dispatchers.IO) {
-    reader.readLine()?.let { Json.parseToJsonElement(it).jsonObject }
+    val line = reader.readLine() ?: return@withContext null
+    if (line.length > QuickJsCodeModeEngine.MAX_IPC_LINE_CHARS) {
+        error("Code Mode sidecar sent an oversized IPC line")
+    }
+    Json.parseToJsonElement(line).jsonObject
 }
 
 private fun writeLine(writer: BufferedWriter, message: JsonObject) {
