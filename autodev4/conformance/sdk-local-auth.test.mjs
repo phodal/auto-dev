@@ -73,7 +73,12 @@ test("named and native getAuth use only local registration and stay offline", as
 
   const nativeOverride = await runtime.getAuth("native", { apiKey: "call-key", env: { HOME: "scoped" } });
   assert.equal(nativeOverride.auth.apiKey, "call-key");
-  assert.equal(seen[1].credential, "call-key");
+  // Offline registration may also check availability with an empty credential.
+  assert.deepEqual(seen.filter(entry => entry.credential != null).map(entry => entry.credential), ["call-key"]);
+  assert.deepEqual(seen.filter(entry => entry.env != null), [
+    { env: "scoped", file: false, credential: "call-key" },
+  ]);
+  assert.ok(seen.every(entry => entry.file === false));
 
   named.auth.apiKey = "mutated";
   assert.equal((await runtime.getAuth("local")).auth.apiKey, "local-key");

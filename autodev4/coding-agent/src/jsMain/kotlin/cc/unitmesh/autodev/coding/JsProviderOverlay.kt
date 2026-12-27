@@ -23,7 +23,8 @@ internal class JsProviderOverlay(
         if (native != null && missing(catalog) && missing(extension) && listsViaGetModels(native)) return native
         val provider: dynamic = json(
             "id" to id,
-            "name" to (text(extension?.name) ?: text(catalog?.name) ?: text(native?.name) ?: id),
+            "name" to (text(extension?.name) ?: text(catalog?.name) ?: text(native?.name)
+                ?: text(extension?.oauth?.name) ?: id),
         )
         val baseUrl = text(extension?.baseUrl) ?: text(catalog?.baseUrl) ?: text(native?.baseUrl)
         if (baseUrl != null) provider.baseUrl = baseUrl
@@ -37,9 +38,24 @@ internal class JsProviderOverlay(
         }
         for (name in listOf("chatApis", "imageApis", "classifierApis")) copyField(provider, name)
         for (name in listOf(
-            "filterModels", "filterAllModels", "refreshModels", "refreshModelsAuth",
+            "filterModels", "filterAllModels",
             "fetchDeferred", "cancelDeferred",
         )) passthrough(provider, name)
+        if (hasFn(native, "refreshModels") || hasFn(extension, "refreshModels")) {
+            if (!hasFn(extension, "refreshModels")) provider.refreshModelsAuth = native?.refreshModelsAuth
+            provider.refreshModels = { context: dynamic ->
+                startPromise {
+                    val base = if (hasFn(native, "refreshModels")) resolve(native.refreshModels(context)) else undefined
+                    when {
+                        context.signal?.aborted == true -> undefined
+                        hasFn(extension, "refreshModels") -> resolve(extension.refreshModels(context))
+                        // An explicit model list takes precedence over a base refresh.
+                        isArray(extension?.models) -> undefined
+                        else -> base
+                    }
+                }
+            }
+        }
         if (holdsOperation("image")) {
             provider.generateImages = { model: dynamic, context: dynamic, options: dynamic ->
                 dispatchOperation("image", model, context, options)
@@ -111,7 +127,7 @@ internal class JsProviderOverlay(
         val copy = catalogCopy(model)
         if (catalog?.baseUrl != null) copy.baseUrl = catalog.baseUrl
         if (catalog?.compat != null && modelType(copy) == "chat") {
-            copy.compat = js("Object").assign(json(), copy.compat ?: json(), catalog.compat)
+            copy.compat = mergeCompat(copy.compat, catalog.compat)
         }
         if (modelType(copy) == "classifier") {
             val compat = systemOneCompat(catalog?.compat)
@@ -134,7 +150,8 @@ internal class JsProviderOverlay(
             existing.find { modelType(it) == type && it.id == idValue }
         } else {
             existing.find { modelType(it) == type && it.id == idValue }
-                ?: existing.find { modelType(it) == type && it.api == apiHint }
+                ?: existing.find { modelType(it) == type && apiHint != null && it.api == apiHint }
+                ?: (if (type == "chat") existing.find { modelType(it) == "chat" && it.api == "openai-completions" } else null)
                 ?: existing.find { modelType(it) == type }
         }
         val api = text(definition?.api) ?: (if (type == "chat") text(layer?.api) else null) ?: text(defaults?.api)
@@ -145,7 +162,7 @@ internal class JsProviderOverlay(
         checkApiType(idValue, type, api!!)
         val baseUrl = text(definition?.baseUrl) ?: text(layer?.baseUrl) ?: text(defaults?.baseUrl) ?:
             text(catalog?.baseUrl) ?: text(native?.baseUrl)
-        require(!baseUrl.isNullOrBlank() || hasFn(extension, "stream") || hasFn(extension, "streamSimple") ||
+        require(!baseUrl.isNullOrBlank() || hasFn(extension, "stream") || ownStreamSimple() ||
             hasFn(extension, "classify") || hasFn(extension, "generateImages") || extension?.images != null ||
             extension?.classifiers != null) {
             if (type == "chat") "Provider $id: baseUrl is required when defining custom models."
@@ -162,6 +179,10 @@ internal class JsProviderOverlay(
             "input" to 0, "output" to 0, "cacheRead" to 0, "cacheWrite" to 0,
         )
         if (type == "image" && copy.output == null) copy.output = defaults?.output ?: arrayOf("image")
+        if (type == "chat" && catalogLayer) {
+            val compat = mergeCompat(layer?.compat, copy.compat)
+            if (!missing(compat)) copy.compat = compat
+        }
         if (type == "classifier" && catalogLayer) {
             val compat = systemOneCompat(layer?.compat)
             if (compat != null || copy.compat != null) {
@@ -186,9 +207,38 @@ internal class JsProviderOverlay(
         }
         if (override.headers != null) copy.headers = mergeHeaders(copy.headers, override.headers)
         if (override.cost != null) copy.cost = js("Object").assign(json(), copy.cost ?: json(), override.cost)
-        if (override.compat != null) copy.compat = js("Object").assign(json(), copy.compat ?: json(), override.compat)
+        if (!missing(override.thinkingLevelMap)) {
+            copy.thinkingLevelMap = js("Object").assign(
+                json(), if (missing(copy.thinkingLevelMap)) json() else copy.thinkingLevelMap, override.thinkingLevelMap,
+            )
+        }
+        if (!missing(override.promptCache)) {
+            copy.promptCache = js("Object").assign(
+                json(), if (missing(copy.promptCache)) json() else copy.promptCache, override.promptCache,
+            )
+        }
+        if (!missing(override.samplingParams)) {
+            copy.samplingParams = js("Object").assign(
+                json(), if (missing(copy.samplingParams)) json() else copy.samplingParams, override.samplingParams,
+            )
+        }
+        if (!missing(override.samplingParamsByThinkingLevel)) {
+            copy.samplingParamsByThinkingLevel = mergeSamplingByLevel(
+                copy.samplingParamsByThinkingLevel, override.samplingParamsByThinkingLevel,
+            )
+        }
+        if (override.compat != null) copy.compat = mergeCompat(copy.compat, override.compat)
         if (override.inputLimits != null) copy.inputLimits = mergeInputLimits(copy.inputLimits, override.inputLimits)
         return copy
+    }
+
+    private fun ownStreamSimple(): Boolean =
+        hasFn(extension, "streamSimple") && extension.streamSimple !== transport
+
+    private fun ownCallback(name: String): dynamic {
+        val callback = if (extension == null) null else extension[name]
+        if (callback == null || jsTypeOf(callback) != "function" || callback === transport) return null
+        return callback
     }
 
     private fun implementsApi(model: dynamic): Boolean {
@@ -258,7 +308,7 @@ internal class JsProviderOverlay(
     private fun implementsType(type: String, api: String): Boolean {
         if (listedHas(if (knownApis == null) null else knownApis[type], api)) return true
         if (type != "chat" && lookupHostApiProvider(apiProviders, type, api) != null) return true
-        if (type == "chat" && hasFn(extension, "streamSimple") && text(extension?.api) == api) return true
+        if (type == "chat" && ownStreamSimple() && text(extension?.api) == api) return true
         if (type == "image" && extension?.images != null && extension.images[api] != null) return true
         if (type == "classifier" && extension?.classifiers != null && extension.classifiers[api] != null) return true
         val listed = when (type) {
@@ -272,7 +322,7 @@ internal class JsProviderOverlay(
 
     private fun streamWith(simple: Boolean, model: dynamic, context: dynamic, options: dynamic): dynamic {
         val api = text(model?.api)
-        if (hasFn(extension, "streamSimple") && api != null && api == text(extension?.api)) {
+        if (ownStreamSimple() && api != null && api == text(extension?.api)) {
             return extension.streamSimple.call(extension, model, context, options)
         }
         if (native != null && implementsApi(model)) {
@@ -286,13 +336,11 @@ internal class JsProviderOverlay(
         if (jsTypeOf(transport) == "function") return transport(model, context, options)
         if (native == null) {
             val callback = if (simple) {
-                extension?.streamSimple ?: extension?.stream
+                ownCallback("streamSimple") ?: ownCallback("stream")
             } else {
-                extension?.stream ?: extension?.streamSimple
+                ownCallback("stream") ?: ownCallback("streamSimple")
             }
-            if (callback != null && jsTypeOf(callback) == "function") {
-                return callback.call(extension, model, context, options)
-            }
+            if (callback != null) return callback.call(extension, model, context, options)
         }
         error("No API provider registered for api: ${api ?: "unknown"}")
     }
@@ -559,6 +607,37 @@ private fun systemOneCompat(compat: dynamic): dynamic {
     if (!missing(imageInput)) next.imageInput = imageInput
     if (!missing(sendImageOptInHeader)) next.sendImageOptInHeader = sendImageOptInHeader
     return next
+}
+
+private fun mergeCompat(base: dynamic, override: dynamic): dynamic {
+    if (missing(override)) return base
+    val merged: dynamic = js("Object").assign(json(), base ?: json(), override)
+    for (key in listOf("openRouterRouting", "vercelGatewayRouting", "chatTemplateKwargs", "chatTemplateArgs")) {
+        val baseValue = if (missing(base)) null else base[key]
+        val overrideValue = override[key]
+        val baseObject = baseValue != null && jsTypeOf(baseValue) == "object"
+        val overrideObject = overrideValue != null && jsTypeOf(overrideValue) == "object"
+        if (baseObject || overrideObject) {
+            merged[key] = js("Object").assign(
+                json(),
+                if (baseObject) baseValue else json(),
+                if (overrideObject) overrideValue else json(),
+            )
+        }
+    }
+    return merged
+}
+
+private fun mergeSamplingByLevel(base: dynamic, override: dynamic): dynamic {
+    if (missing(override)) return base
+    val merged: dynamic = js("Object").assign(json(), base ?: json())
+    for (level in listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")) {
+        val params = override[level]
+        if (missing(params)) continue
+        val current = if (missing(base) || missing(base[level])) json() else base[level]
+        merged[level] = js("Object").assign(json(), current, params)
+    }
+    return merged
 }
 
 private fun mergeInputLimits(base: dynamic, override: dynamic): dynamic {

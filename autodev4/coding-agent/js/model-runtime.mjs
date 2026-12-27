@@ -29,9 +29,9 @@ export class ModelRuntime extends JsModelRuntime {
     const modelsPath = options.modelsPath;
     if (modelsPath != null) {
       const loader = await import("./model-config.mjs");
-      if (typeof loader.loadModelsConfig !== "function") throw new Error("Model catalog loader is missing");
-      next.modelsConfig = await loader.loadModelsConfig(modelsPath);
-      next.catalogLoader = () => loader.loadModelsConfig(modelsPath);
+      if (typeof loader.loadRuntimeCatalog !== "function") throw new Error("Model catalog loader is missing");
+      next.modelsConfig = await loader.loadRuntimeCatalog(modelsPath);
+      next.catalogLoader = () => loader.loadRuntimeCatalog(modelsPath);
     }
     const runtime = new this(next);
     if (typeof runtime.startup !== "function") throw new Error("Kotlin ModelRuntime.startup is missing");

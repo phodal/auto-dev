@@ -4,7 +4,7 @@ package cc.unitmesh.autodev.coding
 
 import kotlin.js.json
 
-/** Validate both SDK and service options before a host opens the file. */
+/** Validate both SDK and service catalog locations before a host opens the path. */
 @JsExport
 fun jsCatalogPath(value: dynamic): String? {
     if (value == null) return null
@@ -18,6 +18,14 @@ fun jsCatalogPath(value: dynamic): String? {
     require('\u0000' !in path && ".." !in parts) { "modelsPath must not contain path traversal" }
     val name = parts.last().lowercase()
     require(name != "auth.json" && !name.startsWith(".env")) { "modelsPath must not point to credential files" }
+    return path
+}
+
+/** Regular files and missing catalog paths must still be JSON files. Directories are classified later. */
+@JsExport
+fun jsCatalogFilePath(value: dynamic): String? {
+    val path = jsCatalogPath(value) ?: return null
+    val name = path.split('/', '\\').last().lowercase()
     require(name.endsWith(".json")) { "modelsPath must be a JSON file" }
     return path
 }

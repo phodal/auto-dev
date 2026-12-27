@@ -67,12 +67,54 @@ internal fun credSyncError(providerId: String, operation: String, credential: dy
 internal fun credSignal(signal: dynamic): dynamic =
     if (credMissing(signal)) js("new AbortController().signal") else signal
 
+/** In-memory runtime API keys. Values never go to the persistent store. */
+internal class JsCredentialOverrides {
+    private val values = linkedMapOf<String, String>()
+
+    fun has(providerId: String): Boolean = values.containsKey(providerId)
+
+    fun set(providerId: String, apiKey: String) {
+        values[providerId] = apiKey
+    }
+
+    fun remove(providerId: String) {
+        values.remove(providerId)
+    }
+
+    fun get(providerId: String): String? = values[providerId]
+
+    fun ids(): List<String> = values.keys.toList()
+}
+
+/** Tracks store writes that have started and are not yet committed or failed. */
+internal class JsCredentialPending {
+    private val pending = mutableListOf<Promise<dynamic>>()
+
+    fun track(mutation: Promise<dynamic>) {
+        pending.add(mutation)
+        mutation.then<dynamic>({
+            pending.remove(mutation)
+            undefined
+        }, {
+            pending.remove(mutation)
+            undefined
+        })
+    }
+
+    fun snapshot(): List<Promise<dynamic>> = pending.toList()
+
+    suspend fun settled() {
+        val writes = pending.toList()
+        for (item in writes) credAwait(item.catch { undefined })
+    }
+}
+
 /** Injected credential store overlay. Runtime keys stay in memory and never touch disk. */
 internal class JsCredentialSession(store: dynamic) {
     val store: dynamic = store
     val enabled: Boolean = credPresent(store)
-    private val overrides = linkedMapOf<String, String>()
-    private val pending = mutableListOf<Promise<dynamic>>()
+    private val overrides = JsCredentialOverrides()
+    private val pending = JsCredentialPending()
 
     init {
         if (enabled) {
@@ -83,10 +125,10 @@ internal class JsCredentialSession(store: dynamic) {
         }
     }
 
-    fun hasRuntimeApiKey(providerId: String): Boolean = overrides.containsKey(providerId)
+    fun hasRuntimeApiKey(providerId: String): Boolean = overrides.has(providerId)
 
     fun setRuntimeApiKey(providerId: String, apiKey: String) {
-        overrides[providerId] = apiKey
+        overrides.set(providerId, apiKey)
     }
 
     fun removeRuntimeApiKey(providerId: String) {
@@ -95,7 +137,7 @@ internal class JsCredentialSession(store: dynamic) {
 
     suspend fun read(providerId: String, signal: dynamic): dynamic {
         credAbort(signal)
-        val overlay = overrides[providerId]
+        val overlay = overrides.get(providerId)
         if (overlay != null) return json("type" to "api_key", "key" to overlay)
         if (!enabled) return undefined
         try {
@@ -122,7 +164,7 @@ internal class JsCredentialSession(store: dynamic) {
                 }
             }
         }
-        for (id in overrides.keys) entries[id] = json("providerId" to id, "type" to "api_key")
+        for (id in overrides.ids()) entries[id] = json("providerId" to id, "type" to "api_key")
         return entries.values.toTypedArray()
     }
 
@@ -193,19 +235,11 @@ internal class JsCredentialSession(store: dynamic) {
     }
 
     suspend fun settled() {
-        val writes = pending.toList()
-        for (item in writes) credAwait(item.catch { undefined })
+        pending.settled()
     }
 
     private fun track(mutation: Promise<dynamic>) {
-        pending.add(mutation)
-        mutation.then<dynamic>({
-            pending.remove(mutation)
-            undefined
-        }, {
-            pending.remove(mutation)
-            undefined
-        })
+        pending.track(mutation)
     }
 
     private suspend fun waitCommitted(mutation: Promise<dynamic>, signal: dynamic, started: () -> Boolean) {

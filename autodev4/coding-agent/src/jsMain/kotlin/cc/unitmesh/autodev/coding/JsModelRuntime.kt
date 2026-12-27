@@ -5,8 +5,11 @@ package cc.unitmesh.autodev.coding
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
 import cc.unitmesh.autodev.ai.JsEventStream
+import cc.unitmesh.autodev.ai.identity.ClientIdentityTarget
+import cc.unitmesh.autodev.ai.identity.getOpenCodeSessionHeaders
 import kotlin.js.Date
 import kotlin.js.Promise
+import kotlin.js.asDynamic
 import kotlin.js.json
 
 private fun missing(options: dynamic, name: String): Boolean {
@@ -22,6 +25,7 @@ class JsModelRuntime(options: dynamic) {
     private val apiProviders: dynamic = options?.apiProviders
     private val publications = JsModelPublications(options?.modelsStore)
     private val providers = linkedMapOf<String, JsRuntimeProvider>()
+    private val builtins = linkedMapOf<String, dynamic>()
     private val natives = linkedMapOf<String, dynamic>()
     private val configs = linkedMapOf<String, dynamic>()
     private val catalogs = linkedMapOf<String, dynamic>()
@@ -45,6 +49,11 @@ class JsModelRuntime(options: dynamic) {
     private var availabilityError: String? = null
     private var availabilitySeq = 0
     private val providerSeq = mutableMapOf<String, Int>()
+    private var registrationEpoch = 0
+    private val registrationOptions = json("allowNetwork" to false)
+    private var registrationQueued = false
+    private var registrationRefreshEpoch = 0
+    private var registrationRefreshInFlight: Promise<dynamic>? = null
     private val ready: Promise<dynamic>
     private val sync = JsCredentialSync(credentials, lifetime, publications, { id -> providers[id] }) { providerId, signal ->
         synchronizeProvider(providerId, signal)
@@ -56,12 +65,19 @@ class JsModelRuntime(options: dynamic) {
         require(missing(opts, "authPath")) { "Disk credential storage is not supported" }
         require(missing(opts, "modelsStorePath")) { "Disk model store is not supported" }
         require(missing(opts, "catalogBaseUrl")) { "Remote catalog lookup is not supported" }
+        if (opts.builtinProviders != null) {
+            require(js("Array").isArray(opts.builtinProviders) == true) { "Expected a list of built-in providers" }
+            for (provider in opts.builtinProviders.unsafeCast<Array<dynamic>>()) {
+                val id = provider?.id as? String
+                require(!id.isNullOrBlank() && id !in builtins) { "Expected a unique built-in provider id" }
+                builtins[id] = provider
+                natives[id] = provider
+            }
+        }
         val loaded = catalogFromOptions(opts)
         catalogError = catalogErrorText(loaded.getError())
-        for (id in loaded.getProviderIds()) {
-            catalogs[id] = loaded.getProvider(id)
-            bindProvider(id, strict = false)
-        }
+        for (id in loaded.getProviderIds()) catalogs[id] = loaded.getProvider(id)
+        for (id in builtins.keys + catalogs.keys) bindProvider(id, strict = false)
         opts.signal?.throwIfAborted?.call(opts.signal)
         rebuild()
         ready = startPromise {
@@ -89,21 +105,19 @@ class JsModelRuntime(options: dynamic) {
         val effective = js("Object").assign(json(), previous ?: json())
         val keys: Array<String> = js("Object").keys(config)
         for (key in keys) if (config[key] !== undefined) effective[key] = config[key]
-        if (natives[id] == null && effective.stream == null && effective.streamSimple == null &&
-            jsTypeOf(transport) == "function"
-        ) {
-            effective.streamSimple = transport
-        }
         val isolated = isolateOverlayConfig(effective)
         val native = natives[id]
         if (native == null) {
             val catalogModels = catalogs[id]?.models
             val hasCatalog = js("Array").isArray(catalogModels) == true && catalogModels.length > 0
-            require(js("Array").isArray(isolated.models) == true || hasCatalog ||
-                jsTypeOf(isolated.refreshModels) == "function"
-            ) {
+            val hasModels = js("Array").isArray(isolated.models) == true
+            val hasRefresh = jsTypeOf(isolated.refreshModels) == "function"
+            val hasStream = jsTypeOf(isolated.streamSimple) == "function" || jsTypeOf(isolated.stream) == "function"
+            require(hasModels || hasCatalog || hasRefresh || hasStream) {
                 "Provider $id needs model definitions"
             }
+            // Catalog-less stream callbacks still need an array so rebuild can list the provider.
+            if (!hasModels && !hasCatalog && !hasRefresh) isolated.models = emptyArray<dynamic>()
         }
         replaceProvider(id, native, isolated, strict = true)
     }
@@ -123,7 +137,7 @@ class JsModelRuntime(options: dynamic) {
 
     fun unregisterProvider(providerId: String) {
         ensureOpen()
-        replaceProvider(providerId, null, null, strict = false)
+        replaceProvider(providerId, builtins[providerId], null, strict = false)
     }
 
     fun getProvider(providerId: String): dynamic {
@@ -138,19 +152,43 @@ class JsModelRuntime(options: dynamic) {
 
     fun getProviders(): Array<dynamic> = providers.keys.map { getProvider(it) }.toTypedArray()
 
-    fun getRegisteredNativeProvider(providerId: String): dynamic = natives[providerId] ?: undefined
+    fun getRegisteredNativeProvider(providerId: String): dynamic =
+        if (natives[providerId] === builtins[providerId]) undefined else natives[providerId] ?: undefined
 
-    fun getRegisteredProviderIds(): Array<String> {
-        val ids = linkedSetOf<String>()
-        ids.addAll(natives.keys)
-        ids.addAll(catalogs.keys)
-        ids.addAll(configs.keys)
-        return ids.toTypedArray()
+    fun getRegisteredProviderConfig(providerId: String): dynamic =
+        if (configs.containsKey(providerId)) isolateOverlayConfig(configs[providerId]) else undefined
+
+    fun getRegisteredProviderIds(): Array<String> =
+        (configs.keys + natives.keys.filter { natives[it] !== builtins[it] }).toTypedArray()
+
+    fun getProviderAuthStatus(providerId: String): dynamic {
+        if (credentials.hasRuntimeApiKey(providerId)) return json("configured" to true, "source" to "runtime")
+        if (providerId in stored) return json("configured" to (providerId in configured), "source" to "stored")
+        val overlay = configs[providerId]?.apiKey
+        val key = overlay ?: catalogs[providerId]?.apiKey
+        if (key != null) {
+            if (envRef(key)) return json("configured" to false)
+            return json("configured" to true, "source" to if (overlay != null) "fallback" else "models_json_key")
+        }
+        val check = auth[providerId] ?: return json("configured" to false)
+        return json("configured" to true, "source" to "environment", "label" to check.source)
+    }
+
+    fun getCompatibilityRequestConfig(model: dynamic): dynamic {
+        val provider = model.provider as String
+        val base = catalogs[provider]
+        val extension = configs[provider]
+        val headers = resolveHeaders(mergeHeaders(base?.headers, extension?.headers), undefined)
+        val configured = mergeHeaders(headers, configuredModelHeaders(model, undefined))
+        return json(
+            "headers" to (mergeHeaders(model?.headers, configured) ?: undefined),
+            "authHeader" to (extension?.authHeader ?: base?.authHeader ?: false),
+        )
     }
 
     fun streamDeferred(model: dynamic, handle: dynamic, options: dynamic = undefined): dynamic =
-        openStream(model, null, options) { catalog, _, request ->
-            val prepared = prepareDeferred(catalog, request)
+        openStream(model, null, options, allowAdHoc = false) { requested, target, _, request ->
+            val prepared = prepareDeferred(requested, target.model, request)
             val fetch = prepared.provider.fetchDeferred
             require(jsTypeOf(fetch) == "function") {
                 "Provider ${prepared.model.provider} does not support deferred responses"
@@ -162,7 +200,8 @@ class JsModelRuntime(options: dynamic) {
         streamDeferred(model, handle, options).result().unsafeCast<Promise<dynamic>>()
 
     fun cancelDeferred(model: dynamic, handle: dynamic, options: dynamic = undefined): Promise<dynamic> = startPromise {
-        val prepared = prepareDeferred(model, options)
+        ensureOpen()
+        val prepared = prepareDeferred(model, lookup(model, allowAdHoc = false).model, options)
         val cancel = prepared.provider.cancelDeferred
         require(cancel != null && jsTypeOf(cancel) == "function") {
             "Provider ${prepared.model.provider} does not support deferred responses"
@@ -365,16 +404,20 @@ class JsModelRuntime(options: dynamic) {
     }
 
     fun stream(model: dynamic, context: dynamic, options: dynamic = undefined): dynamic =
-        openStream(model, context, options) { catalog, transcript, request ->
+        openStream(model, context, options, allowAdHoc = true) { requested, selected, transcript, request ->
+            val catalog = selected.model
             if (jsIsVirtualModel(catalog)) {
                 error("Virtual model ${catalog.provider}/${catalog.id} must be routed before streaming")
             }
-            dispatch(false, catalog, transcript, request)
+            dispatch(false, requested, catalog, transcript, request, selected.owner)
         }
 
     fun streamSimple(model: dynamic, context: dynamic, options: dynamic = undefined): dynamic =
-        openStream(model, context, options) { catalog, transcript, request ->
-            if (!jsIsVirtualModel(catalog)) return@openStream dispatch(true, catalog, transcript, request)
+        openStream(model, context, options, allowAdHoc = true) { requested, selected, transcript, request ->
+            val catalog = selected.model
+            if (!jsIsVirtualModel(catalog)) {
+                return@openStream dispatch(true, requested, catalog, transcript, request, selected.owner)
+            }
             val route = resolved(catalog, transcript.messages, json(
                 "reason" to "direct",
                 "thinkingLevel" to (request?.reasoning ?: "off"),
@@ -382,14 +425,14 @@ class JsModelRuntime(options: dynamic) {
             ))
             val routed = route.model
             val limit = (routed.maxTokens as? Number)?.toInt() ?: 0
-            val requested = (request?.maxTokens as? Number)?.toInt()
+            val maxTokens = (request?.maxTokens as? Number)?.toInt()
             val next = js("Object").assign(json(), request ?: json())
-            if (requested != null && limit > 0) next.maxTokens = minOf(requested, limit)
+            if (maxTokens != null && limit > 0) next.maxTokens = minOf(maxTokens, limit)
             next.reasoning = if (route.thinkingLevel == "off") undefined else route.thinkingLevel
             if (routed.provider != catalog.provider) {
                 js("delete next.apiKey; delete next.headers; delete next.env; delete next.authorization")
             }
-            dispatch(true, routed, transcript, next)
+            dispatch(true, requested, routed, transcript, next)
         }
 
     fun complete(model: dynamic, context: dynamic, options: dynamic = undefined): Promise<dynamic> =
@@ -398,43 +441,53 @@ class JsModelRuntime(options: dynamic) {
     fun completeSimple(model: dynamic, context: dynamic, options: dynamic = undefined): Promise<dynamic> =
         streamSimple(model, context, options).result()
 
-    fun refresh(options: dynamic = undefined): Promise<dynamic> = startPromise {
-        if (closed || lifetime.signal.aborted == true) {
-            return@startPromise json("aborted" to true, "errors" to js("new Map()"))
-        }
-        resolve(ready)
-        val signal = combine(options?.signal)
-        val selected = selectedProviders(options?.providers)
-        // Disk catalog reload is independent of caller cancellation, matching Pi.
-        reloadCatalog(selected)
-        if (closed || lifetime.signal.aborted == true) {
-            return@startPromise json("aborted" to true, "errors" to js("new Map()"))
-        }
-        val records = providers.values.filter { selected == null || selected.contains(it.id) }
-        val network = options?.allowNetwork == true
-        // Delegate authorized refresh to installed providers. There is no ambient remote catalog.
-        require(!network || records.isNotEmpty()) { "Network model refresh is not supported" }
-        val errors = sync.refreshModels(records, network, signal, ::publishModels)
-        rebuild()
-        if (selected != null) {
-            available = filteredAvailable(available)
-            for (providerId in selected) {
+    fun refresh(options: dynamic = undefined): Promise<dynamic> {
+        joinRegistrationRefresh(options)?.let { return it }
+        val tracking = options === registrationOptions
+        if (tracking) registrationQueued = true
+        val pending = startPromise {
+            if (closed || lifetime.signal.aborted == true) {
+                return@startPromise json("aborted" to true, "errors" to js("new Map()"))
+            }
+            resolve(ready)
+            if (tracking) registrationQueued = false
+            val signal = combine(options?.signal)
+            val selected = selectedProviders(options?.providers)
+            // Disk catalog reload is independent of caller cancellation, matching Pi.
+            reloadCatalog(selected)
+            if (closed || lifetime.signal.aborted == true) {
+                return@startPromise json("aborted" to true, "errors" to js("new Map()"))
+            }
+            recomposeProviders(selected)
+            if (tracking) registrationRefreshEpoch = registrationEpoch
+            val records = providers.values.filter { selected == null || selected.contains(it.id) }
+            val network = options?.allowNetwork == true
+            // Delegate authorized refresh to installed providers. There is no ambient remote catalog.
+            require(!network || records.isNotEmpty()) { "Network model refresh is not supported" }
+            val errors = sync.refreshModels(records, network, signal, ::publishModels)
+            rebuild()
+            if (selected != null) {
+                available = filteredAvailable(available)
+                for (providerId in selected) {
+                    try {
+                        refreshProviderAvailability(providerId, signal)
+                    } catch (error: Throwable) {
+                        if (signal?.aborted != true) errors.set(providerId, error)
+                    } catch (error: dynamic) {
+                        if (signal?.aborted != true) errors.set(providerId, error)
+                    }
+                }
+            } else {
                 try {
-                    refreshProviderAvailability(providerId, signal)
-                } catch (error: Throwable) {
-                    if (signal?.aborted != true) errors.set(providerId, error)
-                } catch (error: dynamic) {
-                    if (signal?.aborted != true) errors.set(providerId, error)
+                    refreshAllAvailability(signal)
+                } catch (_: Throwable) {
+                } catch (_: dynamic) {
                 }
             }
-        } else {
-            try {
-                refreshAllAvailability(signal)
-            } catch (_: Throwable) {
-            } catch (_: dynamic) {
-            }
+            json("aborted" to (signal?.aborted == true), "errors" to errors)
         }
-        json("aborted" to (signal?.aborted == true), "errors" to errors)
+        if (tracking) trackRegistrationRefresh(pending)
+        return pending
     }
 
     fun close(): Promise<dynamic> = dispose()
@@ -620,21 +673,36 @@ class JsModelRuntime(options: dynamic) {
         return route
     }
 
-    private suspend fun dispatch(simple: Boolean, model: dynamic, context: dynamic, options: dynamic): dynamic {
-        val provider = providers[model.provider as String]
+    private suspend fun dispatch(
+        simple: Boolean,
+        requested: dynamic,
+        model: dynamic,
+        context: dynamic,
+        options: dynamic,
+        adHocOwner: dynamic = null,
+    ): dynamic {
+        val id = model.provider as String
+        val provider = providers[id]
         require(provider != null) { "Unknown provider: ${model.provider}" }
         val resolution = resolve(getAuth(model, json(
             "apiKey" to (options?.apiKey ?: undefined),
             "env" to (options?.env ?: undefined),
             "signal" to options?.signal,
         )))
-        val (target, request) = provider.applyResolved(model, options, resolution)
+        val (resolvedTarget, request) = provider.applyResolved(model, options, resolution)
+        val target = retainAuthorizedBaseUrl(requested, model, resolvedTarget, resolution, options)
+        applySessionHeaders(target, request)
         val transform = options?.transformHeaders
         if (jsTypeOf(transform) == "function") {
             request.headers = resolve(transform.call(undefined, request.headers ?: json()))
         }
         js("delete request.transformHeaders")
         throwIfAborted(request.signal)
+        if (adHocOwner != null) {
+            // Never fall through to a generic transport or a replacement while awaiting auth.
+            require(configs[id] === adHocOwner) { "Provider $id changed during dispatch" }
+            return adHocOwner.streamSimple.call(isolateOverlayConfig(adHocOwner), target, context, request)
+        }
         return provider.stream(simple, target, context, request)
     }
 
@@ -642,7 +710,8 @@ class JsModelRuntime(options: dynamic) {
         model: dynamic,
         context: dynamic,
         options: dynamic,
-        setup: suspend (dynamic, dynamic, dynamic) -> dynamic,
+        allowAdHoc: Boolean,
+        setup: suspend (dynamic, StreamTarget, dynamic, dynamic) -> dynamic,
     ): dynamic {
         val stream = eventStream()
         val signal = combine(options?.signal)
@@ -651,8 +720,9 @@ class JsModelRuntime(options: dynamic) {
             try {
                 ensureOpen()
                 throwIfAborted(signal)
-                catalog = lookup(model)
-                val inner = setup(catalog, transcript(context), requestOptions(options, signal))
+                val selected = lookup(model, allowAdHoc)
+                catalog = selected.model
+                val inner = setup(model, selected, transcript(context), requestOptions(options, signal))
                 forward(inner, stream, signal)
             } catch (error: Throwable) {
                 fail(stream, catalog, error, signal?.aborted == true)
@@ -697,15 +767,27 @@ class JsModelRuntime(options: dynamic) {
         stream.end(message)
     }
 
-    private fun lookup(model: dynamic): dynamic {
+    private class StreamTarget(val model: dynamic, val owner: dynamic = null)
+
+    private fun lookup(model: dynamic, allowAdHoc: Boolean): StreamTarget {
         val provider = model?.provider as? String
         val id = model?.id as? String
         require(!provider.isNullOrBlank() && !id.isNullOrBlank()) { "Expected a catalog model with provider and id" }
         requireChatOperation(model)
         val found = getModel(provider, id)
-        if (found != null) return found
+        if (found != null) return StreamTarget(found)
         if (hasTypedModel(providers, provider, id)) error("Model $provider/$id is not a chat model")
-        error("Unknown model $provider/$id")
+
+        // Only an explicit, API-matched extension owns an uncatalogued chat endpoint.
+        val api = model.api as? String
+        val owner = configs[provider]
+        require(allowAdHoc && owner != null && providers[provider] != null &&
+            !api.isNullOrBlank() && api == owner.api && !jsIsVirtualModel(model) &&
+            jsTypeOf(owner.streamSimple) == "function" && owner.streamSimple !== transport
+        ) { "Unknown model $provider/$id" }
+        val copy = copyModel(model)
+        js("delete copy.apiKey; delete copy.authorization")
+        return StreamTarget(copy, owner)
     }
 
     private fun physical(provider: String, id: String): dynamic {
@@ -814,14 +896,116 @@ class JsModelRuntime(options: dynamic) {
         val record = providers[providerId]
         if (record != null) {
             val storedCredential = credentials.read(providerId, signal)
-            return record.resolveAuth(providerOrModel, catalog ?: undefined, overrides, signal, storedCredential, credentials)
+            val headerModel = catalog ?: if (named) undefined else providerOrModel
+            val resolved = record.resolveAuth(
+                providerOrModel, headerModel, overrides, signal, storedCredential, credentials,
+            )
+            return mergeConfiguredModelHeaders(named, catalog ?: providerOrModel, resolved, overrides)
         }
         if (virtuals.list(providerId).isNotEmpty()) return json("auth" to json(), "source" to "virtual")
         return undefined
     }
 
+    private fun mergeConfiguredModelHeaders(
+        named: Boolean,
+        model: dynamic,
+        resolution: dynamic,
+        overrides: dynamic,
+    ): dynamic {
+        if (named || resolution == null || jsTypeOf(resolution) == "undefined") return resolution
+        val env: dynamic = js("Object").assign(json(), resolution.env ?: json(), overrides?.env ?: json())
+        val configured = configuredModelHeaders(model, env)
+        if (configured == null) return resolution
+        val copy = copyAuth(resolution)
+        copy.auth.headers = mergeHeaders(copy.auth?.headers, configured)
+        return copy
+    }
+
+    private fun configuredModelHeaders(model: dynamic, env: dynamic): dynamic {
+        val providerId = model.provider as? String ?: return null
+        val type = operationType(model)
+        val catalogHeaders = lastModelHeaders(catalogs[providerId]?.models, type, model?.id)
+        val extensionHeaders = lastModelHeaders(configs[providerId]?.models, type, model?.id)
+        val table = when (type) {
+            "image" -> catalogs[providerId]?.imageModelOverrides
+            "classifier" -> catalogs[providerId]?.classifierModelOverrides
+            else -> catalogs[providerId]?.modelOverrides
+        }
+        val overrideHeaders = if (table == null || model?.id == null) null else table[model.id]?.headers
+        val raw = mergeHeaders(mergeHeaders(catalogHeaders, extensionHeaders), overrideHeaders)
+        return resolveHeaders(raw, env)
+    }
+
+    private fun lastModelHeaders(models: dynamic, type: String, id: dynamic): dynamic {
+        if (models == null || jsTypeOf(models) == "undefined" || js("Array").isArray(models) != true) return null
+        val listed: Array<dynamic> = models.unsafeCast<Array<dynamic>>()
+        var headers: dynamic = null
+        for (entry in listed) {
+            if (operationType(entry) == type && entry?.id == id && entry?.headers != null) headers = entry.headers
+        }
+        return headers
+    }
+
+    // Catalog lookup drops caller baseUrl. Keep a previously authorized URL only when it
+    // still matches the credential-owned resolution, matching Pi request routing.
+    private suspend fun retainAuthorizedBaseUrl(
+        requested: dynamic,
+        catalog: dynamic,
+        target: dynamic,
+        resolution: dynamic,
+        options: dynamic,
+    ): dynamic {
+        if (resolution?.auth?.baseUrl != null) return target
+        val requestedUrl = requested?.baseUrl as? String ?: return target
+        val catalogUrl = catalog?.baseUrl as? String
+        if (requestedUrl.isEmpty() || requestedUrl == catalogUrl) return target
+        val owned = lookupAuth(catalog, json(
+            "env" to (options?.env ?: undefined),
+            "signal" to options?.signal,
+        ), options?.signal)
+        val ownedUrl = owned?.auth?.baseUrl as? String ?: return target
+        if (requestedUrl != ownedUrl) return target
+        return js("Object").assign(json(), target, json("baseUrl" to ownedUrl))
+    }
+
     private fun throwIfAborted(signal: dynamic) {
         if (signal?.aborted == true) signal.throwIfAborted()
+    }
+
+    private fun applySessionHeaders(model: dynamic, request: dynamic) {
+        val sessionId = request?.sessionId as? String ?: return
+        val provider = model.provider as? String ?: return
+        val baseUrl = model.baseUrl as? String ?: ""
+        val extra = getOpenCodeSessionHeaders(ClientIdentityTarget(provider, baseUrl), sessionId) ?: return
+        val headers = json()
+        for ((name, value) in extra) headers[name] = value
+        request.headers = mergeHeaders(headers, request.headers)
+    }
+
+    private fun streamingConfig(config: dynamic): dynamic {
+        if (config == null) return config
+        val copy = isolateOverlayConfig(config)
+        if (js("Array").isArray(copy.models) != true && jsTypeOf(copy.refreshModels) != "function") {
+            copy.models = emptyArray<dynamic>()
+        }
+        // Keep the global chat transport off the stored registration so it cannot declare API types.
+        if (copy.stream == null && copy.streamSimple == null && jsTypeOf(transport) == "function" &&
+            !nonChatProviderApi(copy.api as? String)
+        ) {
+            copy.streamSimple = transport
+        }
+        return copy
+    }
+
+    private fun nonChatProviderApi(api: String?): Boolean {
+        if (api.isNullOrBlank()) return false
+        if (lookupHostApiProvider(apiProviders, "classifier", api) != null) return true
+        if (lookupHostApiProvider(apiProviders, "image", api) != null) return true
+        val known = collectKnownApis(natives.values)
+        fun listed(values: dynamic): Boolean =
+            values != null && js("Array").isArray(values) == true &&
+                values.unsafeCast<Array<dynamic>>().any { it == api }
+        return listed(known.classifier) || listed(known.image)
     }
 
     private fun providerIds(): List<String> {
@@ -855,7 +1039,8 @@ class JsModelRuntime(options: dynamic) {
             overlay.models()
             val composed = overlay.composed()
             providers[id] = when {
-                native == null && catalog == null -> JsRuntimeProvider(id, native = null, config = config)
+                native == null && catalog == null ->
+                    JsRuntimeProvider(id, native = null, config = streamingConfig(config))
                 catalog == null && config == null && composed === native ->
                     JsRuntimeProvider(id, native = native, config = null)
                 else -> JsRuntimeProvider(id, native = composed, config = null)
@@ -895,6 +1080,14 @@ class JsModelRuntime(options: dynamic) {
         val previousConfig = configs[id]
         val previousProviders = providers.toMap()
         val previousErrors = compositionErrors.toMap()
+        val previousCatalog = catalog
+        val previousAll = all
+        val previousOperations = operations
+        val previousAvailable = available
+        val previousConfigured = configured.toSet()
+        val previousAuth = auth.toMap()
+        val previousApproved = approved.mapValues { (_, ids) -> ids.toMutableSet() }
+        val previousProviderSeq = providerSeq.toMap()
         fun applyLayers(base: dynamic, overlay: dynamic) {
             if (base == null) natives.remove(id) else natives[id] = base
             if (overlay == null) configs.remove(id) else configs[id] = overlay
@@ -913,8 +1106,68 @@ class JsModelRuntime(options: dynamic) {
                 providers.putAll(previousProviders)
                 compositionErrors.clear()
                 compositionErrors.putAll(previousErrors)
+                catalog = previousCatalog
+                all = previousAll
+                operations = previousOperations
+                available = previousAvailable
+                configured.clear()
+                configured.addAll(previousConfigured)
+                auth.clear()
+                auth.putAll(previousAuth)
+                approved.clear()
+                approved.putAll(previousApproved)
+                providerSeq.clear()
+                providerSeq.putAll(previousProviderSeq)
             }
         }
+        if (committed) refreshAfterRegistration()
+    }
+
+    // Use the public hook so an embedding host can coordinate catalog refresh on registration.
+    private fun refreshAfterRegistration() {
+        if (closed || lifetime.signal.aborted == true) return
+        registrationEpoch += 1
+        this.asDynamic().refresh(registrationOptions)
+    }
+
+    private fun joinRegistrationRefresh(options: dynamic): Promise<dynamic>? {
+        val inFlight = registrationRefreshInFlight ?: return null
+        // Registrations made in the same synchronous burst share one pass. Once a
+        // pass has started, an explicit request must be able to supersede it.
+        if (!registrationQueued && options !== registrationOptions) return null
+        if (options?.allowNetwork == true) return null
+        if (options?.signal != null && jsTypeOf(options.signal) != "undefined") return null
+        return inFlight
+    }
+
+    private fun trackRegistrationRefresh(pending: Promise<dynamic>) {
+        registrationRefreshInFlight = pending
+        pending.then<dynamic>({
+            finishRegistrationRefresh(pending)
+            undefined
+        }, {
+            finishRegistrationRefresh(pending)
+            undefined
+        })
+    }
+
+    private fun finishRegistrationRefresh(pending: Promise<dynamic>) {
+        if (registrationRefreshInFlight !== pending) return
+        registrationRefreshInFlight = null
+        if (!closed && registrationEpoch != registrationRefreshEpoch) refreshAfterRegistration()
+    }
+
+    private fun recomposeProviders(selected: Set<String>?) {
+        if (selected != null) {
+            for (id in selected) bindProvider(id, strict = false)
+            return
+        }
+        val ids = linkedSetOf<String>()
+        ids.addAll(providers.keys)
+        ids.addAll(catalogs.keys)
+        ids.addAll(natives.keys)
+        ids.addAll(configs.keys)
+        for (id in ids) bindProvider(id, strict = false)
     }
 
     private fun catalogFromOptions(opts: dynamic): JsModelConfig {
@@ -951,11 +1204,10 @@ class JsModelRuntime(options: dynamic) {
         rebuild()
     }
 
-    private suspend fun prepareDeferred(model: dynamic, options: dynamic): DeferredCall {
+    private suspend fun prepareDeferred(requested: dynamic, catalog: dynamic, options: dynamic): DeferredCall {
         ensureOpen()
         val signal = combine(options?.signal)
         throwIfAborted(signal)
-        val catalog = lookup(model)
         val record = providers[catalog.provider as String]
         require(record != null) { "Unknown provider: ${catalog.provider}" }
         val composed = getProvider(catalog.provider as String)
@@ -964,7 +1216,9 @@ class JsModelRuntime(options: dynamic) {
             "env" to options?.env,
             "signal" to signal,
         ), signal)
-        val (target, request) = record.applyResolved(catalog, options, resolution)
+        val (resolvedTarget, request) = record.applyResolved(catalog, options, resolution)
+        val target = retainAuthorizedBaseUrl(requested, catalog, resolvedTarget, resolution, request)
+        applySessionHeaders(target, request)
         val transform = request.transformHeaders
         if (transform != null && jsTypeOf(transform) == "function") {
             request.headers = resolve(transform.call(options, request.headers ?: json()))

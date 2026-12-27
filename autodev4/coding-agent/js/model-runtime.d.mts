@@ -73,6 +73,8 @@ export interface CreateModelRuntimeOptions {
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
   modelsStore?: ModelsStore;
+  /** Host-owned providers retained underneath replaceable extension registrations. */
+  builtinProviders?: readonly NativeRuntimeProvider[];
   apiProviders?: RuntimeApiProviders;
   signal?: AbortSignal;
 }
@@ -227,6 +229,11 @@ export declare class ModelRuntime {
   getProvider(providerId: string): RuntimeProvider | undefined;
   getProviders(): RuntimeProvider[];
   getRegisteredNativeProvider(providerId: string): NativeRuntimeProvider | undefined;
+  getRegisteredProviderConfig(providerId: string): ProviderConfig | undefined;
+  getProviderAuthStatus(providerId: string): import("./model-registry.mjs").AuthStatus;
+  getCompatibilityRequestConfig(model: RuntimeCatalogModel): {
+    headers?: Record<string, string>; authHeader: boolean;
+  };
   getRegisteredProviderIds(): string[];
 
   getModel(provider: string, id: string): Model | undefined;

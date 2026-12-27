@@ -277,17 +277,64 @@ internal class JsRuntimeProvider(
     }
 
     private suspend fun resolveOauth(stored: dynamic, signal: dynamic, session: JsCredentialSession, overrides: dynamic): dynamic {
+        throwIfAborted(signal)
+        // Keep refresh persistence running if the caller stops waiting.
+        val pending = startPromise { completeOauth(stored, signal, session, overrides) }
+        return awaitCaller(pending, signal)
+    }
+
+    private suspend fun completeOauth(stored: dynamic, signal: dynamic, session: JsCredentialSession, overrides: dynamic): dynamic {
         val oauth = oauthMethod() ?: return undefined
         var credential = stored
-        if (oauthExpired(credential, oauthValidity(overrides))) {
+        val minimum = oauthValidity(overrides)
+        if (oauthExpired(credential, minimum)) {
             val refreshed = session.refreshOAuth(id, oauthRefresh(oauth), signal) { current ->
-                oauthExpired(current, oauthValidity(overrides))
+                oauthExpired(current, minimum)
             }
             if (credMissing(refreshed)) return undefined
             credential = refreshed
+            // The five-minute window triggers refresh; an explicit caller minimum is a contract.
+            if (explicitMinOAuthValidity(overrides) && oauthExpired(credential, minimum)) {
+                throw Exception("OAuth refresh returned a token that expires too soon for $id")
+            }
         }
         val auth = oauthAuth(oauth, credential)
         return json("auth" to auth, "source" to "OAuth")
+    }
+
+    private suspend fun awaitCaller(pending: Promise<dynamic>, signal: dynamic): dynamic {
+        if (credMissing(signal)) return credAwait(pending)
+        val raced: Promise<dynamic> = Promise { resolveGate, rejectGate ->
+            var settled = false
+            val finish: (dynamic) -> Unit = { value ->
+                if (!settled) {
+                    settled = true
+                    resolveGate(value)
+                }
+            }
+            val fail: (dynamic) -> Unit = { error ->
+                if (!settled) {
+                    settled = true
+                    rejectGate(error)
+                }
+            }
+            val onAbort: () -> Unit = {
+                pending.catch { undefined }
+                fail(credAbortReason(signal))
+            }
+            signal.addEventListener("abort", onAbort, json("once" to true))
+            pending.then<dynamic>({ value ->
+                signal.removeEventListener("abort", onAbort)
+                finish(value)
+                null
+            }, { error ->
+                signal.removeEventListener("abort", onAbort)
+                fail(error)
+                null
+            })
+            if (signal.aborted == true) onAbort()
+        }
+        return credAwait(raced)
     }
 
     private fun namedAuth(apiKey: dynamic, overrides: dynamic, source: String): dynamic {
@@ -360,14 +407,26 @@ internal class JsRuntimeProvider(
     }
 
     private suspend fun oauthAuth(oauth: dynamic, credential: dynamic): dynamic {
-        if (jsTypeOf(oauth.toAuth) == "function") return resolve(oauth.toAuth(credential))
-        val key = if (jsTypeOf(oauth.getApiKey) == "function") oauth.getApiKey(credential) else credential?.access
-        val auth: dynamic = json("apiKey" to key)
-        val headers = resolveHeaders(config?.headers, credential?.env)
-        return if (headers == null) auth else {
-            auth.headers = headers
-            auth
+        val auth: dynamic = if (jsTypeOf(oauth.toAuth) == "function") {
+            resolve(oauth.toAuth(credential))
+        } else {
+            val key = if (jsTypeOf(oauth.getApiKey) == "function") oauth.getApiKey(credential) else credential?.access
+            json("apiKey" to key)
         }
+        return configuredOauthAuth(auth, credential)
+    }
+
+    private fun configuredOauthAuth(auth: dynamic, credential: dynamic): dynamic {
+        if (auth == null || jsTypeOf(auth) == "undefined") return auth
+        val copy: dynamic = js("Object").assign(json(), auth)
+        var headers = mergeHeaders(copy.headers, resolveHeaders(config?.headers, credential?.env))
+        if (config?.authHeader == true) {
+            require(copy.apiKey != null) { "authHeader requires a resolved API key" }
+            val token = copy.apiKey as? String ?: js("String")(copy.apiKey) as String
+            headers = mergeHeaders(headers, json("Authorization" to ("Bearer $token")))
+        }
+        if (headers != null) copy.headers = headers
+        return copy
     }
 
     private fun projectOAuth(credential: dynamic) {
@@ -509,3 +568,6 @@ private fun oauthValidity(overrides: dynamic): Int {
     val requested = (overrides?.minOAuthValidityMs as? Number)?.toInt() ?: 0
     return maxOf(5 * 60 * 1000, requested)
 }
+
+private fun explicitMinOAuthValidity(overrides: dynamic): Boolean =
+    overrides != null && jsTypeOf(overrides.minOAuthValidityMs) != "undefined"
