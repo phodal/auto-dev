@@ -7,7 +7,7 @@ import {
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { build, command, log, prepare, reference, revision, root, types, checkReference } from "./reference.mjs";
-import { suites, supplementary } from "./suites.mjs";
+import { schemaSuite, suites, supplementary } from "./suites.mjs";
 
 const flags = new Set(process.argv.slice(2));
 for (const flag of flags) assert(["--offline", "--no-build", "--prepare"].includes(flag), "Unknown option " + flag);
@@ -17,6 +17,7 @@ const text = file => readFileSync(file, "utf8");
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 const packages = path.join(reference, "packages");
 const typeTest = "agent-tool-typebox.test.ts";
+const schemaTypeTest = "typebox-static.test.ts";
 
 prepare(flags.has("--offline"));
 if (flags.has("--prepare")) process.exit(0);
@@ -43,8 +44,35 @@ function validateInventory(folder, names) {
 validateInventory(path.join(packages, "agent/test"), [
   ...suites.agent.files.map(name => name + ".test.ts"), typeTest,
 ]);
+validateInventory(path.join(packages, "schema/test"), [
+  ...schemaSuite.files.map(name => name + ".test.ts"), schemaTypeTest,
+]);
 validateInventory(path.join(packages, "coding-agent/test/session-manager"),
   suites.sessions.files.filter(name => name.startsWith("session-manager/")).map(name => path.basename(name) + ".test.ts"));
+
+function schemaTypeCheck() {
+  const dir = path.join(runDirectory, "schema-typecheck");
+  const originalDir = path.join(packages, "schema");
+  const tests = ["test/" + schemaTypeTest, "test/builders.test.ts"];
+  const hashes = {};
+  for (const sub of ["src", "test"]) mkdirSync(path.join(dir, sub), { recursive: true });
+  symlinkSync(path.join(reference, "node_modules"), path.join(dir, "node_modules"), "dir");
+  symlinkSync(path.join(library, "schema/js"), path.join(dir, "sdk"), "dir");
+  writeFileSync(path.join(dir, "src/index.ts"), 'export * from "../sdk/index.mjs";\n');
+  for (const file of tests) {
+    const original = path.join(originalDir, file);
+    copyFileSync(original, path.join(dir, file));
+    hashes[file] = sha(original);
+    assert.equal(hashes[file], sha(path.join(dir, file)));
+  }
+  for (const cwd of [originalDir, dir]) {
+    command(cwd, path.join(types, "node_modules/.bin/tsc"), [
+      "--noEmit", "--strict", "--module", "preserve", "--customConditions", "source",
+      "--ignoreConfig", "--target", "esnext", "--allowImportingTsExtensions", "--skipLibCheck", ...tests,
+    ]);
+  }
+  return { hashes, passed: true };
+}
 
 // Type-only expectTypeOf tests need a real type checker. Use an unchanged copy with the public adapter's declarations.
 function typeCheck() {
@@ -65,7 +93,7 @@ function typeCheck() {
     "--noEmit", "--strict", "--module", "preserve", "--target", "esnext",
     ...clients.map(file => "conformance/typecheck/" + file),
   ]);
-  return { file: typeTest, sha256: sha(original), passed: true, clients };
+  return { file: typeTest, sha256: sha(original), passed: true, clients, schema: schemaTypeCheck() };
 }
 
 function runVitest(label, dir, files, overrides) {
@@ -123,9 +151,9 @@ function contracts() {
   for (const [file, hash] of Object.entries(hashes)) assert.equal(hash, sha(path.join(reference, file)), file);
   const tests = readdirSync(bridge("contracts")).filter(file => file.endsWith(".spec.mjs"))
     .map(file => "contracts/" + file);
-  for (const name of ["agent-loop", "agent-state", "codex-websocket", "extension-dispatch", "extension-hooks", "extension-loader",
+  for (const name of ["agent-loop", "agent-state", "argument-values", "codex-websocket", "extension-dispatch", "extension-hooks", "extension-loader",
     "portable-loop", "provider-costs", "provider-retries", "proxy-frames", "proxy-lifecycle", "schema-dynamic",
-    "state-enumeration", "tool-batches", "tool-errors", "tool-hooks"]) {
+    "state-enumeration", "tool-arguments-raw", "tool-batches", "tool-errors", "tool-hooks"]) {
     assert(tests.includes("contracts/" + name + ".spec.mjs"), "Missing contract " + name);
   }
   const results = runVitest("contracts", bridge("."), tests, {
@@ -175,19 +203,20 @@ function run(name, suite, upstream) {
 }
 
 const summary = {revision, typeCheck: typeCheck(), contracts: contracts(),
+  schema: { suites: {}, passed: 0, skipped: [] },
   suites: {}, coverage: {}, passed: 0, skipped: [], supplementary: { suites: {}, passed: 0, skipped: [] }};
 const selected = new Set();
 function compare(name, suite, target) {
   const inventory = summary.coverage[suite.package] ??= {
     upstreamTestFiles: readdirSync(path.join(packages, suite.package, "test"), {recursive: true})
       .filter(file => file.endsWith(".test.ts")).length,
-    runtimeFiles: 0, typeFiles: suite.package === "agent" ? 1 : 0,
+    runtimeFiles: 0, typeFiles: ["agent", "schema"].includes(suite.package) ? 1 : 0,
   };
   for (const file of suite.files) {
     const key = suite.package + "/test/" + file + ".test.ts";
     assert(!selected.has(key), "Duplicate coverage for " + key);
     selected.add(key);
-    if (target === summary) inventory.runtimeFiles++;
+    if (target !== summary.supplementary) inventory.runtimeFiles++;
     else inventory.supplementaryFiles = (inventory.supplementaryFiles ?? 0) + 1;
   }
   const expected = run(name, suite, true);
@@ -207,6 +236,11 @@ function compare(name, suite, target) {
   }
   console.log(name, passed + " passed,", results.length - passed + " skipped");
 }
+compare("schema", schemaSuite, summary.schema);
+// These two TypeBox conversions have no JSON representation and are skipped upstream.
+assert.deepEqual(summary.schema.skipped, [
+  "Value.Convert.Any Should Convert 8", "Value.Convert.Null Should Convert 18",
+].map(title => ({ file: "schema/test/coerce-typebox.test.ts", title })));
 for (const [name, suite] of Object.entries(suites)) compare(name, suite, summary);
 for (const [name, suite] of Object.entries(supplementary)) compare(name, suite, summary.supplementary);
 const resourceSkips = process.platform === "win32" ? [
@@ -241,6 +275,8 @@ assert.deepEqual(summary.skipped, [...liveChecks, ...windowsOnly, {
 checkReference();
 const output = path.join(runDirectory, "summary.json");
 writeFileSync(output, JSON.stringify(summary, null, 2) + "\n");
-console.log(summary.passed + " runtime cases passed, " + summary.skipped.length + " skipped, 1 type check passed");
+console.log(summary.passed + " runtime cases passed, " + summary.skipped.length + " skipped, agent type check passed");
+console.log(summary.schema.passed + " schema cases passed (including upstream expected failures), " +
+  summary.schema.skipped.length + " skipped, schema type checks passed");
 console.log(summary.supplementary.passed + " supplementary passed, " + summary.supplementary.skipped.length + " skipped");
 console.log(output);
