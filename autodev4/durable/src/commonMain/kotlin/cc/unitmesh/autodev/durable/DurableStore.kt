@@ -38,6 +38,13 @@ data class DurableSnapshot(
 
 data class StoredEntry(val seq: Long, val entry: JsonObject)
 
+/** Session revision without journal payloads. Watchers use this for idle selection polls. */
+data class SessionCursor(
+    val seq: Long,
+    val leafId: String?,
+    val journalSeq: Long,
+)
+
 /**
  * Single-writer ownership of one session. [token] increases on every successful acquire.
  * A writer that lost the lease cannot commit, even if it still holds this object.
@@ -125,6 +132,8 @@ sealed interface ReceiptMutation {
 interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun bind(lease: SessionLease, binding: DurableBinding, header: JsonObject)
     suspend fun load(sessionId: String): DurableSnapshot?
+    /** Current revision and selected leaf. Does not deserialize journal payloads. */
+    suspend fun cursor(sessionId: String): SessionCursor?
     /** Journal rows with seq greater than [fromSeq]. Callers can keep only the active working set. */
     suspend fun readEntries(sessionId: String, fromSeq: Long = 0): List<StoredEntry>
     suspend fun lookupReceipt(sessionId: String, attemptId: String, callId: String): DurableReceipt?

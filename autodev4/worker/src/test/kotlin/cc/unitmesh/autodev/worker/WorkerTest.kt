@@ -28,6 +28,8 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -119,5 +121,44 @@ class WorkerTest {
             setBody("""{"path":"../secret"}""")
         }
         assertTrue(response.status != HttpStatusCode.OK, response.bodyAsText())
+    }
+
+    @Test fun cancelBeforeProcessRegistrationDoesNotStartTheCommand() = testApplication {
+        val root = Files.createTempDirectory("worker-cancel")
+        application { worker(root) }
+        val marker = root.resolve("started.txt")
+        client.post("/v1/process/cancel") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"callId":"call-1","invocationId":"invoke-1"}""")
+        }
+        val started = System.nanoTime()
+        val response = client.post("/v1/process/run") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"command":"echo started > started.txt; sleep 5","callId":"call-1","invocationId":"invoke-1"}""")
+        }
+        assertTrue(response.status != HttpStatusCode.OK, response.bodyAsText())
+        assertTrue((System.nanoTime() - started) < 4_000_000_000L)
+        assertTrue(Files.notExists(marker))
+    }
+
+    @Test fun cancellingOneInvocationLeavesAnotherCallIdRunning() = testApplication {
+        val root = Files.createTempDirectory("worker-ids")
+        application { worker(root) }
+        kotlinx.coroutines.coroutineScope {
+            val first = async {
+                client.post("/v1/process/run") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"command":"sleep 2; echo first","callId":"call-1","invocationId":"invoke-a"}""")
+                }
+            }
+            delay(200)
+            client.post("/v1/process/cancel") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"callId":"call-1","invocationId":"invoke-b"}""")
+            }
+            val response = first.await()
+            assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
+            assertTrue(response.bodyAsText().contains("first"))
+        }
     }
 }

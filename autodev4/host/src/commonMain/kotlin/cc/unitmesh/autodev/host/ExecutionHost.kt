@@ -108,7 +108,9 @@ class ExecutionHost(
     val commands: List<PluginCommandDescriptor> get() = installed.value.commandDescriptors.toList()
     private var pending: PluginSet? = null
     private var pendingBackgroundCompact: String? = null
+    private var runningBackgroundCompactInstructions: String? = null
     private var backgroundCompactRequested = false
+    private var closeScheduled = false
     private val compactSettings = automaticCompaction ?: compaction?.settings
     private val compactWindow = compaction?.contextWindow
     private val backgroundJobs = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -277,7 +279,10 @@ class ExecutionHost(
     val states get() = session.states
     val leafId get() = session.manager.leafId
     fun tree() = session.manager.getTree()
-    fun stats() = session.stats()
+    fun stats(): cc.unitmesh.autodev.coding.usage.SessionStats {
+        session.manager.hydrate()
+        return session.stats()
+    }
     fun subscribe(listener: AgentListener) = session.subscribe(listener)
     fun subscribeRetry(listener: suspend (RetryEvent) -> Unit) = session.subscribeRetry(listener)
     fun subscribeCompaction(listener: suspend (CompactionEvent) -> Unit) = session.subscribeCompaction(listener)
@@ -295,7 +300,17 @@ class ExecutionHost(
             }
             compactJob.cancel()
             joinJobBlocking(compactJob)
+            if (!compactJob.isCompleted) {
+                // JS and Wasm cannot block. Finish disposal after the cancelled compaction unwinds.
+                closeScheduled = true
+                compactJob.invokeOnCompletion { finishClose() }
+                return
+            }
         }
+        finishClose()
+    }
+
+    private fun finishClose() {
         backgroundJobs.cancel()
         check(control.tryLock()) { "Wait for the active operation before closing" }
         val retired = try {
@@ -305,6 +320,7 @@ class ExecutionHost(
             if (previous.tools.isNotEmpty()) session.setTools(fixedTools)
             installed.value = PluginSet()
             closed = true
+            closeScheduled = false
             session.dispose()
             previous
         } finally {
@@ -319,27 +335,41 @@ class ExecutionHost(
             durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
                 when (stored.string("status")) {
                     "completed" -> return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
-                    "pending" -> {
-                        val resumed = resume()
-                        durable.store.commit(durable.lease) {
-                            recordSubmission(requestId, buildJsonObject {
-                                put("requestId", requestId)
-                                put("text", text)
-                                put("status", "completed")
-                            })
-                        }
-                        return resumed
-                    }
+                    "pending" -> return finishPendingSubmission(requestId, stored)
                 }
             }
+        }
+        rejectIfBusy()
+        if (requestId != null && durable != null) {
             durable.store.commit(durable.lease) {
-                recordSubmission(requestId, buildJsonObject {
-                    put("requestId", requestId)
-                    put("text", text)
-                    put("status", "pending")
-                })
+                recordSubmission(requestId, pendingSubmission(requestId, text))
             }
         }
+        return completeSubmission(text, requestId)
+    }
+
+    private suspend fun finishPendingSubmission(requestId: String, stored: JsonObject): RunResult {
+        val text = stored.string("text") ?: error("Pending submission is missing its text")
+        val acceptedLeaf = stored.string("leafId")
+        val result = when {
+            !submissionReachedJournal(text, acceptedLeaf) -> {
+                rejectIfBusy()
+                execute(Active(binding.sessionId), text)
+            }
+            selectedTailNeedsResume() -> resume()
+            else -> RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+        }
+        durable?.store?.commit(durable.lease) {
+            recordSubmission(requestId, buildJsonObject {
+                put("requestId", requestId)
+                put("text", text)
+                put("status", "completed")
+            })
+        }
+        return result
+    }
+
+    private suspend fun completeSubmission(text: String, requestId: String?): RunResult {
         val result = execute(Active(binding.sessionId), text)
         if (requestId != null && durable != null) {
             durable.store.commit(durable.lease) {
@@ -351,6 +381,39 @@ class ExecutionHost(
             }
         }
         return result
+    }
+
+    private fun pendingSubmission(requestId: String, text: String) = buildJsonObject {
+        put("requestId", requestId)
+        put("text", text)
+        put("status", "pending")
+        session.manager.leafId?.let { put("leafId", it) }
+    }
+
+    private suspend fun rejectIfBusy() = control.withLock {
+        check(!closed && !closeScheduled) { "Session is closed" }
+        check(active == null && replacement == null) { "A prompt is already active" }
+    }
+
+    private fun selectedTailNeedsResume(): Boolean {
+        val history = sessionHistory()
+        val last = history.lastOrNull() ?: return false
+        if (last.role == "user" || last.role == "toolResult") return true
+        if (last.role != "assistant") return false
+        if (last.calls.any { call -> history.none { it.role == "toolResult" && it.fields.string("toolCallId") == call.id } }) {
+            return true
+        }
+        return last.stopReason != StopReason.STOP
+    }
+
+    private fun submissionReachedJournal(text: String, acceptedLeaf: String?): Boolean {
+        val branch = session.manager.getBranch()
+        val start = if (acceptedLeaf == null) 0 else branch.indexOfFirst { it.string("id") == acceptedLeaf } + 1
+        if (acceptedLeaf != null && start == 0) return false
+        return branch.drop(start.coerceAtLeast(0)).any { entry ->
+            val message = entry["message"] as? JsonObject ?: return@any false
+            message.string("role") == "user" && Message(message).text == text
+        }
     }
 
     suspend fun resume(): RunResult {
@@ -366,7 +429,7 @@ class ExecutionHost(
 
     private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
 
-    private suspend fun recoverInterruptedTurn() {
+    private suspend fun recoverInterruptedTurn(signal: AbortSignal) {
         val runtime = durable ?: return
         runtime.runner.resumeUnfinished(runtime.lease)
         val history = sessionHistory()
@@ -383,22 +446,35 @@ class ExecutionHost(
         val receipts = runtime.store.listReceipts(binding.sessionId)
         for (call in assistant.calls) {
             if (call.id in answered) continue
-            val stored = receipts.lastOrNull { it.callId == call.id }
+            val sameCall = receipts.filter { it.callId == call.id }
+            val stored = sameCall.lastOrNull { receiptMatches(it, call) }
+            val conflict = stored == null && sameCall.isNotEmpty()
             val registration = registrations.firstOrNull { it.tool.name == call.name }
             val bound = fixedTools.firstOrNull { it.name == call.name }
+            var replayFailed = false
             val result = when {
+                conflict -> ToolResult.text("Operation receipt does not match the recovered tool call.")
                 stored?.result != null -> ToolResult(stored.result!!)
                 stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
                 registration?.effect == Effect.READ && bound != null -> try {
-                    bound.execute(call.id, call.arguments, AbortSignal()) { }
+                    bound.execute(call.id, call.arguments, signal) { }
                 } catch (failure: Exception) {
+                    replayFailed = true
                     ToolResult.text(failure.message ?: "Read tool replay failed")
                 }
                 else -> ToolResult.text("Tool call was interrupted before a durable result was recorded.")
             }
+            val replayedRead = !conflict && stored == null && registration?.effect == Effect.READ && bound != null
             session.manager.appendMessage(
-                ToolOutcome(call, result, isError = stored?.result == null && registration?.effect != Effect.READ)
-                    .message().fields
+                ToolOutcome(
+                    call,
+                    result,
+                    isError = when {
+                        stored?.result != null && !conflict -> result.isError
+                        replayedRead -> replayFailed || result.isError
+                        else -> true
+                    },
+                ).message().fields
             )
         }
         if (assistant.calls.isEmpty() && assistant.stopReason != StopReason.STOP && assistant.stopReason != StopReason.TOOL_USE) {
@@ -508,6 +584,7 @@ class ExecutionHost(
 
     private fun launchBackgroundCompaction(instructions: String?) {
         backgroundCompactJob?.cancel()
+        runningBackgroundCompactInstructions = instructions
         backgroundCompactJob = backgroundJobs.async { finishBackgroundCompaction(instructions) }
     }
 
@@ -521,6 +598,7 @@ class ExecutionHost(
         job.cancel()
         job.join()
         backgroundCompactJob = null
+        pendingBackgroundCompact = runningBackgroundCompactInstructions
         backgroundCompactRequested = true
     }
 
@@ -614,7 +692,7 @@ class ExecutionHost(
 
     private suspend fun execute(run: Active, text: String?, recover: Boolean = false): RunResult {
         val messages = own(run) {
-            if (recover) recoverInterruptedTurn()
+            if (recover) recoverInterruptedTurn(it.signal)
             if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
         }
         launchDeferredBackgroundCompaction()
@@ -770,6 +848,13 @@ class ExecutionHost(
         selected, emptyList(), if (aborted) StopReason.ABORTED else StopReason.ERROR,
         error = if (aborted) "Request aborted" else "Virtual model routing failed",
     )
+}
+
+private fun receiptMatches(stored: cc.unitmesh.autodev.durable.DurableReceipt, call: ToolCall): Boolean {
+    val tool = stored.intent.string("tool")
+    if (tool != null && tool != call.name) return false
+    val arguments = stored.intent["arguments"]
+    return arguments == null || arguments == call.arguments
 }
 
 private fun Model.hasIdentity() = !fields.string("provider").isNullOrBlank() && !fields.string("id").isNullOrBlank()

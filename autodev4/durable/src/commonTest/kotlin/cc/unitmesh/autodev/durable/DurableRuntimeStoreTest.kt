@@ -39,6 +39,9 @@ class DurableRuntimeStoreTest {
             StoreTaskRunner(store).cancelTree(lease, "tool-1")
             assertEquals(0, store.unfinishedTasks("sess1").size)
             assertNull(store.findSubmission("sess1", "missing"))
+            val cursor = store.cursor("sess1")
+            assertNotNull(cursor)
+            assertEquals(0, cursor.journalSeq)
         }
     }
 

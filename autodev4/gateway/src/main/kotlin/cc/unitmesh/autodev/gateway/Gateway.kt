@@ -107,8 +107,14 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             val hosted = sessions.host(id)
             if (hosted != null) {
                 try {
-                    if (needsResume(store, id)) hosted.resume()
-                    call.respond(SubmitResponse(id, hosted.attempts.value?.id ?: owner, aborted = false))
+                    val resumed = if (needsResume(store, id)) hosted.resume() else null
+                    call.respond(
+                        SubmitResponse(
+                            id,
+                            resumed?.attempt?.id ?: hosted.attempts.value?.id.orEmpty(),
+                            aborted = resumed?.aborted ?: false,
+                        )
+                    )
                 } catch (failure: IllegalStateException) {
                     call.respond(HttpStatusCode.Conflict, failure.message ?: "takeover failed")
                 }
@@ -148,7 +154,7 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
 private suspend fun needsResume(store: DurableStore, sessionId: String): Boolean {
     if (store.unfinishedTasks(sessionId).isNotEmpty()) return true
     val loaded = store.load(sessionId) ?: return false
-    val last = loaded.entries.asReversed().firstOrNull { entry ->
+    val last = selectedBranch(loaded).asReversed().firstOrNull { entry ->
         entry["type"]?.toString()?.contains("message") == true
     } ?: return false
     val message = last["message"] as? kotlinx.serialization.json.JsonObject ?: return false
@@ -157,4 +163,18 @@ private suspend fun needsResume(store: DurableStore, sessionId: String): Boolean
     if (role != "assistant") return false
     val stop = (message["stopReason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
     return stop != "stop"
+}
+
+private fun selectedBranch(loaded: cc.unitmesh.autodev.durable.DurableSnapshot): List<kotlinx.serialization.json.JsonObject> {
+    val index = loaded.entries.associateBy { it["id"]?.let { id -> (id as kotlinx.serialization.json.JsonPrimitive).content } }
+    val branch = mutableListOf<kotlinx.serialization.json.JsonObject>()
+    val seen = mutableSetOf<String>()
+    var id = loaded.leafId
+    while (id != null && seen.add(id)) {
+        val entry = index[id] ?: break
+        branch.add(entry)
+        val parent = entry["parentId"]
+        id = (parent as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeUnless { parent is kotlinx.serialization.json.JsonNull }
+    }
+    return branch.asReversed()
 }

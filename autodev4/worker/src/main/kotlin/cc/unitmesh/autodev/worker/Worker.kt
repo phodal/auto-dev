@@ -48,10 +48,15 @@ data class GrepRequest(
 )
 
 @Serializable
-data class ProcessRequest(val command: String, val timeoutSeconds: Double? = null, val callId: String = "worker")
+data class ProcessRequest(
+    val command: String,
+    val timeoutSeconds: Double? = null,
+    val callId: String = "worker",
+    val invocationId: String = callId,
+)
 
 @Serializable
-data class CancelRequest(val callId: String)
+data class CancelRequest(val callId: String, val invocationId: String = callId)
 
 @Serializable
 data class TextResponse(val content: String)
@@ -84,6 +89,8 @@ fun Application.worker(workspace: Path) {
     val search = JvmSearchOperations(workspace)
     val process = JvmProcessOperations(workspace)
     val running = ConcurrentHashMap<String, AbortSignal>()
+    val cancelled = ConcurrentHashMap.newKeySet<String>()
+    val processLock = Any()
     routing {
         post("/v1/files/read") {
             val body = call.receive<PathRequest>()
@@ -117,22 +124,56 @@ fun Application.worker(workspace: Path) {
         }
         post("/v1/process/run") {
             val body = call.receive<ProcessRequest>()
+            val key = body.invocationId.ifBlank { body.callId }
             val signal = AbortSignal()
-            running[body.callId] = signal
+            synchronized(processLock) {
+                if (cancelled.remove(key)) signal.abort()
+                running[key] = signal
+            }
             try {
-                val output = StringBuilder()
+                val output = BoundedProcessOutput()
                 val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, signal)) {
                     output.append(it)
                 }
-                call.respond(ProcessResponse(code, output.toString()))
+                call.respond(ProcessResponse(code, output.text()))
             } finally {
-                running.remove(body.callId, signal)
+                running.remove(key, signal)
+                cancelled.remove(key)
             }
         }
         post("/v1/process/cancel") {
             val body = call.receive<CancelRequest>()
-            running[body.callId]?.abort()
+            val key = body.invocationId.ifBlank { body.callId }
+            synchronized(processLock) {
+                val signal = running[key]
+                if (signal != null) signal.abort()
+                else cancelled.add(key)
+            }
             call.respond(HttpStatusCode.NoContent)
         }
+    }
+}
+
+/** Keep remote process output within the same 1 MiB budget as local bash. */
+private class BoundedProcessOutput {
+    private val buffer = StringBuilder()
+    private var truncated = false
+
+    fun append(chunk: String) {
+        if (truncated) return
+        val next = buffer.length + chunk.length
+        if (next <= MAX_OUTPUT_CHARS) {
+            buffer.append(chunk)
+            return
+        }
+        val remain = (MAX_OUTPUT_CHARS - buffer.length).coerceAtLeast(0)
+        if (remain > 0) buffer.append(chunk, 0, remain.coerceAtMost(chunk.length))
+        truncated = true
+    }
+
+    fun text(): String = if (!truncated) buffer.toString() else "$buffer\n\n[output truncated]"
+
+    private companion object {
+        const val MAX_OUTPUT_CHARS = 1024 * 1024
     }
 }

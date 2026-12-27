@@ -149,13 +149,14 @@ private class RemoteProcessOperations(
     ): Int? {
         context.checkActive()
         return coroutineScope {
+            val invocationId = java.util.UUID.randomUUID().toString()
             val watcher = launch {
                 while (isActive && !context.signal.aborted) delay(25)
                 if (context.signal.aborted) {
                     try {
                         client.post("$baseUrl/v1/process/cancel") {
                             contentType(ContentType.Application.Json)
-                            setBody(CancelRequest(context.callId))
+                            setBody(CancelRequest(context.callId, invocationId))
                         }.requireSuccess()
                     } catch (_: Exception) {
                     }
@@ -164,7 +165,7 @@ private class RemoteProcessOperations(
             try {
                 val response = client.post("$baseUrl/v1/process/run") {
                     contentType(ContentType.Application.Json)
-                    setBody(ProcessRequest(command, timeoutSeconds, context.callId))
+                    setBody(ProcessRequest(command, timeoutSeconds, context.callId, invocationId))
                 }.requireSuccess().body<ProcessResponse>()
                 if (response.output.isNotEmpty()) emit(response.output)
                 response.exitCode

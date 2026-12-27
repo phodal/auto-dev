@@ -89,6 +89,7 @@ internal fun Operation.intentRecord() = buildJsonObject {
     put("attempt", key.attemptId)
     put("call", key.callId)
     put("tool", toolName)
+    put("arguments", canonicalJson(arguments))
     put("signature", receiptSignature())
 }
 

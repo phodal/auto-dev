@@ -40,6 +40,11 @@ class SessionManager private constructor(val cwd: String) {
         hydrator?.invoke()
     }
 
+    /** Load omitted journal rows without changing the selected leaf. */
+    fun hydrate() {
+        ensureHydrated()
+    }
+
     /** A failed append must leave the entry invisible in both the tree and the active branch. */
     fun attachJournal(write: (JsonObject) -> Unit) = attachJournal(null, write)
 

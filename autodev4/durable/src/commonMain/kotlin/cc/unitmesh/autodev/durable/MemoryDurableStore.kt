@@ -89,6 +89,13 @@ class MemoryDurableStore(
         }
     }
 
+    override suspend fun cursor(sessionId: String): SessionCursor? = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        val session = sessions[sessionId] ?: return@withLock null
+        if (session.binding == null || session.header == null) return@withLock null
+        SessionCursor(session.seq, session.leafId, session.entrySeqs.lastOrNull() ?: 0)
+    }
+
     override suspend fun load(sessionId: String): DurableSnapshot? = mutex.withLock {
         check(!closed) { "Durable store is closed" }
         val session = sessions[sessionId] ?: return@withLock null

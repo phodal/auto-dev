@@ -124,11 +124,17 @@ class JvmProjectTrustStore(
             }
             val owner = lockPath.resolve("owner")
             val token = UUID.randomUUID().toString()
-            Files.writeString(owner, token)
+            var published = false
             try {
+                Files.writeString(owner, token)
+                published = true
                 return block()
             } finally {
-                if (Files.isRegularFile(owner, NOFOLLOW_LINKS) && Files.readString(owner) == token) {
+                // A failed owner write never published this lock, so release the directory we created.
+                val recorded = if (!published) null else runCatching {
+                    if (Files.isRegularFile(owner, NOFOLLOW_LINKS)) Files.readString(owner) else null
+                }.getOrNull()
+                if (!published || recorded == token) {
                     Files.deleteIfExists(owner)
                     Files.deleteIfExists(lockPath)
                 }

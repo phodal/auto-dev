@@ -32,7 +32,7 @@ class StoreConversationView(
 
     fun watch(afterSeq: Long? = null): Flow<ViewDelta> = flow {
         var cursor = afterSeq ?: snapshot().seq
-        var sessionSeq = store.load(sessionId)?.seq ?: 0
+        var sessionSeq = store.cursor(sessionId)?.seq ?: 0
         while (true) {
             val fresh = store.readEntries(sessionId, cursor)
             if (fresh.isNotEmpty()) {
@@ -50,10 +50,10 @@ class StoreConversationView(
                     )
                 )
                 cursor = seq
-                sessionSeq = store.load(sessionId)?.seq ?: sessionSeq
+                sessionSeq = store.cursor(sessionId)?.seq ?: sessionSeq
             } else {
-                val loaded = store.load(sessionId)
-                if (loaded != null && loaded.seq > sessionSeq) {
+                val current = store.cursor(sessionId)
+                if (current != null && current.seq > sessionSeq) {
                     emit(
                         ViewDelta(
                             cursor,
@@ -61,13 +61,13 @@ class StoreConversationView(
                                 buildJsonObject {
                                     put("sessionId", sessionId)
                                     put("type", "selection")
-                                    put("leafId", loaded.leafId)
-                                    put("seq", loaded.seq)
+                                    put("leafId", current.leafId)
+                                    put("seq", current.seq)
                                 }
                             ),
                         )
                     )
-                    sessionSeq = loaded.seq
+                    sessionSeq = current.seq
                 }
             }
             delay(25)

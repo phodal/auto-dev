@@ -32,6 +32,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class GatewayTest {
@@ -224,6 +225,8 @@ class GatewayTest {
         application { gateway(store, sessions) }
         val takeover = client.post("/sessions/sess1/takeover?owner=node-b")
         assertEquals(HttpStatusCode.OK, takeover.status, takeover.bodyAsText())
+        assertTrue(takeover.bodyAsText().contains("attemptId"))
+        assertFalse(takeover.bodyAsText().contains("node-b"))
         assertTrue(manager.getEntries().any { it.toString().contains("interrupted") })
         host.close()
         store.close()

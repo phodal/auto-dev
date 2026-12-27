@@ -12,6 +12,7 @@ import cc.unitmesh.autodev.coding.BoundaryDecision
 import cc.unitmesh.autodev.coding.BoundaryPhase
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.ai.string
 import cc.unitmesh.autodev.durable.MemoryDurableStore
 import cc.unitmesh.autodev.durable.MemoKey
 import kotlinx.coroutines.async
@@ -134,6 +135,104 @@ class DurableRecoveryTest {
         assertEquals(1, calls)
         host.prompt("hello", "req-1")
         assertEquals(1, calls)
+        host.close()
+        store.close()
+    }
+
+    @Test fun pendingRequestIdThatNeverStartedIsSubmittedOnRetry() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        store.commit(lease) {
+            recordSubmission(
+                "req-busy",
+                buildJsonObject {
+                    put("requestId", "req-busy")
+                    put("text", "second")
+                    put("status", "pending")
+                },
+            )
+        }
+        var calls = 0
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { request, _ ->
+                calls++
+                Message.assistant(model, listOf(textBlock(request.messages.last().text)))
+            },
+            emptyList(), allow, durable = DurableRuntime(store, lease),
+        )
+        val run = host.prompt("second", "req-busy")
+        assertEquals(1, calls)
+        assertEquals("second", run.messages.last().text)
+        assertEquals("completed", store.findSubmission(binding.sessionId, "req-busy")!!.string("status"))
+        host.close()
+        store.close()
+    }
+
+    @Test fun reusedCallIdDoesNotReplayADifferentToolReceipt() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("edit").fields)
+        val call = cc.unitmesh.autodev.ai.ToolCall("call-1", "change", buildJsonObject { put("target", "fileB") })
+        manager.appendMessage(Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields)
+        store.commit(lease) {
+            putUnknownReceipt(
+                cc.unitmesh.autodev.durable.DurableReceipt(
+                    STABLE_OPERATION_ATTEMPT, "call-1", "sig",
+                    buildJsonObject {
+                        put("tool", "change")
+                        put("arguments", buildJsonObject { put("target", "fileA") })
+                    },
+                )
+            )
+            completeReceipt(
+                STABLE_OPERATION_ATTEMPT, "call-1", "sig",
+                buildJsonObject { put("content", "wrote-fileA") },
+            )
+        }
+        var writes = 0
+        val tool = AgentTool(
+            ToolDeclaration("change", "write", Json.parseToJsonElement(
+                """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            ) as kotlinx.serialization.json.JsonObject)
+        ) { _, _, _, _ -> writes++; ToolResult.text("wrote") }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+            listOf(Registration(tool, Effect.WRITE, "1")), allow,
+            durable = DurableRuntime(store, lease),
+        )
+        val run = host.resume()
+        assertEquals(0, writes)
+        assertTrue(manager.getEntries().any { it.toString().contains("does not match") })
+        assertFalse(run.messages.any { it.text.contains("wrote-fileA") })
+        host.close()
+        store.close()
+    }
+
+    @Test fun recoveredReadDenialIsRecordedAsAnError() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        manager.appendMessage(Message.user("read").fields)
+        val call = cc.unitmesh.autodev.ai.ToolCall("call-1", "lookup", buildJsonObject { put("target", "note") })
+        manager.appendMessage(Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE).fields)
+        val tool = AgentTool(
+            ToolDeclaration("lookup", "read", Json.parseToJsonElement(
+                """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+            ) as kotlinx.serialization.json.JsonObject)
+        ) { _, _, _, _ -> ToolResult.text("found") }
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+            listOf(Registration(tool, Effect.READ, "1")), Authorizer { Permission.Deny("no reads") },
+            durable = DurableRuntime(store, lease),
+        )
+        host.resume()
+        val result = manager.getEntries().last { it.toString().contains("toolResult") }
+        assertTrue(result.toString().contains("\"isError\":true") || result.toString().contains("no reads"))
         host.close()
         store.close()
     }
@@ -294,25 +393,36 @@ class DurableRecoveryTest {
                 contextWindow = 80,
             ),
         )
-        host.prompt("hello")
-        hang = true
-        assertEquals(null, host.compactInBackground())
-        compacting.await()
-        val fitting = host.prompt("ok")
-        assertEquals("done", fitting.messages.last().text)
-        compacting = kotlinx.coroutines.CompletableDeferred()
-        releaseCompact = kotlinx.coroutines.CompletableDeferred()
-        hang = true
-        assertEquals(null, host.compactInBackground())
-        compacting.await()
-        val next = async { host.prompt("again ".repeat(80)) }
-        delay(50)
-        assertFalse(next.isCompleted)
-        releaseCompact.complete(Unit)
-        host.awaitBackgroundCompaction()
-        assertEquals("done", next.await().messages.last().text)
-        host.close()
-        store.close()
+        try {
+            host.prompt("hello")
+            hang = true
+            assertEquals(null, host.compactInBackground())
+            compacting.await()
+            val fitting = host.prompt("ok")
+            assertEquals("done", fitting.messages.last().text)
+            hang = false
+            releaseCompact.complete(Unit)
+            host.awaitBackgroundCompaction()
+            // Compaction leaves the branch tip compacted. A later turn makes another summary legal.
+            hang = false
+            host.prompt("next")
+            compacting = kotlinx.coroutines.CompletableDeferred()
+            releaseCompact = kotlinx.coroutines.CompletableDeferred()
+            hang = true
+            assertEquals(null, host.compactInBackground())
+            compacting.await()
+            val next = async { host.prompt("again ".repeat(80)) }
+            delay(50)
+            assertFalse(next.isCompleted)
+            releaseCompact.complete(Unit)
+            host.awaitBackgroundCompaction()
+            assertEquals("done", next.await().messages.last().text)
+        } finally {
+            hang = false
+            releaseCompact.complete(Unit)
+            host.close()
+            store.close()
+        }
     }
 
     @Test fun executionEnvRejectsAnOfflineTarget() = runTest {

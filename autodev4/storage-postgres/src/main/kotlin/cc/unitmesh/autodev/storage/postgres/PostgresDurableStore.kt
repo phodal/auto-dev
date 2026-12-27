@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.storage.postgres
 
 import cc.unitmesh.autodev.durable.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -163,6 +164,14 @@ class PostgresDurableStore private constructor(
         }
     }
 
+    override suspend fun cursor(sessionId: String): SessionCursor? = exclusive {
+        transaction {
+            val session = readSession(sessionId, lock = false) ?: return@transaction null
+            if (session.principal == null || session.header == null) return@transaction null
+            SessionCursor(session.seq, session.leafId, readMaxSeq(sessionId))
+        }
+    }
+
     override suspend fun load(sessionId: String): DurableSnapshot? = exclusive {
         transaction {
             val session = readSession(sessionId, lock = true) ?: return@transaction null
@@ -294,7 +303,9 @@ class PostgresDurableStore private constructor(
 
     private suspend fun <T> exclusive(block: () -> T): T = mutex.withLock {
         check(!closed && !connection.isClosed) { "Durable store is closed" }
-        withContext(Dispatchers.IO) { block() }
+        withContext(NonCancellable) {
+            withContext(Dispatchers.IO) { block() }
+        }
     }
 
     private fun <T> transaction(block: () -> T): T {
