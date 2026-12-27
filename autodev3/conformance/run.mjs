@@ -156,7 +156,11 @@ const liveChecks = [
 ].map(title => ({file: "coding-agent/test/compaction.test.ts", title}));
 const inactivePlatform = process.platform === "win32"
   ? "POSIX backslash still escapes glob characters" : "Windows backslash patterns match like forward-slash patterns";
-assert.deepEqual(summary.skipped, [...liveChecks, {
+const windowsOnly = process.platform === "win32" ? [] : [{
+  file: "coding-agent/test/paths.test.ts",
+  title: "normalizeWindowsShellPath is applied by normal path handling on Windows",
+}];
+assert.deepEqual(summary.skipped, [...liveChecks, ...windowsOnly, {
   file: "coding-agent/test/suite/regressions/3302-find-path-glob.test.ts",
   title: "issue #3302 find returns no results for path-based glob patterns " + inactivePlatform,
 }]);

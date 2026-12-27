@@ -19,6 +19,7 @@ internal class JsModelSelection(
     private val settings: dynamic = options.settingsManager
     private val runtime: dynamic = options.modelRuntime
     private var scoped: Array<dynamic> = options.scopedModels ?: js("[]")
+    val scopedModels: Array<dynamic> get() = scoped.copyOf()
 
     fun setScopedModels(models: dynamic) {
         scoped = models ?: js("[]")

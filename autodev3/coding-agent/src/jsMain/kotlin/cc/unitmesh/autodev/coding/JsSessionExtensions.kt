@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.coding
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
 import cc.unitmesh.autodev.ai.Transcript
+import cc.unitmesh.autodev.coding.session.JsSessionManager
 import kotlin.js.json
 
 /** Bind already-loaded host callbacks. Never evaluate plugin source in the shared runtime. */
@@ -11,21 +12,15 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     private val runtime: dynamic = loaded.runtime
     private val errors = mutableSetOf<dynamic>()
     private var valid = true
-    private val context: dynamic = json(
-        "cwd" to session.cwd,
-        "sessionManager" to session.sessionManager,
-        "getSystemPrompt" to { session.systemPrompt },
-        "getSystemPromptOptions" to { session.getSystemPromptOptions() },
-        "isIdle" to { session.isIdle },
-        "hasPendingMessages" to { session.pendingMessageCount > 0 },
-        "getContextUsage" to { session.getContextUsage() },
-        "abort" to { session.abort(); Unit }
-    )
+    private fun guard() {
+        if (valid) return
+        if (runtime?.assertActive != null) runtime.assertActive()
+        error("Extension runner is stale")
+    }
+
+    private val context = sessionContext(session, ::guard)
 
     init {
-        context.waitForIdle = { session.waitForIdle() }
-        context.reload = { session.reload() }
-        context.navigateTree = { id: String, options: dynamic -> session.navigateTree(id, options) }
         runtime.createContext = { context }
         runtime.getActiveTools = { session.getActiveToolNames() }
         runtime.getThinkingLevel = { session.thinkingLevel }
@@ -46,9 +41,14 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         runtime.refreshTools = { session.refreshTools() }
         runtime.getSessionName = { session.sessionManager.getSessionName() }
         runtime.setSessionName = { name: String -> session.setSessionName(name) }
-        runtime.appendEntry = { name: String, data: dynamic -> session.sessionManager.appendCustomEntry(name, data) }
+        runtime.appendEntry = { name: String, data: dynamic ->
+            guard()
+            val id = session.sessionManager.appendCustomEntry(name, data)
+            appended(session.sessionManager.getEntry(id))
+        }
         runtime.appendUsage = { data: dynamic ->
-            session.sessionManager.appendUsage(data.kind, data.provider, data.model, data.usage, data.note)
+            guard()
+            appended(session.sessionManager.appendUsage(data.kind, data.provider, data.model, data.usage, data.note))
         }
         runtime.setLabel = { id: String, name: dynamic -> session.sessionManager.appendLabelChange(id, name) }
         runtime.sendMessage = { message: dynamic, options: dynamic -> session.sendCustomMessage(message, options) }
@@ -62,6 +62,10 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         }
     }
 
+    private fun appended(entry: dynamic) {
+        if (entry != null) startPromise { session.emit(json("type" to "entry_appended", "entry" to entry)) }
+    }
+
     private fun handlers(type: String): List<dynamic> = extensions.flatMap { extension ->
         val functions = extension.handlers.get(type)
         if (functions == null) emptyList() else functions.unsafeCast<Array<dynamic>>().toList()
@@ -72,7 +76,7 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         for (handler in handlers(event.type)) {
             val result = resolve(handler(event, context)) ?: continue
             merged = result
-            if (result.block == true || result.action == "handled") break
+            if (result.block == true || result.cancel == true || result.action == "handled") break
             if (event.type == "input" && result.action == "transform") {
                 if (result.text != null) event.text = result.text
                 if (result.images != null) event.images = result.images
@@ -188,10 +192,51 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         "emit" to ::emit, "emitMessageEnd" to ::messageEnd, "emitToolCall" to ::emit,
         "emitBoundary" to ::boundary,
         "getActiveTools" to { check(valid) { "Extension runner is stale" }; session.getActiveToolNames() },
-        "setCommandActions" to { actions: dynamic -> js("Object").assign(context, actions) },
+        "setCommandActions" to { actions: dynamic -> guardedContext(actions, ::guard, context) },
         "getCommand" to ::command, "createContext" to { context },
         "emitInput" to ::input, "emitBeforeAgentStart" to ::beforeAgentStart, "emitContext" to ::emitContext,
         "invalidate" to { valid = false; if (runtime.invalidate != null) runtime.invalidate() },
         "detach" to { valid = false }
     )
+}
+
+internal fun sessionContext(session: JsAgentSession, guard: () -> Unit): dynamic = guardedContext(json(
+    "cwd" to session.cwd,
+    "sessionManager" to sessionView(session.sessionManager, guard),
+    "getSystemPrompt" to { session.systemPrompt },
+    "getSystemPromptOptions" to { session.getSystemPromptOptions() },
+    "isIdle" to { session.isIdle },
+    "hasPendingMessages" to { session.pendingMessageCount > 0 },
+    "getContextUsage" to { session.getContextUsage() },
+    "abort" to { session.abort(); Unit },
+    "waitForIdle" to { session.waitForIdle() },
+    "reload" to { session.reload() },
+    "navigateTree" to { id: String, options: dynamic -> session.navigateTree(id, options) }
+), guard)
+
+// Check on both lookup and call: an extension may save a method before the session switches.
+private fun guardedFunction(receiver: dynamic, method: dynamic, guard: () -> Unit): dynamic =
+    js("(function () { guard(); return method.apply(receiver, arguments); })")
+
+internal fun guardedContext(source: dynamic, guard: () -> Unit, target: dynamic = json()): dynamic {
+    val keys: Array<String> = js("Object").keys(source)
+    for (key in keys) {
+        val read = {
+            guard()
+            val value = source[key]
+            if (jsTypeOf(value) == "function") guardedFunction(source, value, guard) else value
+        }
+        js("Object").defineProperty(target, key, json("get" to read, "enumerable" to true, "configurable" to true))
+    }
+    return target
+}
+
+internal fun sessionView(manager: JsSessionManager, guard: () -> Unit): dynamic {
+    val view = json()
+    for (name in listOf("getCwd", "getSessionDir", "getSessionId", "getSessionFile", "getLeafId",
+        "getLeafEntry", "getEntry", "getLabel", "getBranch", "buildContextEntries", "buildSessionProjection",
+        "getHeader", "getEntries", "getTree", "getSessionName")) {
+        view[name] = guardedFunction(manager, manager.asDynamic()[name], guard)
+    }
+    return view
 }

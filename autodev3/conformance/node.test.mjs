@@ -89,3 +89,49 @@ test("an abort releases a stalled HTTP response and settles result and iterator"
   assert.deepEqual(observed, ["start", "text_start", "text_delta", "error"]);
   assert.equal((await stream.result()).stopReason, "aborted");
 });
+
+for (const hook of ["emitInput", "emitBeforeAgentStart"]) {
+  test("abort withdraws a pending " + hook + " without delivering a stale prompt", { timeout: 5000 }, async t => {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const extensionRunner = {
+      [hook]() {
+        entered.resolve();
+        return release.promise;
+      },
+    };
+    const prompts = [];
+    const model = await listen(t, async (request, response) => {
+      const data = [];
+      for await (const part of request) data.push(part);
+      prompts.push(JSON.parse(Buffer.concat(data)).messages);
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    });
+    const { session } = await createAgentSession({ model, extensionRunner });
+    t.after(() => session.dispose());
+    const verdict = [];
+    const pending = session.promptWithResult("stale", { preflightResult: result => verdict.push(result) });
+    await entered.promise;
+    assert.equal(session.isIdle, false);
+    let idle = false;
+    const waiting = session.waitForIdle().then(() => { idle = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(idle, false);
+    await session.abort();
+    await waiting;
+    assert.equal(session.isIdle, true);
+    assert.equal(await pending, "handled");
+    assert.deepEqual(verdict, ["handled"]);
+    assert.equal(prompts.length, 0);
+    if (hook === "emitBeforeAgentStart") {
+      assert.equal(session.messages.at(-1).stopReason, "aborted");
+    } else {
+      assert.equal(session.messages.length, 0);
+    }
+    delete extensionRunner[hook];
+    release.resolve({ action: "transform", text: "late" });
+    await session.prompt("next");
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(prompts[0].filter(item => item.role === "user").map(item => item.content), ["next"]);
+  });
+}

@@ -38,6 +38,10 @@ if (path.basename(process.cwd()) === "ai") {
 mapped.set("coding-agent/src/core/usage-totals.ts", path.resolve(project, "coding-agent/js/usage.mjs"));
 mapped.set("coding-agent/src/core/messages.ts", path.resolve(project, "coding-agent/js/messages.mjs"));
 if (process.env.AUTODEV_SUITE === "sdk") {
+  mapped.set("coding-agent/src/core/model-resolver.ts", path.resolve(project, "coding-agent/js/model-resolver.mjs"));
+  for (const name of ["agent-session-runtime", "session-cwd"]) {
+    mapped.set("coding-agent/src/core/" + name + ".ts", path.resolve(project, "conformance/runtime.mjs"));
+  }
   for (const unit of ["agent-session", "sdk", "tools/bash"]) {
     mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/sdk.mjs"));
   }
@@ -45,6 +49,11 @@ if (process.env.AUTODEV_SUITE === "sdk") {
 }
 if (process.env.AUTODEV_SUITE === "tools") {
   const adapter = name => path.resolve(project, "coding-agent/js/" + name + ".mjs");
+  for (const unit of ["args", "initial-message"]) {
+    mapped.set("coding-agent/src/cli/" + unit + ".ts", adapter("cli-args"));
+  }
+  mapped.set("coding-agent/src/core/tools/path-utils.ts", adapter("path-utils"));
+  mapped.set("coding-agent/src/utils/paths.ts", adapter("paths"));
   mapped.set("coding-agent/src/core/bash-executor.ts", adapter("bash-executor"));
   mapped.set("coding-agent/src/core/tools/find.ts", path.resolve(project, "conformance/find.mjs"));
   mapped.set("coding-agent/src/core/system-prompt.ts", path.resolve(project, "conformance/prompt.mjs"));

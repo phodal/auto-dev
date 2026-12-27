@@ -58,6 +58,24 @@ class JsAgentSession(private val options: dynamic) {
     val sessionFile: dynamic get() = sessionManager.getSessionFile()
     private val loader: dynamic = options.resourceLoader
     val resourceLoader: dynamic get() = loader
+    val promptTemplates: dynamic get() = if (loader?.getPrompts == null) js("[]") else loader.getPrompts().prompts
+    fun getUserMessagesForForking(): dynamic = sessionManager.current().messagesForForking()
+        .map { (entryId, text) -> json("entryId" to entryId, "text" to text) }.toTypedArray()
+
+    fun createReplacedSessionContext(): dynamic {
+        fun active() = check(!disposed) { "Session has been disposed" }
+        active()
+        val context = when {
+            _extensionRunner?.createCommandContext != null -> guardedContext(_extensionRunner.createCommandContext(), ::active)
+            _extensionRunner?.createContext != null -> guardedContext(_extensionRunner.createContext(), ::active)
+            else -> sessionContext(this, ::active)
+        }
+        return guardedContext(json(
+            "sessionManager" to sessionView(sessionManager, ::active),
+            "sendUserMessage" to { content: dynamic, args: dynamic -> sendUserMessage(content, args) },
+            "sendMessage" to { message: dynamic, args: dynamic -> sendCustomMessage(message, args) }
+        ), ::active, context)
+    }
     private val resources = JsSessionResources(options)
     private var loaded: dynamic = if (loader?.getExtensions != null) loader.getExtensions() else null
     private val tools = JsSessionTools(options, loaded)
@@ -71,7 +89,7 @@ class JsAgentSession(private val options: dynamic) {
     private val afterSettlement = ArrayDeque<suspend () -> Unit>()
     private var runIdle: CompletableDeferred<Unit>? = null
     private var bindings: dynamic = undefined
-    private var preflights = 0
+    private val preflights = JsPendingInputs()
     private var manualCompaction = false
     private var manualEnd: CompactionEvent.End? = null
     private var compacting = false
@@ -230,6 +248,7 @@ class JsAgentSession(private val options: dynamic) {
 
     fun cycleModel(direction: String = "forward"): Promise<dynamic> = startPromise { selection.cycleModel(direction) }
     fun setScopedModels(models: dynamic) = selection.setScopedModels(models)
+    val scopedModels: Array<dynamic> get() = selection.scopedModels
     fun getAvailableThinkingLevels(): Array<String> = selection.getAvailableThinkingLevels()
     fun setThinkingLevel(level: String, options: dynamic = undefined) = selection.setThinkingLevel(level, options)
     fun cycleThinkingLevel(): dynamic = selection.cycleThinkingLevel()
@@ -241,7 +260,7 @@ class JsAgentSession(private val options: dynamic) {
         check(!disposed) { "Session has been disposed" }
         this@JsAgentSession.bindings = bindings
         applyBindings(bindings)
-        resolve(_emitExtensionEvent(json("type" to "session_start", "reason" to "startup")))
+        resolve(_emitExtensionEvent(options.sessionStartEvent ?: json("type" to "session_start", "reason" to "startup")))
         undefined
     }
     private fun applyBindings(bindings: dynamic) {
@@ -258,6 +277,7 @@ class JsAgentSession(private val options: dynamic) {
         check(!isCompacting) { "Wait for compaction to finish before reloading." }
         check(isIdle) { "Wait for the current response to finish before reloading." }
         resolve(_emitExtensionEvent(json("type" to "session_shutdown", "reason" to "reload")))
+        if (settingsManager?.reload != null) resolve(settingsManager.reload())
         if (loader?.reload != null) resolve(loader.reload())
         val fresh = if (loader?.getExtensions != null) loader.getExtensions() else null
         if (options.extensionRunner == null) {
@@ -275,13 +295,14 @@ class JsAgentSession(private val options: dynamic) {
     }
     fun getSteeringMessages() = session.steeringMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
     fun getFollowUpMessages() = session.followUpMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
-    fun getContextUsage(): dynamic = jsGetContextUsage(sessionManager, model.contextWindow as? Int)
-    fun getSessionStats(): dynamic = jsGetSessionStats(sessionManager, model.contextWindow as? Int)
+    fun getContextUsage(): dynamic = jsGetContextUsage(sessionManager, model?.contextWindow as? Int)
+    fun getSessionStats(): dynamic = jsGetSessionStats(sessionManager, model?.contextWindow as? Int)
     fun getLastAssistantText(): dynamic = session.getLastAssistantText() ?: undefined
     val isCompacting get() = navigation != null || manualCompaction || compacting
-    val isIdle get() = !isCompacting && !session.isBusy && !preparing && preflights == 0
+    val isIdle get() = !isCompacting && !session.isBusy && !preparing && !preflights.busy
     fun waitForIdle(): Promise<dynamic> = startPromise {
-        runIdle?.await()
+        preflights.await()
+        if (!emittingSettlement) runIdle?.await()
         session.waitForIdle()
         undefined
     }
@@ -395,13 +416,13 @@ class JsAgentSession(private val options: dynamic) {
         if (command(text) != null) {
             error("Extension command \"${text.substringBefore(' ')}\" cannot be queued. Use prompt() or execute the command when not streaming.")
         }
-        val input = accept(text, images, source, delivery) ?: return "handled"
+        val input = preflights.prepare { accept(text, images, source, delivery) } ?: return "handled"
         return queue(input, delivery)
     }
 
     private suspend fun queue(input: Message, delivery: String?): String {
         check(delivery == "steer" || delivery == "followUp") { CONCURRENT }
-        val message = normalizeImages(input)
+        val message = preflights.prepare { normalizeImages(input) } ?: return "handled"
         if (delivery == "steer") session.steer(message) else session.followUp(message)
         queueChanged()
         return "queued"
@@ -530,18 +551,15 @@ class JsAgentSession(private val options: dynamic) {
         check(!manualCompaction && navigation == null) {
             "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
         }
-        preflights++
-        val input = try {
+        val input = preflights.prepare {
             val message = accept(text, images, source, if (preparing || session.isBusy) delivery else null,
                 params?.expandPromptTemplates != false)
-            if (message == null) {
-                if (preflight != null) preflight("handled")
-                return@startPromise "handled"
-            }
-            if (!preparing && !session.isBusy) selection.checkPromptAuth()
+            if (message != null && !preparing && !session.isBusy) selection.checkPromptAuth()
             message
-        } finally {
-            preflights--
+        }
+        if (input == null) {
+            if (preflight != null) preflight("handled")
+            return@startPromise "handled"
         }
         if (preparing || session.isBusy) {
             val outcome = queue(input, delivery)
@@ -551,7 +569,6 @@ class JsAgentSession(private val options: dynamic) {
         val actualImages = input.fields.objects("content").filter { it.string("type") == "image" }
         startRun(input, json("messageType" to "user", "prompt" to input.text,
             "images" to (if (actualImages.isEmpty()) undefined else actualImages.map(::asJs).toTypedArray())), preflight)
-        "started"
     }
 
     private fun imageOptions(): dynamic = json(
@@ -587,30 +604,26 @@ class JsAgentSession(private val options: dynamic) {
         return js("Object").assign(json(), result, json("content" to normalized))
     }
 
-    private suspend fun startRun(input: Message, trigger: dynamic, preflight: dynamic = undefined) {
+    private suspend fun startRun(input: Message, trigger: dynamic, preflight: dynamic = undefined): String {
         val previousIdle = runIdle
         val completion = CompletableDeferred<Unit>()
         runIdle = completion
         preparing = true
         abortRequested = false
         try {
-            promptOptions = baseOptions()
-            val previous = getActiveToolNames().toList()
-            val response = if (_extensionRunner?.emitBeforeAgentStart == null) null else
-                resolve(_extensionRunner.emitBeforeAgentStart(trigger, promptOptions))
-            if (response?.systemPromptOptions != null) promptOptions = response.systemPromptOptions
-            val requested = toolNames(promptOptions.selectedTools)
-            if (requested != null && requested != previous) setActiveToolsByName(requested.toTypedArray())
-            promptOptions.selectedTools = getActiveToolNames()
-            promptOptions.hiddenTools = tools.hidden.toTypedArray()
-            promptOptions.model = model
-            val added = response?.messages
-            val inputs = listOf(normalizeImages(input)) + nextTurn + List(added?.length as? Int ?: 0) { custom(added[it]) }
+            val inputs = preflights.prepare { prepareRun(input, trigger) }
+            if (inputs == null) {
+                // Admission already reserved a run. Settle it as aborted without committing unfinished input.
+                if (abortRequested && !disposed) runPrompt(emptyList())
+                if (preflight != null) preflight("handled")
+                return "handled"
+            }
             check(!disposed && sessionManager.current() === session.manager) { "Session was replaced" }
             session.setCompactionPolicy(compactionPolicy())
             if (preflight != null) preflight("started")
             nextTurn.clear()
             runPrompt(inputs)
+            return "started"
         } finally {
             preparing = false
             promptOptions = undefined
@@ -619,20 +632,38 @@ class JsAgentSession(private val options: dynamic) {
         }
     }
 
+    private suspend fun prepareRun(input: Message, trigger: dynamic): List<Message> {
+        promptOptions = baseOptions()
+        val previous = getActiveToolNames().toList()
+        val response = if (_extensionRunner?.emitBeforeAgentStart == null) null else
+            resolve(_extensionRunner.emitBeforeAgentStart(trigger, promptOptions))
+        if (response?.systemPromptOptions != null) promptOptions = response.systemPromptOptions
+        val requested = toolNames(promptOptions.selectedTools)
+        if (requested != null && requested != previous) setActiveToolsByName(requested.toTypedArray())
+        promptOptions.selectedTools = getActiveToolNames()
+        promptOptions.hiddenTools = tools.hidden.toTypedArray()
+        promptOptions.model = model
+        val added = response?.messages
+        return listOf(normalizeImages(input)) + nextTurn + List(added?.length as? Int ?: 0) { custom(added[it]) }
+    }
+
     fun abort(): Promise<dynamic> = startPromise {
         abortRequested = true
+        preflights.cancel()
+        afterSettlement.clear()
         abortBash()
         session.abort()
         agent.abort()
-        session.waitForIdle()
-        runIdle?.await()
+        resolve(waitForIdle())
         undefined
     }
 
     fun dispose() {
         if (disposed) return
-        abortBash()
         disposed = true
+        preflights.cancel()
+        afterSettlement.clear()
+        abortBash()
         session.dispose()
         agent.abort()
         releaseAgent()

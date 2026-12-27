@@ -81,7 +81,7 @@ private class Loop(
             input(prepared + pending)
             apply(config.prepareRequest(context, model, level, signal))
 
-            val message = request()
+            val message = request(initial = previous == null)
             append(listOf(message))
             val failed = message.stopReason == StopReason.ERROR || message.stopReason == StopReason.ABORTED
             val batch = if (failed) ToolBatch(emptyList(), false) else executeBatch(context, message, config, signal, emit)
@@ -101,7 +101,15 @@ private class Loop(
         return result
     }
 
-    private suspend fun request(): Message {
+    private suspend fun request(initial: Boolean): Message {
+        // A cancelled preflight never starts inference. Once admitted, queued turns go through
+        // the stream with the same signal so the provider can settle outstanding input.
+        if (initial && signal.aborted) {
+            val stopped = Message.assistant(model, emptyList(), StopReason.ABORTED, error = "Request aborted")
+            emit(AgentEvent.MessageStart(stopped))
+            emit(AgentEvent.MessageEnd(stopped))
+            return stopped
+        }
         val transformed = config.transformContext(context.messages, signal)
         val messages = config.convertToLlm(transformed)
         val request = ModelRequest(model, messages, signal, level, config.sessionId, config.options)

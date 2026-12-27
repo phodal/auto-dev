@@ -3,6 +3,7 @@ import { getDefaultSessionDir } from "./session.mjs";
 import { createReadTool, createWriteTool, createEditTool } from "./files.mjs";
 import { createBashTool as bash, createFindTool, createGrepTool, createLsTool } from "./process.mjs";
 import { createSessionBash } from "./bash-executor.mjs";
+import { sessionModelOptions } from "./runtime.mjs";
 import { readFile } from "node:fs/promises";
 
 // Explicitly importing this host opts into Pi's trusted local environment, including unrestricted Bash.
@@ -38,8 +39,9 @@ export function trustedLocalApi(promptPresentation, services = {}) {
 
   async function createAgentSession(options = {}) {
     const cwd = options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd();
-    if (!options.agent && !options.model) throw new TypeError("A model or configured agent is required");
+    if (!options.agent && !options.model && !options.modelRuntime) throw new TypeError("A model or configured agent is required");
     const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, options.agentDir));
+    options = await sessionModelOptions(options, sessionManager);
     const agent = options.agent ?? new Agent({
       streamFn: options.streamFn ?? streamOpenAICompletions,
       getApiKey: options.getApiKey,
@@ -49,7 +51,9 @@ export function trustedLocalApi(promptPresentation, services = {}) {
       afterToolCall: options.afterToolCall,
     });
     const session = new AgentSession({ ...options, agent, sessionManager, cwd });
-    return { session };
+    if (!options.model && !options.agent) agent.state.model = undefined;
+    return { session, extensionsResult: options.resourceLoader?.getExtensions?.(),
+      modelFallbackMessage: options.modelFallbackMessage };
   }
   return { AgentSession, createAgentSession };
 }
