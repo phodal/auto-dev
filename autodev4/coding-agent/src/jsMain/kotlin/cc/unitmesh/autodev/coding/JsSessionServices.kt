@@ -179,6 +179,8 @@ class JsSessionServices(private val host: dynamic) {
             "settingsManager" to settingsManager,
             "noSkills" to (loaderOptions.noSkills == true),
             "noPromptTemplates" to (loaderOptions.noPromptTemplates == true),
+            "skillsOverride" to loaderOptions.skillsOverride,
+            "promptsOverride" to loaderOptions.promptsOverride,
             "additionalSkillPaths" to items(loaderOptions.additionalSkillPaths).toTypedArray(),
             "additionalPromptTemplatePaths" to items(loaderOptions.additionalPromptTemplatePaths).toTypedArray(),
         ), host)

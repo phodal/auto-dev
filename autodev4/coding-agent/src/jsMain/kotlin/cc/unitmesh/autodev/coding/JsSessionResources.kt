@@ -183,26 +183,25 @@ class JsSessionResourceLoader(private val options: dynamic, private val host: dy
         return strings(snapshot[key])
     }
 
-    private fun extraPaths(noDefaults: Boolean, additional: dynamic, key: String): Array<String> {
-        val listed = mutableListOf<String>()
-        if (!noDefaults) {
-            listed.addAll(plainPaths(entries("user", key)).map { resolve(it, agentDir) })
-            if (trusted()) listed.addAll(plainPaths(entries("project", key)).map { resolve(it, projectDir()) })
-        }
-        listed.addAll(strings(additional).map { resolve(it, cwd) })
-        return listed.toTypedArray()
-    }
-
-    private fun request(paths: Array<String>, includeDefaults: Boolean, pathKey: String): dynamic = json(
+    private fun request(paths: Array<String>, pathKey: String): dynamic = json(
         "cwd" to cwd,
         "agentDir" to agentDir,
         "homeDir" to agentDir,
         "configDir" to ".pi",
         pathKey to paths,
-        "includeDefaults" to includeDefaults,
+        "includeDefaults" to false,
     )
 
-    private fun keep(path: String, key: String): Boolean {
+    private fun settingPaths(scope: String, key: String): List<String> {
+        if (scope == "project" && !trusted()) return emptyList()
+        val base = if (scope == "project") projectDir() else agentDir
+        return plainPaths(entries(scope, key)).map { resolve(it, base) }
+    }
+
+    private fun additional(paths: dynamic): List<String> = strings(paths).map { resolve(it, cwd) }
+
+    private fun keep(path: String, key: String, discovered: Boolean): Boolean {
+        if (!discovered) return true
         if (!trusted() && under(path, projectDir())) return false
         val project = under(path, projectDir())
         val patterns = entries(if (project) "project" else "user", key)
@@ -210,49 +209,166 @@ class JsSessionResourceLoader(private val options: dynamic, private val host: dy
         return enabledByOverrides(path, patterns, base)
     }
 
-    private fun loadSkills(): dynamic {
-        val disabled = options.noSkills == true
-        val extras = extraPaths(disabled, options.additionalSkillPaths, "skills")
-        if (disabled && extras.isEmpty()) {
-            return json("skills" to emptyArray<dynamic>(), "diagnostics" to emptyArray<dynamic>())
-        }
-        val loaded = host.loadSkills(request(extras, !disabled, "skillPaths"))
-        val kept = items(loaded?.skills).filter { skill ->
-            val path = skill.filePath as? String ?: return@filter false
-            keep(path, "skills")
-        }
-        return json("skills" to kept.toTypedArray(), "diagnostics" to (loaded?.diagnostics ?: emptyArray<dynamic>()))
+    private fun applyOverride(base: dynamic, callback: dynamic): dynamic {
+        if (jsTypeOf(callback) != "function") return base
+        val next = callback(base)
+        return if (missing(next)) base else next
     }
 
-    private fun loadPrompts(): dynamic {
-        val disabled = options.noPromptTemplates == true
-        val extras = extraPaths(disabled, options.additionalPromptTemplatePaths, "prompts").toMutableList()
-        if (!disabled) {
-            // Project templates win collisions, matching Pi package-manager precedence.
-            if (trusted()) extras.add(0, resolve("prompts", projectDir()))
-            extras.add(if (trusted()) 1 else 0, resolve("prompts", agentDir))
+    private fun silentMissing(diagnostics: List<dynamic>, root: String?): List<dynamic> {
+        if (root == null) return diagnostics
+        val target = slash(root)
+        return diagnostics.filterNot { item ->
+            val path = item.path as? String ?: return@filterNot false
+            val message = item.message as? String ?: return@filterNot false
+            slash(path) == target && "does not exist" in message
         }
-        if (disabled && extras.isEmpty()) {
-            return json("prompts" to emptyArray<dynamic>(), "diagnostics" to emptyArray<dynamic>())
+    }
+
+    private fun recoverSkills(loaded: dynamic): List<dynamic> {
+        val skills = items(loaded?.skills).toMutableList()
+        val seen = skills.mapNotNull { it.filePath as? String }.map { slash(it) }.toMutableSet()
+        for (item in items(loaded?.diagnostics)) {
+            val loser = item.collision?.loserPath as? String ?: continue
+            if (!seen.add(slash(loser))) continue
+            val extra = host.loadSkills(request(arrayOf(loser), "skillPaths"))
+            skills.addAll(items(extra?.skills))
         }
-        val loaded = host.loadPromptTemplates(request(extras.toTypedArray(), false, "promptPaths"))
+        return skills
+    }
+
+    private fun collideSkills(skills: List<dynamic>, diagnostics: MutableList<dynamic>): List<dynamic> {
+        val winners = linkedMapOf<String, dynamic>()
         val seen = linkedSetOf<String>()
         val kept = mutableListOf<dynamic>()
-        val diagnostics = items(loaded?.diagnostics).toMutableList()
-        for (prompt in items(loaded?.templates ?: loaded?.prompts)) {
+        for (skill in skills) {
+            val path = skill.filePath as? String ?: continue
+            val name = skill.name as? String ?: continue
+            if (!seen.add(slash(path))) continue
+            val winner = winners[name]
+            if (winner == null) {
+                winners[name] = skill
+                kept.add(skill)
+            } else {
+                diagnostics.add(json(
+                    "type" to "collision",
+                    "message" to "name \"$name\" collision",
+                    "path" to path,
+                    "collision" to json(
+                        "resourceType" to "skill",
+                        "name" to name,
+                        "winnerPath" to winner.filePath,
+                        "loserPath" to path,
+                    ),
+                ))
+            }
+        }
+        return kept
+    }
+
+    private fun collidePrompts(prompts: List<dynamic>, diagnostics: MutableList<dynamic>): List<dynamic> {
+        val seen = linkedMapOf<String, dynamic>()
+        val kept = mutableListOf<dynamic>()
+        for (prompt in prompts) {
             val path = prompt.filePath as? String ?: continue
-            if (!keep(path, "prompts")) continue
             val name = prompt.name as? String ?: continue
-            if (!seen.add(name)) {
+            val winner = seen[name]
+            if (winner == null) {
+                seen[name] = prompt
+                kept.add(prompt)
+            } else {
                 diagnostics.add(json(
                     "type" to "collision",
                     "message" to "name \"/$name\" collision",
                     "path" to path,
+                    "collision" to json(
+                        "resourceType" to "prompt",
+                        "name" to name,
+                        "winnerPath" to winner.filePath,
+                        "loserPath" to path,
+                    ),
                 ))
-                continue
             }
-            kept.add(prompt)
         }
-        return json("prompts" to kept.toTypedArray(), "diagnostics" to diagnostics.toTypedArray())
+        return kept
+    }
+
+    private fun loadSkillBatch(
+        paths: List<String>,
+        discovered: Boolean,
+        optionalRoot: String?,
+        diagnostics: MutableList<dynamic>,
+    ): List<dynamic> {
+        if (paths.isEmpty()) return emptyList()
+        val loaded = host.loadSkills(request(paths.toTypedArray(), "skillPaths"))
+        diagnostics.addAll(silentMissing(items(loaded?.diagnostics).filter { it.collision == null }, optionalRoot))
+        return recoverSkills(loaded).filter { skill ->
+            val path = skill.filePath as? String ?: return@filter false
+            keep(path, "skills", discovered)
+        }
+    }
+
+    private fun loadPromptBatch(
+        paths: List<String>,
+        discovered: Boolean,
+        diagnostics: MutableList<dynamic>,
+    ): List<dynamic> {
+        if (paths.isEmpty()) return emptyList()
+        val loaded = host.loadPromptTemplates(request(paths.toTypedArray(), "promptPaths"))
+        diagnostics.addAll(items(loaded?.diagnostics))
+        return items(loaded?.templates ?: loaded?.prompts).filter { prompt ->
+            val path = prompt.filePath as? String ?: return@filter false
+            keep(path, "prompts", discovered)
+        }
+    }
+
+    private fun loadSkills(): dynamic {
+        val disabled = options.noSkills == true
+        val extras = additional(options.additionalSkillPaths)
+        val diagnostics = mutableListOf<dynamic>()
+        val ordered = mutableListOf<dynamic>()
+        if (!disabled) {
+            if (trusted()) {
+                ordered.addAll(loadSkillBatch(settingPaths("project", "skills"), true, null, diagnostics))
+                val root = resolve("skills", projectDir())
+                ordered.addAll(loadSkillBatch(listOf(root), true, root, diagnostics))
+            }
+            ordered.addAll(loadSkillBatch(settingPaths("user", "skills"), true, null, diagnostics))
+            val root = resolve("skills", agentDir)
+            ordered.addAll(loadSkillBatch(listOf(root), true, root, diagnostics))
+        }
+        ordered.addAll(loadSkillBatch(extras, false, null, diagnostics))
+        val resolved = applyOverride(json(
+            "skills" to collideSkills(ordered, diagnostics).toTypedArray(),
+            "diagnostics" to diagnostics.toTypedArray(),
+        ), options.skillsOverride)
+        return json(
+            "skills" to (resolved?.skills ?: emptyArray<dynamic>()),
+            "diagnostics" to (resolved?.diagnostics ?: emptyArray<dynamic>()),
+        )
+    }
+
+    private fun loadPrompts(): dynamic {
+        val disabled = options.noPromptTemplates == true
+        val extras = additional(options.additionalPromptTemplatePaths)
+        val diagnostics = mutableListOf<dynamic>()
+        val ordered = mutableListOf<dynamic>()
+        if (!disabled) {
+            if (trusted()) {
+                ordered.addAll(loadPromptBatch(settingPaths("project", "prompts"), true, diagnostics))
+                ordered.addAll(loadPromptBatch(listOf(resolve("prompts", projectDir())), true, diagnostics))
+            }
+            ordered.addAll(loadPromptBatch(settingPaths("user", "prompts"), true, diagnostics))
+            ordered.addAll(loadPromptBatch(listOf(resolve("prompts", agentDir)), true, diagnostics))
+        }
+        ordered.addAll(loadPromptBatch(extras, false, diagnostics))
+        val resolved = applyOverride(json(
+            "prompts" to collidePrompts(ordered, diagnostics).toTypedArray(),
+            "diagnostics" to diagnostics.toTypedArray(),
+        ), options.promptsOverride)
+        return json(
+            "prompts" to (resolved?.prompts ?: resolved?.templates ?: emptyArray<dynamic>()),
+            "diagnostics" to (resolved?.diagnostics ?: emptyArray<dynamic>()),
+        )
     }
 }
