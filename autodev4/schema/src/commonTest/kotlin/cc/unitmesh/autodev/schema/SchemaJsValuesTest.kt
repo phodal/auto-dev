@@ -24,7 +24,7 @@ class SchemaJsValuesTest {
     private fun bigint(text: String) = JsonUnquotedLiteral(text + "n")
 
     private fun bytes(vararg octets: Int): JsonObject = buildJsonObject {
-        put(SCHEMA_BYTES_TAG, JsonPrimitive("bytes"))
+        put(SCHEMA_BYTES_TAG, SCHEMA_BYTES_MARKER)
         put(SCHEMA_BYTES_DATA, buildJsonArray { octets.forEach { add(JsonPrimitive(it)) } })
     }
 
@@ -127,10 +127,23 @@ class SchemaJsValuesTest {
         val forged = buildJsonObject {
             put(SCHEMA_BYTES_TAG, JsonPrimitive("bytes"))
             put(SCHEMA_BYTES_DATA, buildJsonArray { add(JsonPrimitive(1)) })
-            put("extra", JsonPrimitive(true))
         }
         assertTrue(compiled("""{"type":"object"}""").check(forged))
         assertFalse(compiled("""{"type":"bytes"}""").check(forged))
+        val nulKey = "\u0000x"
+        val named = CompiledSchema(
+            jsonObject(
+                "type" to JsonPrimitive("object"),
+                "properties" to jsonObject(nulKey to jsonObject("type" to JsonPrimitive("string"))),
+                "required" to buildJsonArray { add(JsonPrimitive(nulKey)) },
+                "additionalProperties" to JsonPrimitive(false),
+            )
+        )
+        assertTrue(named.check(jsonObject(nulKey to JsonPrimitive("ok"))))
+        assertEquals(
+            listOf(SchemaViolation("/\u0000x", "required", "missing")),
+            named.errors(jsonObject()),
+        )
         assertEquals(2, codePointLength("\uD800A"))
         assertEquals(1, codePointLength("\uD800"))
         assertEquals(1, codePointLength("\uD83D\uDE00"))

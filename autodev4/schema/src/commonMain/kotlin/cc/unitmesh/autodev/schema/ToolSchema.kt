@@ -101,12 +101,12 @@ private fun JsonElement.schemaBoolean(): Boolean? =
 
 private fun JsonElement.isSchema(): Boolean = this is JsonObject || schemaBoolean() != null
 
-private const val DEFAULT_BASE = "https://json-schema.invalid/root.json"
+internal const val DEFAULT_BASE = "https://json-schema.invalid/root.json"
 private const val DYNAMIC_REF = "\$dynamicRef"
 
 internal data class Resolved(val node: JsonElement, val base: String)
 
-private fun documentOf(uri: String): String = uri.substringBefore('#')
+internal fun documentOf(uri: String): String = uri.substringBefore('#')
 
 private fun hasScheme(value: String): Boolean {
     val colon = value.indexOf(':')
@@ -333,8 +333,12 @@ internal class ToolSchema(
 ) {
     // Two union arms can refer to the same nested schema and value. Reuse each result
     // during this validation only, otherwise a recursive union can branch exponentially.
+    // The same $ref can resolve a $dynamicRef differently under two callers, so the
+    // memo key keeps the effective dynamic scope. Cycle detection stays on the
+    // reference itself: a growing scope would miss a mutual revisit and recurse.
     private data class Location(
         val reference: String, val value: JsonElement, val path: String, val depth: Int, val base: String,
+        val scope: List<String>,
     )
     private val validations = mutableMapOf<Location, List<SchemaViolation>>()
     private val walking = mutableListOf<Pair<JsonObject, JsonElement>>()
@@ -343,6 +347,10 @@ internal class ToolSchema(
     private var rejectUnresolved = true
 
     private fun resolve(ref: String, base: String): Resolved? = index.resolve(ref, base)
+
+    // First occurrence of each resource is the scope $dynamicRef actually reads.
+    // Later duplicate pushes of the same URI do not change that binding.
+    private fun dynamicScope(): List<String> = scope.distinct()
 
     // A reference may recur on a child, but not on the same input (including scalar array wrapping).
     private class Visit(val ref: String, val value: JsonElement, val converting: Boolean, val base: String)
@@ -624,8 +632,16 @@ internal class ToolSchema(
         }
         when (value) {
             is JsonObject -> if (value.isBytesValue()) {
-                if (rule["type"] == JsonPrimitive("bytes")) {
-                    size(value.bytesLength(), "Length", "bytes")
+                // Pi checks a sole bytes type, but only the string form has byte diagnostics.
+                if (types.singleOrNull() == "bytes") {
+                    val length = value.bytesLength()
+                    if (rule["type"] is JsonArray) {
+                        if (length < (rule["minLength"]?.number() ?: 0.0) ||
+                            length > (rule["maxLength"]?.number() ?: Double.POSITIVE_INFINITY)
+                        ) push("schema", "invalid")
+                    } else {
+                        size(length, "Length", "bytes")
+                    }
                 }
             } else {
                 val required = rule["required"].strings()
@@ -777,7 +793,7 @@ internal class ToolSchema(
         }
         rule[REF]?.let {
             val ref = it.jsonPrimitive.content
-            out += validations.getOrPut(Location(ref, value, path, depth, b)) {
+            out += validations.getOrPut(Location(ref, value, path, depth, b, dynamicScope())) {
                 followRef(ref, value, path, depth, b) { schema, schemaBase -> check(schema, schemaBase = schemaBase) }
             }
         }

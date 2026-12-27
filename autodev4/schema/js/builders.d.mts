@@ -67,10 +67,24 @@ export declare function union<const S extends readonly Schema[]>(
   schemas: S,
   options?: Annotations<Static<S[number]>>,
 ): Schema<Static<S[number]>>;
-export declare function nullable<T>(schema: Schema<T>, options?: Annotations<T | null>): Schema<T | null>;
-export declare function arr<T>(
-  items: Schema<T>,
-  options?: Annotations<T[]> & {
+
+// TypeBox schemas have no STATIC brand, so Schema<T> infers T as unknown.
+// Infer the value from Static<S> for TypeBox shapes, and keep nullable<string>.
+type TypeBoxSchema = { readonly "~kind": unknown } | { readonly "~unsafe": unknown };
+type InferValue<S> = [S] extends [TypeBoxSchema]
+  ? Static<S>
+  : [S] extends [Schema<infer V>]
+    ? V
+    : S;
+type SchemaArg<S, T> = [S] extends [Schema | TypeBoxSchema] ? S : Schema<T>;
+
+export declare function nullable<S, T = InferValue<S>>(
+  schema: SchemaArg<S, T>,
+  options?: Annotations<NoInfer<T> | null>,
+): Schema<T | null>;
+export declare function arr<S, T = InferValue<S>>(
+  items: SchemaArg<S, T>,
+  options?: Annotations<NoInfer<T>[]> & {
     readonly minItems?: number;
     readonly maxItems?: number;
     readonly uniqueItems?: boolean;
@@ -80,7 +94,10 @@ export declare function tuple<const S extends readonly Schema[]>(
   items: S,
   options?: Annotations<{ -readonly [K in keyof S]: Static<S[K]> }>,
 ): Schema<{ -readonly [K in keyof S]: Static<S[K]> }>;
-export declare function map<T>(value: Schema<T>, options?: Annotations<Record<string, T>>): Schema<Record<string, T>>;
+export declare function map<S, T = InferValue<S>>(
+  value: SchemaArg<S, T>,
+  options?: Annotations<Record<string, NoInfer<T>>>,
+): Schema<Record<string, T>>;
 export declare function unsafe<T>(schema?: Schema): Schema<T>;
 export declare function recursive<T>(id: string, build: (self: Schema<T>) => Schema<T>): Schema<T>;
 

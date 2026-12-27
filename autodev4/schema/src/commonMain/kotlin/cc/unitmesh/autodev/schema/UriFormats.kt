@@ -82,41 +82,6 @@ private fun looksLikeScheme(value: String): Boolean {
     return false
 }
 
-private fun strictIpv4(value: String): Boolean {
-    val parts = value.split('.')
-    if (parts.size != 4) return false
-    return parts.all { part ->
-        part.length in 1..3 && (part.length == 1 || part[0] != '0') &&
-            part.all { isDigit(it) } && part.toInt() <= 255
-    }
-}
-
-private fun hexGroup(value: String) = value.length in 1..4 && value.all { isHex(it) }
-
-private fun parseIpv6(value: String): Boolean {
-    if (value.isEmpty() || '%' in value) return false
-    var head = value
-    var ipv4 = false
-    if ('.' in value) {
-        val cut = value.lastIndexOf(':')
-        if (cut < 0 || !strictIpv4(value.substring(cut + 1))) return false
-        head = value.substring(0, cut)
-        ipv4 = true
-    }
-    val need = if (ipv4) 6 else 8
-    if ("::" in head) {
-        if (head.indexOf("::") != head.lastIndexOf("::")) return false
-        val parts = head.split("::")
-        val left = if (parts[0].isEmpty()) emptyList() else parts[0].split(':')
-        val right = if (parts[1].isEmpty()) emptyList() else parts[1].split(':')
-        if (left.any { !hexGroup(it) } || right.any { !hexGroup(it) }) return false
-        return left.size + right.size < need
-    }
-    if (head.startsWith(':') || head.endsWith(':')) return false
-    val groups = if (head.isEmpty()) emptyList() else head.split(':')
-    return groups.size == need && groups.all { hexGroup(it) }
-}
-
 private fun parseIpvFuture(sc: Scan): Boolean {
     val c = sc.peek() ?: return false
     if (c != 'v' && c != 'V') return false
@@ -143,7 +108,7 @@ private fun parseHost(sc: Scan): Boolean {
         val start = sc.i
         if (sc.peek() == 'v' || sc.peek() == 'V') return parseIpvFuture(sc) && sc.eat(']')
         while (!sc.eof() && sc.peek() != ']') sc.i++
-        return parseIpv6(sc.s.substring(start, sc.i)) && sc.eat(']')
+        return isIpv6(sc.s.substring(start, sc.i)) && sc.eat(']')
     }
     while (!sc.eof()) {
         val c = sc.peek()!!
@@ -519,7 +484,7 @@ private fun parseAuthorityAndPath(s: String, start: Int, scheme: String, special
     if (!special && host.isEmpty() && (at >= 0 || hadPort)) return null
     if (host.startsWith("[")) {
         if (!host.endsWith("]")) return null
-        if (!parseIpv6(host.substring(1, host.length - 1))) return null
+        if (!isIpv6(host.substring(1, host.length - 1))) return null
     } else if (special) {
         if (!file && host.isEmpty()) return null
         if (hasUnpairedSurrogate(host)) return null

@@ -162,6 +162,13 @@ test("coerce identity, clone, parse and validate match Pi", () => {
   compareValue(schema, { count: "42", tags: "a" });
 });
 
+test("byte length bounds follow Pi's single type and union semantics", () => {
+  for (const type of ["bytes", ["bytes"], ["bytes", "null"]]) {
+    compareValue({ type, minLength: 2 }, new Uint8Array(1));
+    compareValue({ type, maxLength: 4 }, new Uint8Array(5));
+  }
+});
+
 test("JS bigint, undefined, bytes, NaN and required undefined match Pi", () => {
   compareValue({ type: "bigint", minimum: 0n }, 5n);
   compareValue({ type: "bigint", minimum: 0n }, -1n);

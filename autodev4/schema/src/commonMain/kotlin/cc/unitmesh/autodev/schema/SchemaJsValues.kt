@@ -13,6 +13,8 @@ import kotlinx.serialization.json.intOrNull
 
 // JS-only values travel as JsonElement: undefined, bigint with an n suffix,
 // NaN/Infinity names, and bytes as an object tagged with NUL keys.
+// Only the in-memory marker denotes bytes. Ordinary JSON may contain the same keys and text.
+internal val SCHEMA_BYTES_MARKER = JsonPrimitive("bytes")
 internal const val SCHEMA_BYTES_TAG = "\u0000t"
 internal const val SCHEMA_BYTES_DATA = "\u0000d"
 
@@ -42,8 +44,7 @@ internal fun JsonElement.nonFiniteName(): String? {
 internal fun JsonElement.isBytesValue(): Boolean {
     val obj = this as? JsonObject ?: return false
     if (obj.size != 2) return false
-    val tag = obj[SCHEMA_BYTES_TAG] as? JsonPrimitive ?: return false
-    if (!tag.isString || tag.content != "bytes") return false
+    if (obj[SCHEMA_BYTES_TAG] !== SCHEMA_BYTES_MARKER) return false
     val data = obj[SCHEMA_BYTES_DATA] as? JsonArray ?: return false
     return data.all { item ->
         val octet = (item as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull

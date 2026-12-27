@@ -12,7 +12,6 @@ import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.booleanOrNull
 import kotlin.math.truncate
 
-private const val DEFAULT_BASE = "https://json-schema.invalid/root.json"
 private const val REF = "\$ref"
 private val INTEGER = Regex("-?(?:0|[1-9][0-9]*)")
 private val BIGINT_N = Regex("-?(?:0|[1-9][0-9]*)n")

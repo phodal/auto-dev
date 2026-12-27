@@ -42,8 +42,9 @@ private fun isDecByte(value: String, start: Int, end: Int): Boolean {
     return n <= 255
 }
 
-private fun isIpv6(value: String): Boolean {
-    if (value.isEmpty() || ':' !in value) return false
+internal fun isIpv6(value: String): Boolean {
+    // Six hextets plus a dotted IPv4 tail take at most 45 characters.
+    if (value.isEmpty() || value.length > 45 || ':' !in value) return false
     val compress = value.indexOf("::")
     if (compress != value.lastIndexOf("::")) return false
     if (value.startsWith(':') && compress != 0) return false
@@ -52,30 +53,30 @@ private fun isIpv6(value: String): Boolean {
     val right = if (compress < 0) "" else value.substring(compress + 2)
     val leftCount = countIpv6Side(left, allowIpv4 = compress < 0) ?: return false
     val rightCount = countIpv6Side(right, allowIpv4 = true) ?: return false
-    if (compress >= 0 && leftHasIpv4(left)) return false
     val total = leftCount + rightCount
     return if (compress < 0) total == 8 else total < 8
 }
-
-private fun leftHasIpv4(side: String): Boolean = side.contains('.')
 
 private fun countIpv6Side(side: String, allowIpv4: Boolean): Int? {
     if (side.isEmpty()) return 0
     var count = 0
     var start = 0
     var i = 0
+    var dotted = false
     while (i <= side.length) {
+        if (i < side.length && side[i] == '.') dotted = true
         if (i == side.length || side[i] == ':') {
             if (start == i) return null
-            val last = i == side.length
-            if (side.indexOf('.', start) in start until i) {
-                if (!last || !allowIpv4 || !isIpv4(side.substring(start, i))) return null
+            if (dotted) {
+                if (i != side.length || !allowIpv4 || !isIpv4(side.substring(start, i))) return null
                 count += 2
             } else {
                 if (!isHexGroup(side, start, i)) return null
                 count++
             }
+            if (count > 8) return null
             start = i + 1
+            dotted = false
         }
         i++
     }

@@ -15,10 +15,8 @@ import kotlinx.serialization.json.buildJsonObject
 
 // JS-only values are encoded as JsonElement the kernel must recognize:
 // undefined -> unquoted undefined; bigint n -> unquoted "<n>n";
-// NaN/Infinity -> unquoted names; Uint8Array -> object with keys \u0000t=bytes and \u0000d=octets.
-private const val BYTES_TAG = "\u0000t"
-private const val BYTES_DATA = "\u0000d"
-private const val KEY_ESCAPE = "\u0001"
+// NaN and Infinity use unquoted names. Uint8Array values carry an in-memory marker.
+// Object keys stay unchanged so schema names, values, coerce and error paths agree.
 private val INTEGER = Regex("-?(?:0|[1-9][0-9]*)")
 private val BOUND_KEYS = setOf("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
 
@@ -26,8 +24,8 @@ private val BOUND_KEYS = setOf("minimum", "maximum", "exclusiveMinimum", "exclus
 fun jsCompileSchema(schema: dynamic, options: dynamic = undefined): JsCompiledValidator {
     val opts = if (options == null || options === undefined) null else options
     val draft = stringOption(opts, "draft") ?: "2020-12"
-    val document = schemaToJson(schema)
-    val remotes = schemaMap(opts)
+    val document = schemaToJson(schema, draft = draft)
+    val remotes = schemaMap(opts, draft)
     val patterns = JsHeldPatterns()
     patterns.bind(document, draft == "7")
     for (remote in remotes.values) patterns.bind(remote, draft == "7")
@@ -51,18 +49,31 @@ private val neutralKeys = setOf(
 private val bareTypes = setOf("string", "boolean", "number", "integer", "null", "array", "object", "undefined", "bigint", "bytes")
 private val typeChecks = mutableMapOf<String, (dynamic) -> Boolean>()
 
-private fun checkFor(document: JsonElement, compiled: CompiledSchema): (dynamic) -> Boolean {
-    if (document is JsonObject && document.keys.all { it == "type" || it in neutralKeys }) {
-        val type = (document["type"] as? JsonPrimitive)?.content
-        if (type != null && type in bareTypes) {
-            return typeChecks.getOrPut(type) {
-                val primitive = CompiledSchema(JsonObject(mapOf("type" to JsonPrimitive(type))))
-                val check: (dynamic) -> Boolean = { primitive.check(valueToJson(it)) }
-                check
-            }
-        }
+private fun bareType(document: JsonElement): String? {
+    if (document !is JsonObject || document.keys.any { it != "type" && it !in neutralKeys }) return null
+    return (document["type"] as? JsonPrimitive)?.content?.takeIf { it in bareTypes }
+}
+
+// Only the outer kind can affect a bare type check or its diagnostic. Reading
+// child properties here would run getters and fail on otherwise valid cycles.
+private val emptyArrayValue = JsonArray(emptyList())
+private val emptyObjectValue = JsonObject(emptyMap())
+private val emptyBytesValue = JsonObject(mapOf(SCHEMA_BYTES_TAG to SCHEMA_BYTES_MARKER, SCHEMA_BYTES_DATA to emptyArrayValue))
+
+private fun typeOnlyValue(value: dynamic): JsonElement = when {
+    value == null || jsTypeOf(value) != "object" -> convertValue(value, null)
+    isBytes(value) -> emptyBytesValue
+    js("Array").isArray(value).unsafeCast<Boolean>() -> emptyArrayValue
+    else -> emptyObjectValue
+}
+
+private fun checkFor(type: String?, compiled: CompiledSchema): (dynamic) -> Boolean {
+    if (type == null) return { compiled.check(valueToJson(it)) }
+    return typeChecks.getOrPut(type) {
+        val primitive = CompiledSchema(JsonObject(mapOf("type" to JsonPrimitive(type))))
+        val check: (dynamic) -> Boolean = { primitive.check(typeOnlyValue(it)) }
+        check
     }
-    return { compiled.check(valueToJson(it)) }
 }
 
 @JsExport
@@ -71,11 +82,13 @@ class JsCompiledValidator internal constructor(
     private val coercing: Boolean,
     document: JsonElement,
 ) {
-    val check: (dynamic) -> Boolean = checkFor(document, compiled)
+    private val type = bareType(document)
+    val check: (dynamic) -> Boolean = checkFor(type, compiled)
 
     fun errors(value: dynamic): dynamic {
         val out = js("[]")
-        for (item in compiled.errors(valueToJson(value))) {
+        val input = if (type != null) typeOnlyValue(value) else valueToJson(value)
+        for (item in compiled.errors(input)) {
             val error = js("({})")
             error.path = item.path
             error.keyword = item.keyword
@@ -121,14 +134,18 @@ private fun stringOption(options: dynamic, name: String): String? {
     return if (value == null || value === undefined) null else value as? String
 }
 
-private fun schemaMap(options: dynamic): Map<String, JsonElement> {
+private fun schemaMap(options: dynamic, draft: String): Map<String, JsonElement> {
     val source = options?.schemas
     if (source == null || source === undefined) return emptyMap()
     val out = linkedMapOf<String, JsonElement>()
     val keys = js("Object").keys(source)
     for (index in 0 until keys.length as Int) {
         val key = keys[index] as String
-        out[key] = schemaToJson(source[key])
+        out[key] = schemaToJson(
+            source[key],
+            draft = draft,
+            base = documentOf(resolveUri(key, DEFAULT_BASE)),
+        )
     }
     return out
 }
@@ -149,19 +166,10 @@ private fun jsMatches(patterns: JsHeldPatterns, pattern: String, input: String):
 fun schemaToJson(
     value: dynamic,
     pointer: String = "#",
-    stack: MutableList<dynamic> = mutableListOf(),
-    pointers: MutableList<String> = mutableListOf(),
+    draft: String = "2020-12",
+    base: String = DEFAULT_BASE,
 ): JsonElement {
-    if (value === null) return JsonNull
-    if (value === undefined) return JsonNull
-    return when (jsTypeOf(value)) {
-        "boolean" -> JsonPrimitive(value.unsafeCast<Boolean>())
-        "string" -> JsonPrimitive(value.unsafeCast<String>())
-        "number" -> numberLiteral(value.unsafeCast<Double>())
-        "bigint" -> JsonUnquotedLiteral(js("String")(value).unsafeCast<String>() + "n")
-        "undefined", "symbol", "function" -> JsonNull
-        else -> schemaContainer(value, pointer, stack, pointers)
-    }
+    return SchemaWalk(draft == "7", base, pointer).convert(value, pointer, SchemaKind.SCHEMA)
 }
 
 // Schema keywords and values may be inherited. Use own data properties for any output.
@@ -172,43 +180,137 @@ internal fun defineValue(target: dynamic, name: String, value: dynamic) {
     js("Object.defineProperty(target, name, {value:value, enumerable:true, configurable:true, writable:true})")
 }
 
-private fun schemaContainer(
-    value: dynamic,
-    pointer: String,
-    stack: MutableList<dynamic>,
-    pointers: MutableList<String>,
-): JsonElement {
-    for (index in stack.indices) {
-        if (stack[index] === value) return buildJsonObject { put("\$ref", JsonPrimitive(pointers[index])) }
+private val ADDRESS_KEYS = listOf("\$id", "\$anchor", "\$dynamicAnchor")
+private val SCHEMA_NODE_KEYS = setOf(
+    "additionalProperties", "propertyNames", "contains", "not", "if", "then", "else",
+    "unevaluatedProperties", "unevaluatedItems", "additionalItems", "items",
+)
+private val SCHEMA_MAP_KEYS = setOf(
+    "properties", "patternProperties", "\$defs", "definitions", "dependentSchemas", "dependencies",
+)
+private val SCHEMA_LIST_KEYS = setOf("allOf", "anyOf", "oneOf", "prefixItems", "items")
+
+private enum class SchemaKind { SCHEMA, MAP, LIST, DATA }
+
+private class SchemaVisit(
+    val value: dynamic,
+    val pointer: String,
+    val resource: String,
+    val resourcePointer: String,
+)
+
+// Convert a JS schema graph once per shared object. Cycles and DAG shares become
+// $ref values whose paths follow the current schema resource, including nested $id.
+private class SchemaWalk(
+    val draft7: Boolean,
+    var base: String,
+    var resourcePointer: String,
+) {
+    private val stack = mutableListOf<SchemaVisit>()
+    private val seen = js("new WeakMap()")
+
+    fun convert(value: dynamic, pointer: String, kind: SchemaKind): JsonElement {
+        if (value === null) return JsonNull
+        if (value === undefined) return JsonNull
+        return when (jsTypeOf(value)) {
+            "boolean" -> JsonPrimitive(value.unsafeCast<Boolean>())
+            "string" -> JsonPrimitive(value.unsafeCast<String>())
+            "number" -> numberLiteral(value.unsafeCast<Double>())
+            "bigint" -> JsonUnquotedLiteral(js("String")(value).unsafeCast<String>() + "n")
+            "undefined", "symbol", "function" -> JsonNull
+            else -> convertContainer(value, pointer, kind)
+        }
     }
-    stack.add(value)
-    pointers.add(pointer)
-    try {
-        return if (js("Array").isArray(value).unsafeCast<Boolean>()) {
-            buildJsonArray {
-                val length = value.length as Int
-                for (index in 0 until length) add(schemaToJson(value[index], childPointer(pointer, index.toString()), stack, pointers))
-            }
-        } else {
-            buildJsonObject {
-                val keys = enumerableKeys(value)
-                for (index in 0 until keys.length as Int) {
-                    val key = keys[index] as String
-                    val child = value[key]
-                    if (child === undefined || jsTypeOf(child) == "function" || jsTypeOf(child) == "symbol") continue
-                    // Numeric bound keywords accept TypeBox bigint bounds as JSON numbers.
-                    if (key in BOUND_KEYS && jsTypeOf(child) == "bigint") {
-                        put(key, JsonUnquotedLiteral(js("String")(child).unsafeCast<String>()))
-                    } else {
-                        put(key, schemaToJson(child, childPointer(pointer, key), stack, pointers))
+
+    private fun convertContainer(value: dynamic, pointer: String, kind: SchemaKind): JsonElement {
+        for (visit in stack) {
+            if (visit.value === value) return autoRef(visit)
+        }
+        val array = js("Array").isArray(value).unsafeCast<Boolean>()
+        if (!array && kind == SchemaKind.SCHEMA) {
+            if (seen.has(value) as Boolean) return autoRef(seen.get(value).unsafeCast<SchemaVisit>())
+        }
+        val savedBase = base
+        val savedResourcePointer = resourcePointer
+        val node = !array && kind == SchemaKind.SCHEMA
+        val id = if (node) value["\$id"] else undefined
+        if (node) applySchemaId(value, id, pointer)
+        val visit = SchemaVisit(value, pointer, base, resourcePointer)
+        stack.add(visit)
+        if (node) seen.set(value, visit)
+        try {
+            return if (array) {
+                val itemKind = if (kind == SchemaKind.LIST || kind == SchemaKind.SCHEMA) SchemaKind.SCHEMA else SchemaKind.DATA
+                buildJsonArray {
+                    val length = value.length as Int
+                    for (index in 0 until length) {
+                        add(convert(value[index], childPointer(pointer, index.toString()), itemKind))
+                    }
+                }
+            } else {
+                buildJsonObject {
+                    val keys = enumerableKeys(value)
+                    // Pi indexes resource identifiers and anchors even when a
+                    // schema builder defines them as non-enumerable properties.
+                    if (node) for (key in ADDRESS_KEYS) {
+                        if (keys.includes(key) != true && js("Reflect").has(value, key) == true) keys.push(key)
+                    }
+                    for (index in 0 until keys.length as Int) {
+                        val key = keys[index] as String
+                        val child = if (node && key == "\$id") id else value[key]
+                        if (child === undefined || jsTypeOf(child) == "function" || jsTypeOf(child) == "symbol") continue
+                        // Numeric bound keywords accept TypeBox bigint bounds as JSON numbers.
+                        if (key in BOUND_KEYS && jsTypeOf(child) == "bigint") {
+                            put(key, JsonUnquotedLiteral(js("String")(child).unsafeCast<String>()))
+                        } else {
+                            put(key, convert(child, childPointer(pointer, key), childKind(kind, key, child)))
+                        }
                     }
                 }
             }
+        } finally {
+            stack.removeAt(stack.lastIndex)
+            base = savedBase
+            resourcePointer = savedResourcePointer
         }
-    } finally {
-        stack.removeAt(stack.lastIndex)
-        pointers.removeAt(pointers.lastIndex)
     }
+
+    private fun applySchemaId(value: dynamic, id: dynamic, pointer: String) {
+        if (draft7 && jsTypeOf(value["\$ref"]) == "string") return
+        if (jsTypeOf(id) != "string") return
+        val text = id.unsafeCast<String>()
+        if (draft7 && text.startsWith("#")) return
+        base = documentOf(resolveUri(text, base))
+        resourcePointer = pointer
+    }
+
+    private fun autoRef(visit: SchemaVisit): JsonObject = buildJsonObject {
+        put("\$ref", JsonPrimitive(schemaAutoRef(visit, base)))
+    }
+}
+
+private fun childKind(kind: SchemaKind, key: String, child: dynamic): SchemaKind = when (kind) {
+    SchemaKind.DATA -> SchemaKind.DATA
+    SchemaKind.LIST -> SchemaKind.SCHEMA
+    SchemaKind.MAP -> if (js("Array").isArray(child).unsafeCast<Boolean>()) SchemaKind.DATA else SchemaKind.SCHEMA
+    SchemaKind.SCHEMA -> when {
+        key in SCHEMA_MAP_KEYS -> SchemaKind.MAP
+        key == "items" && js("Array").isArray(child).unsafeCast<Boolean>() -> SchemaKind.LIST
+        key in SCHEMA_LIST_KEYS || key in SCHEMA_NODE_KEYS -> SchemaKind.SCHEMA
+        else -> SchemaKind.DATA
+    }
+}
+
+private fun schemaAutoRef(visit: SchemaVisit, currentBase: String): String {
+    val fragment = schemaRelativeFragment(visit.resourcePointer, visit.pointer)
+    if (visit.resource == currentBase) return fragment
+    return if (fragment == "#") visit.resource else visit.resource + fragment
+}
+
+private fun schemaRelativeFragment(resourcePointer: String, pointer: String): String {
+    if (pointer == resourcePointer) return "#"
+    if (resourcePointer == "#") return pointer
+    return if (pointer.startsWith("$resourcePointer/")) "#" + pointer.removePrefix(resourcePointer) else pointer
 }
 
 private fun childPointer(parent: String, key: String): String {
@@ -216,7 +318,9 @@ private fun childPointer(parent: String, key: String): String {
     return if (parent == "#") "#/$escaped" else "$parent/$escaped"
 }
 
-fun valueToJson(value: dynamic, stack: MutableList<dynamic> = mutableListOf()): JsonElement {
+fun valueToJson(value: dynamic): JsonElement = convertValue(value, js("new WeakMap()"))
+
+private fun convertValue(value: dynamic, seen: dynamic): JsonElement {
     if (value === undefined) return JsonUnquotedLiteral("undefined")
     if (value === null) return JsonNull
     if (isBytes(value)) return bytesToJson(value)
@@ -227,41 +331,42 @@ fun valueToJson(value: dynamic, stack: MutableList<dynamic> = mutableListOf()): 
         "bigint" -> JsonUnquotedLiteral(js("String")(value).unsafeCast<String>() + "n")
         "undefined" -> JsonUnquotedLiteral("undefined")
         "symbol", "function" -> JsonUnquotedLiteral(jsTypeOf(value))
-        else -> valueContainer(value, stack)
+        else -> valueContainer(value, seen)
     }
 }
 
-private fun valueContainer(value: dynamic, stack: MutableList<dynamic>): JsonElement {
-    if (stack.any { it === value }) {
-        js("throw new TypeError('Converting circular structure to JSON')")
-        error("circular")
+private fun valueContainer(value: dynamic, seen: dynamic): JsonElement {
+    // A pending visit is a cycle. A completed visit is a shared, acyclic value.
+    if (seen.has(value) as Boolean) {
+        val cached = seen.get(value)
+        if (cached == null) js("throw new TypeError('Converting circular structure to JSON')")
+        return cached.unsafeCast<JsonElement>()
     }
-    stack.add(value)
-    try {
-        return if (js("Array").isArray(value).unsafeCast<Boolean>()) {
-            buildJsonArray {
-                val length = value.length as Int
-                for (index in 0 until length) {
-                    add(if (js("Object").hasOwn(value, index.toString()) as Boolean) valueToJson(value[index], stack) else JsonUnquotedLiteral("undefined"))
-                }
-            }
-        } else {
-            buildJsonObject {
-                val keys = enumerableKeys(value)
-                for (index in 0 until keys.length as Int) {
-                    val key = keys[index] as String
-                    put(escapeValueKey(key), valueToJson(value[key], stack))
-                }
+    seen.set(value, null)
+    val result = if (js("Array").isArray(value).unsafeCast<Boolean>()) {
+        buildJsonArray {
+            val length = value.length as Int
+            for (index in 0 until length) {
+                val own = js("Object").hasOwn(value, index.toString()) as Boolean
+                add(if (own) convertValue(value[index], seen) else JsonUnquotedLiteral("undefined"))
             }
         }
-    } finally {
-        stack.removeAt(stack.lastIndex)
+    } else {
+        buildJsonObject {
+            val keys = enumerableKeys(value)
+            for (index in 0 until keys.length as Int) {
+                val key = keys[index] as String
+                put(key, convertValue(value[key], seen))
+            }
+        }
     }
+    seen.set(value, result)
+    return result
 }
 
 private fun bytesToJson(value: dynamic): JsonObject = buildJsonObject {
-    put(BYTES_TAG, JsonPrimitive("bytes"))
-    put(BYTES_DATA, buildJsonArray {
+    put(SCHEMA_BYTES_TAG, SCHEMA_BYTES_MARKER)
+    put(SCHEMA_BYTES_DATA, buildJsonArray {
         val length = value.length as Int
         for (index in 0 until length) add(JsonPrimitive((value[index] as Number).toInt()))
     })
@@ -284,7 +389,7 @@ fun jsonToValue(element: JsonElement): dynamic = when (element) {
     }
     is JsonObject -> if (isBytesJson(element)) bytesFromJson(element) else {
         val out = js("({})")
-        for ((key, item) in element) defineValue(out, unescapeValueKey(key), jsonToValue(item))
+        for ((key, item) in element) defineValue(out, key, jsonToValue(item))
         out
     }
     is JsonPrimitive -> primitiveToValue(element)
@@ -303,19 +408,10 @@ private fun primitiveToValue(element: JsonPrimitive): dynamic {
     return if (number != null) number else text
 }
 
-private fun escapeValueKey(key: String): String =
-    if (key.startsWith("\u0000") || key.startsWith(KEY_ESCAPE)) KEY_ESCAPE + key else key
-
-private fun unescapeValueKey(key: String): String =
-    if (key.startsWith(KEY_ESCAPE)) key.drop(1) else key
-
-private fun isBytesJson(element: JsonObject): Boolean =
-    element.size == 2 &&
-        (element[BYTES_TAG] as? JsonPrimitive)?.content == "bytes" &&
-        element[BYTES_DATA] is JsonArray
+private fun isBytesJson(element: JsonObject): Boolean = element.isBytesValue()
 
 private fun bytesFromJson(element: JsonObject): dynamic {
-    val data = element[BYTES_DATA] as? JsonArray ?: JsonArray(emptyList())
+    val data = element[SCHEMA_BYTES_DATA] as? JsonArray ?: JsonArray(emptyList())
     val values = js("[]")
     for (item in data) values.push((item as JsonPrimitive).content.toInt())
     return js("Uint8Array").from(values)
