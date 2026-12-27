@@ -29,6 +29,8 @@ if (path.basename(process.cwd()) === "ai") {
   mapped.set("ai/src/api/simple-options.ts", path.resolve(project, "ai/js/estimate.mjs"));
   mapped.set("ai/src/utils/estimate.ts", path.resolve(project, "ai/js/estimate.mjs"));
   mapped.set("ai/src/utils/retry.ts", path.resolve(project, "ai/js/transcript.mjs"));
+  mapped.set("ai/src/utils/provider-retry.ts", path.resolve(project, "ai/js/provider-retry.mjs"));
+  mapped.set("ai/src/utils/uuid.ts", path.resolve(project, "ai/js/uuid.mjs"));
   mapped.set("ai/src/utils/validation.ts", path.resolve(project, "schema/js/validation.mjs"));
   mapped.set("ai/src/utils/transcript.ts", path.resolve(project, "ai/js/transcript.mjs"));
   mapped.set("ai/src/utils/text.ts", path.resolve(project, "ai/js/transcript.mjs"));

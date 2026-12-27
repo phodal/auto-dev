@@ -2,6 +2,7 @@
 
 package cc.unitmesh.autodev.coding.session
 
+import cc.unitmesh.autodev.ai.uuidv7
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -44,7 +45,7 @@ internal fun newHeader(cwd: String, id: String?, parentSession: String?) = build
     if (id != null) assertValidSessionId(id)
     put("type", "session")
     put("version", CURRENT_SESSION_VERSION)
-    put("id", id ?: Uuid.generateV7().toString())
+    put("id", id ?: uuidv7())
     put("timestamp", timestamp())
     put("cwd", cwd)
     parentSession?.let { put("parentSession", it) }
