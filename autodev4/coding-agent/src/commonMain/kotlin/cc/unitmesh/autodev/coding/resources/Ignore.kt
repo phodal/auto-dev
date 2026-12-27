@@ -54,3 +54,18 @@ internal fun ignoreRule(prefix: String, line: String): IgnoreRule? {
     val regex = attempt({ return null }) { Regex(pattern, RegexOption.IGNORE_CASE) }
     return IgnoreRule(!negated, raw.endsWith('/'), prefix.isEmpty() && '/' !in glob, regex)
 }
+
+// Nested ignore files contribute prefixed rules; later matches win, including un-ignore.
+internal class IgnoreRules {
+    private val rules = mutableListOf<IgnoreRule>()
+
+    fun add(prefix: String, lines: Iterable<String>) {
+        for (line in lines) ignoreRule(prefix, line)?.let(rules::add)
+    }
+
+    fun ignores(path: String, directory: Boolean): Boolean {
+        val relative = path.trimEnd('/')
+        if (relative.isEmpty()) return false
+        return rules.lastOrNull { it.matches(relative, directory) }?.exclude == true
+    }
+}

@@ -2,6 +2,17 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
+import cc.unitmesh.autodev.coding.resources.IgnoreRules
+import cc.unitmesh.autodev.coding.resources.ResourceMatchPath
+import cc.unitmesh.autodev.coding.resources.applyPatterns as applyResourcePatterns
+import cc.unitmesh.autodev.coding.resources.autoloadMap as autoloadResourceMap
+import cc.unitmesh.autodev.coding.resources.autoloadState as resourceAutoloadState
+import cc.unitmesh.autodev.coding.resources.enabledByOverrides as resourceEnabledByOverrides
+import cc.unitmesh.autodev.coding.resources.globCollectMatch
+import cc.unitmesh.autodev.coding.resources.globPattern
+import cc.unitmesh.autodev.coding.resources.overridePattern
+import cc.unitmesh.autodev.coding.resources.resourcePosix
+import cc.unitmesh.autodev.coding.resources.stripDotPrefix
 import kotlin.js.Promise
 import kotlin.js.json
 
@@ -22,140 +33,13 @@ private fun items(value: dynamic): List<dynamic> =
 private fun strings(value: dynamic): List<String> =
     items(value).mapNotNull { it as? String }
 
-private fun posix(path: String, separator: String): String =
-    if (separator == "/") path else path.replace(separator, "/")
-
-private fun overridePattern(value: String): Boolean =
-    value.startsWith("!") || value.startsWith("+") || value.startsWith("-")
-
-private fun globPattern(value: String): Boolean = '*' in value || '?' in value
+private fun posix(path: String, separator: String): String = resourcePosix(path, separator)
 
 private fun localSource(value: String): Boolean {
     val trimmed = value.trim()
     if (trimmed.startsWith(BUILTIN_PREFIX)) return false
     val lower = trimmed.lowercase()
     return REMOTE_PREFIXES.none { lower.startsWith(it) } && !trimmed.startsWith("git@")
-}
-
-private fun globMatch(value: String, pattern: String): Boolean {
-    val source = StringBuilder("^")
-    var index = 0
-    while (index < pattern.length) {
-        val char = pattern[index]
-        when {
-            char == '*' && index + 1 < pattern.length && pattern[index + 1] == '*' -> {
-                source.append(".*")
-                index += 2
-                if (index < pattern.length && pattern[index] == '/') index += 1
-            }
-            char == '*' -> {
-                source.append("[^/]*")
-                index += 1
-            }
-            char == '?' -> {
-                source.append("[^/]")
-                index += 1
-            }
-            char == '.' || char == '(' || char == ')' || char == '+' || char == '|' ||
-                char == '^' || char == '$' || char == '@' || char == '%' || char == '{' ||
-                char == '}' || char == '[' || char == ']' || char == '\\' -> {
-                source.append('\\').append(char)
-                index += 1
-            }
-            else -> {
-                source.append(char)
-                index += 1
-            }
-        }
-    }
-    source.append('$')
-    return Regex(source.toString()).matches(value)
-}
-
-private class IgnoreRule(val negated: Boolean, val dirOnly: Boolean, val regex: Regex)
-
-private class IgnoreSet {
-    private val rules = mutableListOf<IgnoreRule>()
-
-    fun add(lines: List<String>, prefix: String) {
-        for (raw in lines) {
-            var line = raw
-            if (line.endsWith("\r")) line = line.dropLast(1)
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || (trimmed.startsWith("#") && !trimmed.startsWith("\\#"))) continue
-            var pattern = line.trimEnd()
-            var negated = false
-            if (pattern.startsWith("!")) {
-                negated = true
-                pattern = pattern.substring(1)
-            } else if (pattern.startsWith("\\!")) {
-                pattern = pattern.substring(1)
-            }
-            var dirOnly = false
-            if (pattern.endsWith("/")) {
-                dirOnly = true
-                pattern = pattern.dropLast(1)
-            }
-            var anchored = false
-            if (pattern.startsWith("/")) {
-                anchored = true
-                pattern = pattern.substring(1)
-            }
-            if (pattern.isEmpty()) continue
-            val body = globToIgnore(pattern)
-            val prefixed = if (prefix.isEmpty()) body else globToIgnore(prefix) + body
-            val regex = when {
-                anchored || prefix.isNotEmpty() || '/' in pattern -> Regex("^$prefixed(?:/.*)?$")
-                else -> Regex("(?:^|/)$prefixed(?:/.*)?$")
-            }
-            rules.add(IgnoreRule(negated, dirOnly, regex))
-        }
-    }
-
-    fun ignores(relative: String, directory: Boolean): Boolean {
-        val path = relative.trimEnd('/')
-        if (path.isEmpty()) return false
-        var ignored = false
-        for (rule in rules) {
-            if (rule.dirOnly && !directory && !rule.regex.matches(path)) continue
-            if (rule.regex.matches(path) || rule.regex.matches("$path/")) ignored = !rule.negated
-        }
-        return ignored
-    }
-}
-
-private fun globToIgnore(pattern: String): String {
-    val source = StringBuilder()
-    var index = 0
-    while (index < pattern.length) {
-        val char = pattern[index]
-        when {
-            char == '*' && index + 1 < pattern.length && pattern[index + 1] == '*' -> {
-                source.append(".*")
-                index += 2
-                if (index < pattern.length && pattern[index] == '/') index += 1
-            }
-            char == '*' -> {
-                source.append("[^/]*")
-                index += 1
-            }
-            char == '?' -> {
-                source.append("[^/]")
-                index += 1
-            }
-            char == '.' || char == '(' || char == ')' || char == '+' || char == '|' ||
-                char == '^' || char == '$' || char == '@' || char == '%' || char == '{' ||
-                char == '}' || char == '[' || char == ']' || char == '\\' -> {
-                source.append('\\').append(char)
-                index += 1
-            }
-            else -> {
-                source.append(char)
-                index += 1
-            }
-        }
-    }
-    return source.toString()
 }
 
 private class Resolved(
@@ -498,20 +382,20 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     }
 
     private fun autoExtensions(dir: String): List<String> {
-        val ignore = IgnoreSet()
+        val ignore = IgnoreRules()
         loadIgnore(ignore, dir, dir)
-        return discovery.discoveredExtensions(dir) { relative, _ ->
-            ignore.ignores(relative, relative.endsWith("/"))
+        return discovery.discoveredExtensions(dir) { relative, directory ->
+            ignore.ignores(relative, directory)
         }
     }
 
     private fun skillEntries(dir: String, mode: String, bound: String? = null): List<String> =
-        collectSkills(dir, mode, IgnoreSet(), dir, bound, mutableSetOf())
+        collectSkills(dir, mode, IgnoreRules(), dir, bound, mutableSetOf())
 
     private fun collectSkills(
         dir: String,
         mode: String,
-        ignore: IgnoreSet,
+        ignore: IgnoreRules,
         root: String,
         bound: String?,
         visited: MutableSet<String>,
@@ -561,7 +445,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     private fun topLevel(dir: String, suffix: String): List<String> {
         val entries = mutableListOf<String>()
         if (!discovery.exists(dir) || !discovery.isDirectory(dir)) return entries
-        val ignore = IgnoreSet()
+        val ignore = IgnoreRules()
         loadIgnore(ignore, dir, dir)
         val names = try {
             discovery.listed(dir)
@@ -587,12 +471,12 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     }
 
     private fun collectFiles(dir: String, suffix: String, bound: String? = null): List<String> =
-        collectFiles(dir, suffix, IgnoreSet(), dir, bound, mutableSetOf())
+        collectFiles(dir, suffix, IgnoreRules(), dir, bound, mutableSetOf())
 
     private fun collectFiles(
         dir: String,
         suffix: String,
-        ignore: IgnoreSet,
+        ignore: IgnoreRules,
         root: String,
         bound: String?,
         visited: MutableSet<String>,
@@ -637,7 +521,7 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     private fun filesFromManifest(entries: List<String>, root: String, type: String): List<String> {
         val resolved = entries.filter { !overridePattern(it) }.flatMap { entry ->
             if (!globPattern(entry)) {
-                val path = discovery.resolve(root, stripDot(entry))
+                val path = discovery.resolve(root, stripDotPrefix(entry))
                 if (discovery.insideRoot(root, path)) listOf(path) else emptyList()
             } else expandGlob(entry, root)
         }
@@ -656,14 +540,10 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     }
 
     private fun expandGlob(pattern: String, root: String): List<String> {
-        val normalized = stripDot(pattern).replace('\\', '/')
         val matches = mutableListOf<String>()
         walkGlob(root, root, matches, mutableSetOf())
         return matches.filter { path ->
-            val relative = posix(discovery.relative(root, path), discovery.separator())
-            relative.split('/').all { it == ".." || !it.startsWith(".") } &&
-                (globMatch(relative, normalized) || globMatch("$relative/", normalized) ||
-                    globMatch(relative, normalized.trimEnd('/')))
+            globCollectMatch(posix(discovery.relative(root, path), discovery.separator()), pattern)
         }.sorted()
     }
 
@@ -685,102 +565,31 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
     private fun inBound(bound: String?, path: String): Boolean =
         bound == null || discovery.insideRoot(bound, path)
 
-    private fun applyPatterns(all: List<String>, patterns: List<String>, baseDir: String): Set<String> {
-        val includes = mutableListOf<String>()
-        val excludes = mutableListOf<String>()
-        val forceIncludes = mutableListOf<String>()
-        val forceExcludes = mutableListOf<String>()
-        for (pattern in patterns) {
-            when {
-                pattern.startsWith("+") -> forceIncludes.add(pattern.substring(1))
-                pattern.startsWith("-") -> forceExcludes.add(pattern.substring(1))
-                pattern.startsWith("!") -> excludes.add(pattern.substring(1))
-                else -> includes.add(pattern)
-            }
-        }
-        var result = if (includes.isEmpty()) all.toMutableList()
-        else all.filter { matchesAny(it, includes, baseDir) }.toMutableList()
-        if (excludes.isNotEmpty()) result = result.filter { !matchesAny(it, excludes, baseDir) }.toMutableList()
-        for (file in all) {
-            if (file !in result && matchesExact(file, forceIncludes, baseDir)) result.add(file)
-        }
-        if (forceExcludes.isNotEmpty()) result = result.filter { !matchesExact(it, forceExcludes, baseDir) }.toMutableList()
-        return result.toSet()
-    }
-
-    private fun enabledByOverrides(path: String, patterns: List<String>, baseDir: String): Boolean {
-        val overrides = patterns.filter(::overridePattern)
-        val excludes = overrides.filter { it.startsWith("!") }.map { it.substring(1) }
-        val forceIncludes = overrides.filter { it.startsWith("+") }.map { it.substring(1) }
-        val forceExcludes = overrides.filter { it.startsWith("-") }.map { it.substring(1) }
-        var enabled = true
-        if (excludes.isNotEmpty() && matchesAny(path, excludes, baseDir)) enabled = false
-        if (forceIncludes.isNotEmpty() && matchesExact(path, forceIncludes, baseDir)) enabled = true
-        if (forceExcludes.isNotEmpty() && matchesExact(path, forceExcludes, baseDir)) enabled = false
-        return enabled
-    }
-
-    private fun autoloadState(path: String, patterns: List<String>, baseDir: String): Boolean? {
-        var state: Boolean? = null
-        for (pattern in patterns.filter(::overridePattern)) {
-            val target = pattern.substring(1)
-            val exact = pattern.startsWith("+") || pattern.startsWith("-")
-            val matched = if (exact) matchesExact(path, listOf(target), baseDir) else matchesAny(path, listOf(target), baseDir)
-            if (matched) state = !pattern.startsWith("-") && !pattern.startsWith("!")
-        }
-        return state
-    }
-
-    private fun autoloadMap(files: List<String>, patterns: List<String>, baseDir: String): Map<String, Boolean> {
-        val result = linkedMapOf<String, Boolean>()
-        for (pattern in patterns) {
-            val target = if (overridePattern(pattern)) pattern.substring(1) else pattern
-            val enabled = !pattern.startsWith("-") && !pattern.startsWith("!")
-            val exact = pattern.startsWith("+") || pattern.startsWith("-")
-            for (file in files) {
-                val matched = if (exact) matchesExact(file, listOf(target), baseDir) else matchesAny(file, listOf(target), baseDir)
-                if (matched) result[file] = enabled
-            }
-        }
-        return result
-    }
-
-    private fun matchesAny(filePath: String, patterns: List<String>, baseDir: String): Boolean {
+    private fun matchPath(filePath: String, baseDir: String): ResourceMatchPath {
         val separator = discovery.separator()
-        val relative = posix(discovery.relative(baseDir, filePath), separator)
         val name = discovery.basename(filePath)
-        val full = posix(filePath, separator)
-        val skill = name == "SKILL.md"
-        val parent = if (skill) discovery.dirname(filePath) else null
-        val parentRelative = parent?.let { posix(discovery.relative(baseDir, it), separator) }
-        val parentName = parent?.let { discovery.basename(it) }
-        val parentFull = parent?.let { posix(it, separator) }
-        return patterns.any { pattern ->
-            val normalized = posix(pattern, separator)
-            globMatch(relative, normalized) || globMatch(name, normalized) || globMatch(full, normalized) ||
-                (skill && (
-                    globMatch(parentRelative ?: "", normalized) ||
-                        globMatch(parentName ?: "", normalized) ||
-                        globMatch(parentFull ?: "", normalized)
-                    ))
-        }
+        val parent = if (name == "SKILL.md") discovery.dirname(filePath) else null
+        return ResourceMatchPath(
+            relative = posix(discovery.relative(baseDir, filePath), separator),
+            name = name,
+            full = posix(filePath, separator),
+            parentRelative = parent?.let { posix(discovery.relative(baseDir, it), separator) },
+            parentName = parent?.let { discovery.basename(it) },
+            parentFull = parent?.let { posix(it, separator) },
+        )
     }
 
-    private fun matchesExact(filePath: String, patterns: List<String>, baseDir: String): Boolean {
-        if (patterns.isEmpty()) return false
-        val separator = discovery.separator()
-        val relative = posix(discovery.relative(baseDir, filePath), separator)
-        val full = posix(filePath, separator)
-        val skill = discovery.basename(filePath) == "SKILL.md"
-        val parent = if (skill) discovery.dirname(filePath) else null
-        val parentRelative = parent?.let { posix(discovery.relative(baseDir, it), separator) }
-        val parentFull = parent?.let { posix(it, separator) }
-        return patterns.any { pattern ->
-            val normalized = posix(stripDot(pattern), separator)
-            normalized == relative || normalized == full ||
-                (skill && (normalized == parentRelative || normalized == parentFull))
-        }
-    }
+    private fun applyPatterns(all: List<String>, patterns: List<String>, baseDir: String): Set<String> =
+        applyResourcePatterns(all, patterns, discovery.separator()) { matchPath(it, baseDir) }
+
+    private fun enabledByOverrides(path: String, patterns: List<String>, baseDir: String): Boolean =
+        resourceEnabledByOverrides(matchPath(path, baseDir), patterns, discovery.separator())
+
+    private fun autoloadState(path: String, patterns: List<String>, baseDir: String): Boolean? =
+        resourceAutoloadState(matchPath(path, baseDir), patterns, discovery.separator())
+
+    private fun autoloadMap(files: List<String>, patterns: List<String>, baseDir: String): Map<String, Boolean> =
+        autoloadResourceMap(files, patterns, discovery.separator()) { matchPath(it, baseDir) }
 
     private fun changelogPath(root: String, manifestPath: String): String? {
         val declared = if (discovery.exists(manifestPath)) discovery.manifestChangelog(manifestPath) else null
@@ -796,14 +605,14 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         return resolved
     }
 
-    private fun loadIgnore(ignore: IgnoreSet, dir: String, root: String) {
+    private fun loadIgnore(ignore: IgnoreRules, dir: String, root: String) {
         val relativeDir = discovery.relative(root, dir)
         val prefix = if (relativeDir.isEmpty() || relativeDir == ".") "" else posix(relativeDir, discovery.separator()) + "/"
         for (name in IGNORE_NAMES) {
             val file = discovery.join(dir, name)
             if (!discovery.exists(file) || !discovery.isFile(file)) continue
             try {
-                ignore.add(discovery.read(file).split('\n'), prefix)
+                ignore.add(prefix, discovery.read(file).split('\n'))
             } catch (_: dynamic) {
             }
         }
@@ -961,9 +770,6 @@ internal class JsLocalPackagePaths(private val options: dynamic, private val hos
         val suffix = match.groupValues[2].replace('/', '\\')
         return match.groupValues[1].uppercase() + ":\\" + suffix
     }
-
-    private fun stripDot(path: String): String =
-        if (path.startsWith("./") || path.startsWith(".\\")) path.substring(2) else path
 
     private fun text(value: dynamic): String? = (value as? String)?.takeIf { it.isNotEmpty() }
 }
