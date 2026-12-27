@@ -23,7 +23,7 @@ Start here: [`autodev3/README.md`](autodev3/README.md). Runtime design: [`autode
 
 The Xiuper / `mpp-*` modules remain in the repository for existing entry points.
 
-- **AutoDev Xiuper / 3.0 line**: the `mpp-*` tree on this repository
+- **AutoDev Xiuper / 3.0 line**: [`mpp-core`](mpp-core/README.md), [`mpp-ui`](mpp-ui/README.md), and the other `mpp-*` modules in this repository
 - **AutoDev 2.0** (stable): [`autodev2` branch](https://github.com/phodal/auto-dev/tree/autodev2)
 
 ## License
