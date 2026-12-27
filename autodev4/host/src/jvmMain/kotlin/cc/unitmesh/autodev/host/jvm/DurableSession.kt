@@ -123,6 +123,11 @@ class DurableSession private constructor(
                     restoreWorkingSet(binding, loaded)
                 }
                 val leaseLost = java.util.concurrent.atomic.AtomicBoolean(false)
+                manager.attachHydrator {
+                    runBlocking {
+                        store.load(binding.sessionId)?.entries?.let(manager::hydrate)
+                    }
+                }
                 manager.attachJournal(
                     select = { leaf ->
                         check(!leaseLost.get()) { "Session lease lost for ${binding.sessionId}" }
@@ -136,6 +141,11 @@ class DurableSession private constructor(
                             store.commit(lease) {
                                 appendEntry(entry)
                                 select(entry["id"]!!.jsonPrimitive.content)
+                                val message = entry["message"] as? JsonObject
+                                val callId = message?.get("toolCallId")?.jsonPrimitive?.content
+                                if (message?.get("role")?.jsonPrimitive?.content == "toolResult" && callId != null) {
+                                    putDocument(DocumentRef("tool-result", binding.sessionId, callId), message)
+                                }
                             }
                         }
                     },

@@ -29,6 +29,16 @@ class SessionManager private constructor(val cwd: String) {
     internal var beforeAppend: ((JsonObject) -> Unit)? = null
     private var beforeSelect: ((String?) -> Unit)? = null
     private var beforeCommit: ((List<JsonObject>, String?) -> Unit)? = null
+    private var hydrator: (() -> Unit)? = null
+
+    /** Reload journal rows that are outside the current working set before tree access. */
+    fun attachHydrator(block: () -> Unit) {
+        hydrator = block
+    }
+
+    private fun ensureHydrated() {
+        hydrator?.invoke()
+    }
 
     /** A failed append must leave the entry invisible in both the tree and the active branch. */
     fun attachJournal(write: (JsonObject) -> Unit) = attachJournal(null, write)
@@ -231,7 +241,10 @@ class SessionManager private constructor(val cwd: String) {
     }
 
     fun getEntries(): List<JsonObject> = log.toList()
-    fun getEntry(id: String): JsonObject? = index[id]
+    fun getEntry(id: String): JsonObject? {
+        ensureHydrated()
+        return index[id]
+    }
     fun getChildren(parentId: String?): List<JsonObject> = log.filter { it.text("parentId") == parentId }
     fun getLabel(id: String): String? = labels[id]?.text("label")
     fun getBranch(fromId: String? = null): List<JsonObject> = branchPath(index, fromId ?: leafId)
@@ -240,6 +253,7 @@ class SessionManager private constructor(val cwd: String) {
     fun buildSessionProjection(): SessionProjection = projection(getBranch())
 
     fun getTree(): List<SessionTreeNode> {
+        ensureHydrated()
         val nodes = index.mapValues { (id, entry) ->
             SessionTreeNode(entry, getLabel(id), labels[id]?.text("timestamp"))
         }
@@ -255,6 +269,7 @@ class SessionManager private constructor(val cwd: String) {
     }
 
     fun branch(branchFromId: String) {
+        ensureHydrated()
         requireEntry(branchFromId)
         if (leafId != branchFromId) beforeSelect?.invoke(branchFromId)
         leafId = branchFromId

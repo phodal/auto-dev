@@ -10,6 +10,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.Test
@@ -108,8 +109,7 @@ class DurableSessionTest {
         }
         DurableSession.open(store, binding, owner = "writer-b").use { session ->
             assertEquals(sibling, session.manager.leafId)
-            assertTrue(session.manager.getEntry(abandoned) == null)
-            session.manager.hydrate(store.load(binding.sessionId)!!.entries)
+            assertTrue(session.manager.getEntries().none { it["id"]?.jsonPrimitive?.content == abandoned })
             session.manager.branch(abandoned)
             assertEquals(abandoned, session.manager.leafId)
         }
