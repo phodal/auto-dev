@@ -4,6 +4,7 @@ import cc.unitmesh.autodev.agent.LoopConfig
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.compaction.*
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.coding.session.timeMillis
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.*
@@ -23,11 +24,27 @@ class SessionCompactionTest {
         }
     }
 
+    @Test fun liveResponseCanShareTheCheckpointMillisecondButReplaysStayStale() = runTest {
+        seed()
+        history.appendCompaction("prior", null, 100)
+        val boundary = checkNotNull(history.leafEntry).timeMillis()
+        val recovery = AgentSession(history, config, compaction = policy).recovery
+        val failure = Message.assistant(model, emptyList(), StopReason.ERROR, error = "prompt is too long")
+        suspend fun shouldRetry(time: Long, live: Boolean): Boolean {
+            val message = Message(JsonObject(failure.fields + ("timestamp" to JsonPrimitive(time))))
+            val id = history.appendMessage(message.fields)
+            return recovery.check(message, listOf(message), sourceId = id, live = live) { _, retry -> retry }
+        }
+        assertFalse(shouldRetry(boundary - 1, true))
+        assertFalse(shouldRetry(boundary, false))
+        assertTrue(shouldRetry(boundary, true))
+    }
+
     @Test fun extensionCanCompactWithoutAcquiringProviderCredentials() = runTest {
         seed()
         val details = buildJsonObject { put("marker", "local") }
         val usage = buildJsonObject { put("input", 20); put("output", 7) }
-        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { prep, reason, signal, focus ->
+        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { prep, reason, signal, focus, _ ->
             assertEquals(CompactionReason.MANUAL, reason)
             assertEquals("key files", focus)
             assertFalse(signal.aborted)
@@ -50,11 +67,11 @@ class SessionCompactionTest {
         history.resetLeaf()
         seed()
         val previous = history.getEntries()
-        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { _, _, _, _ ->
+        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { _, _, _, _, _ ->
             CompactionDecision.Replace("summary", sibling, 19)
         }))
         assertFailsWith<IllegalArgumentException> { session.compact() }
-        session.setCompactionPolicy(policy.copy(beforeCompact = { _, _, _, _ -> CompactionDecision.Cancel }))
+        session.setCompactionPolicy(policy.copy(beforeCompact = { _, _, _, _, _ -> CompactionDecision.Cancel }))
         assertFailsWith<CancellationException> { session.compact() }
         assertFalse(session.isBusy)
         assertEquals(previous, history.getEntries())
@@ -64,7 +81,7 @@ class SessionCompactionTest {
     @Test fun cancellingAHookCannotCommitItsReturnedSummary() = runTest {
         seed()
         val started = CompletableDeferred<Unit>()
-        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { prep, _, signal, _ ->
+        val session = AgentSession(history, config, compaction = policy.copy(beforeCompact = { prep, _, signal, _, _ ->
             started.complete(Unit)
             signal.awaitAbort()
             CompactionDecision.Replace("late summary", prep.firstKeptEntryId, prep.tokensBefore)

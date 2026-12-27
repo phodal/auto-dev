@@ -98,7 +98,7 @@ internal fun JsValues.config(
     prepareRequest = { context, selected, reasoning, _ ->
         if (options.prepareRequest == null) null else {
             val args = json("context" to exportContext(context), "model" to exportModel(selected), "thinkingLevel" to reasoning)
-            update(resolve(options.prepareRequest(args, nativeSignal())))
+            update(resolve(hostCall { options.prepareRequest(args, nativeSignal()) }))
         }
     },
     prepareNextTurn = { previous, _ ->

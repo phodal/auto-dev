@@ -28,6 +28,7 @@ class AgentSession(
     private val systemSections: ((AgentState) -> JsonObject)? = null,
     private val retryPolicy: RetryPolicy? = null,
     existingAgent: Agent? = null,
+    hooks: SessionHooks? = null,
     private val forceSystemPrompt: (() -> String?)? = null
 ) {
     private class Work(val signal: AbortSignal) {
@@ -48,6 +49,8 @@ class AgentSession(
     private val retry = MutableStateFlow(0)
     private var lastAssistantId: String? = null
     private var endedByHost = false
+    private val boundaries = SessionBoundaries(manager, agent, hooks)
+    val isBeforeSettle get() = boundaries.settling
 
     private val unsubscribe: () -> Unit
 
@@ -55,7 +58,7 @@ class AgentSession(
         check(!agent.state.isStreaming) { "Cannot bind a running agent" }
         val initialTools = uniqueTools(tools)
         val restored = history()
-        unsubscribe = agent.attachJournal { message ->
+        val releaseJournal = agent.attachJournal { message ->
             check(session == manager.sessionId) { "Session was replaced. Bind a new AgentSession." }
             val entry = if (message.role == "custom") {
                 manager.appendCustomMessageEntry(
@@ -65,6 +68,11 @@ class AgentSession(
             } else manager.appendMessage(message.fields)
             if (message.role == "assistant") lastAssistantId = entry
         }
+        val releaseBoundary = agent.subscribe { event, _ ->
+            // Synthetic failures can bypass finishTurn. They still have a durable assistant entry.
+            if (event is AgentEvent.TurnEnd) boundaries.turnEnd(event.message, event.toolResults, lastAssistantId)
+        }
+        unsubscribe = { releaseBoundary(); releaseJournal() }
         if (existingAgent != null) {
             agent.configure(sessionConfig(config))
             agent.clearAllQueues()
@@ -126,7 +134,15 @@ class AgentSession(
         },
         convertToLlm = { messages -> config.convertToLlm(codingMessages(messages)) },
         finishTurn = { turn, signal ->
-            config.finishTurn(turn, signal).also { endedByHost = it == TurnAction.END }
+            val next = boundaries.turnEnd(turn.message, turn.toolResults, lastAssistantId)
+            val action = config.finishTurn(turn, signal)
+            endedByHost = action == TurnAction.END
+            if (turn.message.stopReason in listOf(StopReason.TOOL_USE, StopReason.STOP)) recovery.begin()
+            when {
+                endedByHost -> TurnAction.END
+                next -> TurnAction.CONTINUE
+                else -> action
+            }
         },
         prepareNextTurn = { turn, signal ->
             recovery.beforeRequest(signal)
@@ -169,6 +185,7 @@ class AgentSession(
     fun hasQueuedMessages() = agent.hasQueuedMessages()
     fun peekQueuedMessages() = agent.peekQueuedMessages()
     fun clearAllQueues() = agent.clearAllQueues()
+    internal fun deferCustomMessage(message: Message) = boundaries.defer(message)
     fun abort() { signal?.abort() }
     suspend fun waitForIdle() { active.value?.idle?.await() }
 
@@ -191,8 +208,11 @@ class AgentSession(
         val messages = mutableListOf<Message>()
         try {
             recovery.begin()
+            boundaries.begin()
+            endedByHost = false
+            if (manager.entryCount > 0) agent.replaceMessages(history())
             if (input != null) {
-                recovery.beforeRequest(signal)
+                recovery.beforePrompt(signal)
                 val stored = manager.buildSessionContext().thinkingLevel
                 if (effectiveLevel(state.model, stored) != effectiveLevel(state.model, state.thinkingLevel)) {
                     manager.appendThinkingLevelChange(state.thinkingLevel)
@@ -225,11 +245,11 @@ class AgentSession(
                 val answer = respond()
                 if (answer.stopReason == StopReason.ABORTED && messages.lastOrNull() != answer) messages.add(answer)
                 if (signal.aborted || messages.lastOrNull()?.role != "assistant") break
-                val resume = recovery.check(answer, state.messages) { reason, willRetry ->
+                val resume = recovery.check(answer, state.messages, sourceId = lastAssistantId, live = true) { reason, willRetry ->
                     recovery.compact(reason, willRetry, signal) != null && (willRetry || agent.hasQueuedMessages())
                 }
-                // agent_end handlers may have queued new input after the loop last checked its queues.
-                val lateInput = !endedByHost && answer.stopReason == StopReason.STOP && agent.hasQueuedMessages()
+                val lateInput = !resume && !endedByHost && answer.stopReason == StopReason.STOP &&
+                    boundaries.beforeSettle(answer)
             } while ((resume || lateInput) && !signal.aborted)
             return messages
         } catch (failure: Throwable) {
@@ -242,6 +262,11 @@ class AgentSession(
     }
 
     fun setTools(tools: List<AgentTool>) = exclusive { agent.replaceTools(uniqueTools(tools)) }
+    /** The current tool batch retains its snapshot. The new loadout is projected on the next request. */
+    internal fun updateRunTools(tools: List<AgentTool>) {
+        check(state.isStreaming && isBusy)
+        agent.replaceTools(uniqueTools(tools))
+    }
     fun setCompactionPolicy(policy: CompactionPolicy?) = exclusive { compactionPolicy = policy }
 
     fun refreshContext() = exclusive { agent.replaceMessages(history()) }
@@ -303,5 +328,12 @@ class AgentSession(
     }
 
     internal suspend fun compactNow(reason: CompactionReason, willRetry: Boolean, signal: AbortSignal): Boolean =
-        exclusive(signal) { recovery.compact(reason, willRetry, signal) != null && (willRetry || hasQueuedMessages()) }
+        exclusive(signal) {
+            try {
+                recovery.compact(reason, willRetry, signal) != null && (willRetry || hasQueuedMessages())
+            } catch (failure: Exception) {
+                if (!signal.aborted) throw failure
+                false
+            }
+        }
 }

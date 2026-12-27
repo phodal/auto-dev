@@ -23,6 +23,19 @@ if (flags.has("--prepare")) process.exit(0);
 if (!flags.has("--no-build")) build(flags.has("--offline"));
 const runDirectory = mkdtempSync(path.join(log, "run-"));
 
+// Pi's find tests need fd. Expose just that binary if installed by Pi outside PATH.
+function testPath() {
+  const name = process.platform === "win32" ? "fd.exe" : "fd";
+  if (process.env.PATH.split(path.delimiter).some(dir => existsSync(path.join(dir, name)))) return process.env.PATH;
+  const installed = path.join(process.env.HOME ?? "", ".pi", "agent", "bin", name);
+  assert(existsSync(installed), "Install fd and put it on PATH to run the Pi reference tests.");
+  const bin = path.join(runDirectory, "bin");
+  mkdirSync(bin);
+  symlinkSync(installed, path.join(bin, name));
+  return process.env.PATH + path.delimiter + bin;
+}
+const executablePath = testPath();
+
 function validateInventory(folder, names) {
   const tests = readdirSync(folder).filter(file => file.endsWith(".test.ts"));
   assert.deepEqual(tests.sort(), names.sort(), "Review upstream coverage for " + folder);
@@ -58,7 +71,7 @@ function run(name, suite, upstream) {
   mkdirSync(home);
   // No credentials, developer extensions, real home directory or ambient model configuration.
   const env = {
-    PATH: process.env.PATH, HOME: home, PI_OFFLINE: "1", TZ: "UTC", LANG: "en_US.UTF-8",
+    PATH: executablePath, HOME: home, PI_OFFLINE: "1", TZ: "UTC", LANG: "en_US.UTF-8",
     AUTODEV_REFERENCE: upstream ? "1" : "0", AUTODEV_SUITE: name, AUTODEV_TRACE: trace,
   };
   if (suite.children && !upstream) env.NODE_OPTIONS = "--import=" + pathToFileURL(bridge("node-resolver.mjs")).href;
@@ -137,10 +150,16 @@ for (const [name, suite] of Object.entries(suites)) {
   console.log(name, passed + " passed,", results.length - passed + " skipped");
 }
 // Live-provider checks remain visible, and an accidental new skip must fail conformance.
-assert.deepEqual(summary.skipped, [
+const liveChecks = [
   "LLM summarization should generate a compaction result for the large session",
   "LLM summarization should produce valid session after compaction",
-].map(title => ({file: "coding-agent/test/compaction.test.ts", title})));
+].map(title => ({file: "coding-agent/test/compaction.test.ts", title}));
+const inactivePlatform = process.platform === "win32"
+  ? "POSIX backslash still escapes glob characters" : "Windows backslash patterns match like forward-slash patterns";
+assert.deepEqual(summary.skipped, [...liveChecks, {
+  file: "coding-agent/test/suite/regressions/3302-find-path-glob.test.ts",
+  title: "issue #3302 find returns no results for path-based glob patterns " + inactivePlatform,
+}]);
 checkReference();
 const output = path.join(runDirectory, "summary.json");
 writeFileSync(output, JSON.stringify(summary, null, 2) + "\n");

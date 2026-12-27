@@ -7,6 +7,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlin.js.json
 
+private fun JsAgentSession.summaryRetryEvent(event: RetryEvent): dynamic = when (event) {
+    is RetryEvent.Scheduled -> json(
+        "type" to "summarization_retry_scheduled", "attempt" to event.attempt,
+        "maxAttempts" to event.maxAttempts, "delayMs" to event.delayMs.toDouble(), "errorMessage" to event.error
+    )
+    RetryEvent.AttemptStart -> json(
+        "type" to "summarization_retry_attempt_start", "source" to "compaction", "reason" to compactionReason
+    )
+    is RetryEvent.Finished -> json("type" to "summarization_retry_finished")
+}
+
 /** Snapshot request routing before resolving credentials. Never serialize provider secrets in the journal. */
 internal fun JsAgentSession.summaryStream(defaultStream: dynamic): Summarizer {
     val selected = model
@@ -34,7 +45,13 @@ internal fun JsAgentSession.summaryStream(defaultStream: dynamic): Summarizer {
                 "getApiKey" to (if (credentials == null) agent.options.getApiKey else undefined)
             )
             val stream = agent.standaloneStream(params, provider)
-            modelSummarizer(agent.values.model(target), stream, reasoning).summarize(prompt, signal)
+            val policy = retryPolicy(settingsManager?.getRetrySettings())
+            val retrying = ModelStream { request, emit ->
+                retryAssistantCall(policy, request.signal, { event ->
+                    notifySummaryRetry(summaryRetryEvent(event))
+                }) { stream.stream(request, emit) }
+            }
+            modelSummarizer(agent.values.model(target), retrying, reasoning).summarize(prompt, signal)
         } catch (e: Exception) {
             if (e is CancellationException || e is SummaryFailure) throw e
             throw SummaryFailure(e.message ?: "Summary request failed")
@@ -43,11 +60,13 @@ internal fun JsAgentSession.summaryStream(defaultStream: dynamic): Summarizer {
 }
 
 internal suspend fun JsAgentSession.beforeCompact(
-    preparation: CompactionPreparation, reason: CompactionReason, instructions: String?
+    preparation: CompactionPreparation, reason: CompactionReason, instructions: String?, willRetry: Boolean = false
 ): CompactionDecision {
+    val reasonName = reason.name.lowercase()
+    compactionReason = reasonName
     if (extensionRunner?.emit == null) return CompactionDecision.Default
     val event = json(
-        "type" to "session_before_compact", "reason" to reason.name.lowercase(),
+        "type" to "session_before_compact", "reason" to reasonName, "willRetry" to willRetry,
         "preparation" to exportPreparation(preparation), "branchEntries" to sessionManager.getBranch(),
         "customInstructions" to (instructions ?: undefined), "signal" to agent.signal
     )
@@ -62,6 +81,7 @@ internal suspend fun JsAgentSession.beforeCompact(
 }
 
 internal suspend fun JsAgentSession.compactionFinished(event: CompactionEvent.End) {
+    compactionReason = null
     val success = event.result != null
     val notification = json(
         "type" to (if (success) "session_compact" else "session_compact_failed"),

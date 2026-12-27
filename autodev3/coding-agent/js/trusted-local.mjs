@@ -14,12 +14,6 @@ const factories = {
   grep: createGrepTool, find: createFindTool, ls: createLsTool,
 };
 const defaults = ["read", "bash", "edit", "write"];
-const snippets = {
-  read: "Read file contents", bash: "Execute bash commands (ls, grep, find, etc.)",
-  edit: "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
-  write: "Create or overwrite files", grep: "Search file contents for patterns (respects .gitignore)",
-  find: "Find files by glob pattern (respects .gitignore)", ls: "List directory contents",
-};
 
 function hostOptions(options) {
   const cwd = options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd();
@@ -29,10 +23,7 @@ function hostOptions(options) {
   if (options.tools?.length && options.tools.every(tool => typeof tool === "object")) {
     return { ...base, baseToolsOverride: Object.fromEntries(options.tools.map(tool => [tool.name, tool])) };
   }
-  const hostTools = Object.entries(factories).map(([name, factory]) => {
-    const tool = factory(cwd, options.toolOptions?.[name]);
-    return { ...tool, promptSnippet: tool.promptSnippet ?? snippets[name] };
-  });
+  const hostTools = Object.entries(factories).map(([name, factory]) => factory(cwd, options.toolOptions?.[name]));
   const defaultToolNames = options.noTools ? [] : options.tools ?? defaults;
   return { ...base, hostTools, defaultToolNames, allowedToolNames: options.allowedToolNames ?? options.tools,
     createSessionBash: options.noTools ? undefined : createSessionBash };

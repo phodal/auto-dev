@@ -24,7 +24,7 @@ private fun SessionContext.jsContext(): dynamic = json(
     "messages" to messages.jsArray(), "thinkingLevel" to thinkingLevel, "model" to model?.jsValue(),
 )
 
-private fun SessionProjection.jsProjection(): dynamic {
+internal fun SessionProjection.jsProjection(): dynamic {
     val result = context.jsContext()
     val projected = js("[]")
     for (item in entries) {

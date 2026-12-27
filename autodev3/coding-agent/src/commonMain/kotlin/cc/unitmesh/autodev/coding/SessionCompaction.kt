@@ -14,8 +14,8 @@ data class CompactionPolicy(
     val summarizer: Summarizer,
     val settings: CompactionSettings = DEFAULT_COMPACTION_SETTINGS,
     val contextWindow: Int? = null,
-    val beforeCompact: suspend (CompactionPreparation, CompactionReason, AbortSignal, String?) -> CompactionDecision =
-        { _, _, _, _ -> CompactionDecision.Default }
+    val beforeCompact: suspend (CompactionPreparation, CompactionReason, AbortSignal, String?, Boolean) -> CompactionDecision =
+        { _, _, _, _, _ -> CompactionDecision.Default }
 )
 
 enum class CompactionReason { MANUAL, THRESHOLD, OVERFLOW }
@@ -61,7 +61,7 @@ internal class SessionCompaction(
         emit(CompactionEvent.Start(reason))
         val result = try {
             manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
-                config.beforeCompact(it, reason, signal, instructions)
+                config.beforeCompact(it, reason, signal, instructions, retry)
             }?.also { refresh() }
         } catch (failure: Exception) {
             val cancelled = failure is CancellationException || signal.aborted
@@ -79,6 +79,25 @@ internal class SessionCompaction(
         return result
     }
 
+    suspend fun beforePrompt(signal: AbortSignal) {
+        if (policy()?.settings?.enabled != true || manager.leafEntry?.type == "compaction") return
+        val projection = manager.buildSessionProjection()
+        val previous = projection.entries.lastOrNull { entry ->
+            entry.messages.any { it.string("role") == "assistant" }
+        }
+        val message = previous?.messages?.lastOrNull { it.string("role") == "assistant" }?.let(::Message)
+        if (previous != null && message != null && message.stopReason in listOf(StopReason.LENGTH, StopReason.ERROR)) {
+            var handled = false
+            check(message, projection.context.messages.map(::Message), sourceId = previous.sourceEntry.entryId) { reason, retry ->
+                handled = true
+                compact(reason, retry, signal)
+                false
+            }
+            if (handled) return
+        }
+        beforeRequest(signal)
+    }
+
     suspend fun beforeRequest(signal: AbortSignal) {
         val settings = policy()?.settings ?: return
         val window = contextWindow?.takeIf { it > 0 } ?: return
@@ -92,6 +111,8 @@ internal class SessionCompaction(
         message: Message,
         messages: List<Message>,
         skipAborted: Boolean = true,
+        sourceId: String? = null,
+        live: Boolean = false,
         perform: suspend (CompactionReason, Boolean) -> Boolean
     ): Boolean {
         val config = policy() ?: return false
@@ -100,21 +121,30 @@ internal class SessionCompaction(
         val window = contextWindow
         val branch = manager.getBranch()
         val checkpoint = branch.indexOfLast { it.type == "compaction" }
-        val index = branch.indexOfLast { it.message == message.fields }
+        val index = branch.indexOfLast { if (sourceId != null) it.entryId == sourceId else it.message == message.fields }
         fun stale(value: Message, position: Int): Boolean {
             if (checkpoint < 0) return false
-            if (position >= 0) return position < checkpoint
+            if (position in 0 until checkpoint) return true
             val time = value.fields.string("timestamp")?.toLongOrNull() ?: return false
-            return time <= branch[checkpoint].timeMillis()
+            // Imported or replayed provider results can be appended after an already newer checkpoint.
+            val boundary = branch[checkpoint].timeMillis()
+            // Fast local providers can finish in the same millisecond as the checkpoint.
+            // Only the known current reply can break the tie by journal order.
+            val justAppended = live && sourceId != null && position == index && position > checkpoint
+            return time < boundary || (time == boundary && !justAppended)
         }
         if (stale(message, index)) return false
         val sameModel = message.fields.string("provider") == model.provider && message.fields.string("model") == model.id
         val projection = manager.buildSessionProjection()
         val projected = index < 0 || projection.entries.any {
-            it.sourceEntry.entryId == branch[index].entryId && it.messages.isNotEmpty()
+            it.sourceEntry.entryId == branch[index].entryId && it.messages.any { item -> item.string("role") == "assistant" }
         }
         val edited = index >= 0 && branch.drop(index + 1).any { it.type == "context_edit" }
-        val overflow = sameModel && projected && (isContextOverflow(message) || (!edited && isContextOverflow(message, window)))
+        val retained = index < 0 || branch.drop(index + 1).lastOrNull {
+            it.type == "context_edit" && it.string("targetId") == branch[index].entryId
+        }?.get("replacement") != kotlinx.serialization.json.JsonNull
+        val overflow = sameModel && ((retained && isContextOverflow(message)) ||
+            (projected && !edited && isContextOverflow(message, window)))
         val limit = model.fields.string("maxTokens")?.toIntOrNull() ?: 0
         if (overflow || (sameModel && projected && isRecoverableLength(message, limit))) {
             if (message.stopReason == StopReason.STOP) return perform(CompactionReason.OVERFLOW, false)
@@ -128,6 +158,13 @@ internal class SessionCompaction(
             attempted = true
             if (index >= 0) {
                 manager.appendContextEdit(branch[index].entryId, null)
+                val calls = message.fields.objects("content").filter { it.string("type") == "toolCall" }
+                    .mapNotNull { it.string("id") }.toSet()
+                if (calls.isNotEmpty()) for (entry in branch.drop(index + 1)) {
+                    val value = entry.message ?: continue
+                    if (value.string("role") != "toolResult") break
+                    if (value.string("toolCallId") in calls) manager.appendContextEdit(entry.entryId, null)
+                }
                 refresh()
             }
             return perform(CompactionReason.OVERFLOW, true)

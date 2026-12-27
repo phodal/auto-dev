@@ -43,12 +43,13 @@ if (process.env.AUTODEV_SUITE === "sdk") {
 if (process.env.AUTODEV_SUITE === "tools") {
   const adapter = name => path.resolve(project, "coding-agent/js/" + name + ".mjs");
   mapped.set("coding-agent/src/core/bash-executor.ts", adapter("bash-executor"));
+  mapped.set("coding-agent/src/core/tools/find.ts", path.resolve(project, "conformance/find.mjs"));
   mapped.set("coding-agent/src/core/system-prompt.ts", path.resolve(project, "conformance/prompt.mjs"));
   mapped.set("coding-agent/src/core/nested-tool-calls.ts", adapter("nested"));
   for (const name of ["edit", "read", "write", "file-mutation-queue"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter("files"));
   }
-  for (const name of ["grep", "find", "ls", "bash"]) {
+  for (const name of ["grep", "ls", "bash"]) {
     mapped.set("coding-agent/src/core/tools/" + name + ".ts", adapter("process"));
   }
   for (const name of ["edit-diff", "truncate"]) {

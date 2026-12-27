@@ -1,10 +1,19 @@
 package cc.unitmesh.autodev.coding.nodeprocess
 
+import cc.unitmesh.autodev.coding.nodefiles.Candidate
 import cc.unitmesh.autodev.coding.nodefiles.awaitNode
 import cc.unitmesh.autodev.coding.tools.*
 import kotlin.js.json
 
-private class Target(val path: String, val directory: Boolean)
+private class Target(val path: String, val directory: Boolean, val candidate: Candidate)
+
+internal fun relativizeFindResultPath(resultPath: String, searchPath: String, path: dynamic): String {
+    val windows = path.sep == "\\"
+    val directory = resultPath.endsWith('/') || (windows && resultPath.endsWith('\\'))
+    val relative: String = if (path.isAbsolute(resultPath) == true) path.relative(searchPath, resultPath) else resultPath
+    val normalized = if (windows) relative.replace('\\', '/') else relative
+    return if (directory) normalized.trimEnd('/') + "/" else normalized
+}
 
 internal class NodeSearch(private val call: NodeCall) : SearchOperations {
     private val workspace = call.workspace
@@ -25,11 +34,14 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
                         stat.isDirectory() as Boolean
                     }
                     grep -> awaitNode(ops.isDirectory(target)) as Boolean
-                    awaitNode(ops.exists(target)) == true -> true
-                    else -> continue
+                    else -> {
+                        val exists = awaitNode(ops.exists(target))
+                        if (exists != true) continue
+                        true
+                    }
                 }
                 context.checkActive()
-                return Target(target, directory)
+                return Target(target, directory, file)
             } catch (failure: dynamic) {
                 context.checkActive()
                 if (failure?.code != "ENOENT") throw failure
@@ -41,7 +53,8 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
     override suspend fun list(path: String, context: OperationContext): List<DirectoryEntry> {
         val target = lookup(path, context)
         val dir = target.path
-        require(target.directory && (ops == null || awaitNode(ops.stat(dir)).isDirectory() == true)) {
+        val stat = if (ops != null) awaitNode(ops.stat(dir)) else null
+        require(target.directory && (ops == null || stat.isDirectory() == true)) {
             "Not a directory: $dir"
         }
         context.checkActive()
@@ -53,7 +66,8 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
         return entries.mapNotNull { name ->
             context.checkActive()
             try {
-                DirectoryEntry(name, awaitNode(ops.stat(pathApi.join(dir, name))).isDirectory())
+                val child = awaitNode(ops.stat(pathApi.join(dir, name)))
+                DirectoryEntry(name, child.isDirectory())
             } catch (_: dynamic) {
                 context.checkActive()
                 null
@@ -73,6 +87,32 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
         return pathApi.matchesGlob(candidate, glob)
     }
 
+    // Keep repository discovery inside the factory's grant, even with a per-call cwd.
+    private suspend fun insideRepository(root: String, context: OperationContext): Boolean {
+        val base = workspace.checked(workspace.candidates(".", null, false).first())
+        val prefix: String = pathApi.join(base, pathApi.sep)
+        var dir = root
+        while (dir == base || dir.startsWith(prefix)) {
+            context.checkActive()
+            val marker: String = pathApi.join(dir, ".git")
+            val exists = if (call.options?.pathExists != null) {
+                val lookup = awaitNode(call.options.pathExists(marker))
+                lookup == true
+            } else try {
+                awaitNode(fs.lstat(marker))
+                true
+            } catch (failure: dynamic) {
+                if (failure?.code != "ENOENT") throw failure
+                false
+            }
+            context.checkActive()
+            if (exists) return true
+            if (dir == base) break
+            dir = pathApi.dirname(dir)
+        }
+        return false
+    }
+
     override suspend fun find(
         path: String, pattern: String, maxResults: Int, context: OperationContext
     ): List<String> {
@@ -82,16 +122,22 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
             val options = json("ignore" to arrayOf("**/node_modules/**", "**/.git/**"), "limit" to maxResults)
             val files = awaitNode(ops.glob(pattern, root, options))
             context.checkActive()
-            return List(minOf(maxResults, files.length as Int)) { relative(root, files[it]) }
+            return List(minOf(maxResults, files.length as Int)) { relativizeFindResultPath(files[it], root, pathApi) }
         }
         require(target.directory) { "Not a directory: $root" }
+        val windows = pathApi.sep == "\\"
+        val glob = FindGlob(pattern, target.candidate.absolute, windows)
+        val requireGit = insideRepository(root, context)
+        workspace.checked(target.candidate)
         val files = mutableListOf<String>()
         var size = -1 // No separator after the last file.
-        rg(context, root, listOf("--files", "--null", "--", "."), '\u0000') { name ->
-            val file = relative(root, name)
-            if (matches(file, pattern)) {
+        // Sort during traversal so a limited search returns a stable prefix without buffering all files.
+        val args = listOf("--files", "--null", "--sort=path", "--", ".")
+        rg(context, root, args, '\u0000', requireGit) { name ->
+            val file = (if (windows) name.replace('\\', '/') else name).removePrefix("./")
+            if (glob.matches(file)) {
                 files.add(file)
-                size += file.length + 1
+                size += file.utf8Size() + 1
             }
             files.size < maxResults && size <= DEFAULT_MAX_BYTES
         }
@@ -139,9 +185,11 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
     }
 
     private suspend fun rg(
-        context: OperationContext, cwd: String, args: List<String>, delimiter: Char, record: (String) -> Boolean
+        context: OperationContext, cwd: String, args: List<String>, delimiter: Char,
+        requireGit: Boolean = false, record: (String) -> Boolean
     ) {
-        val flags = listOf("--no-config", "--hidden", "--no-require-git", "--threads=1", "--glob=!.git")
+        val gitFlag = if (requireGit) "--require-git" else "--no-require-git"
+        val flags = listOf("--no-config", "--hidden", gitFlag, "--threads=1", "--glob=!.git")
         val pending = StringBuilder()
         var errors = ""
         var stopped = false

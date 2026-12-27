@@ -72,8 +72,7 @@ private class CommandOutput {
 }
 
 fun createBashTool(process: ProcessOperations) = tool(
-    "bash", "Run a command in the workspace, with optional timeout in seconds. Shows the last 2000 lines or 50KB.",
-    parameters("command" to stringField, "timeout" to field("number"), required = listOf("command"))
+    "bash", BASH_DESCRIPTION, bashParameters
 ) { args, update ->
     val timeout = args["timeout"]?.jsonPrimitive?.double
     if (timeout != null) {

@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.host.jvm
 
 import cc.unitmesh.autodev.coding.tools.DirectoryEntry
+import cc.unitmesh.autodev.coding.tools.FindGlob
 import cc.unitmesh.autodev.coding.tools.GrepLine
 import cc.unitmesh.autodev.coding.tools.GrepQuery
 import cc.unitmesh.autodev.coding.tools.OperationContext
@@ -32,9 +33,11 @@ class JvmSearchOperations(root: Path) : SearchOperations {
     ): List<String> = withContext(Dispatchers.IO) {
         val target = resolve(path, context)
         val result = mutableListOf<String>()
-        val filter = glob(pattern)
+        val windows = target.fileSystem.separator == "\\"
+        val filter = FindGlob(pattern, target.toString(), windows)
         if (maxResults > 0) walk(target, context) { file, _ ->
-            if (filter.matches(file)) result.add(file.toString())
+            val name = if (windows) file.toString().replace('\\', '/') else file.toString()
+            if (filter.matches(name)) result.add(name)
             result.size < maxResults
         }
         result

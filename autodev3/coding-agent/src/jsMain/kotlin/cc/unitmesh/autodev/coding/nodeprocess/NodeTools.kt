@@ -68,12 +68,13 @@ fun jsNodeProcessTools(host: dynamic): dynamic {
             fun tool(ctx: dynamic) = bind(NodeCall(workspace, options, ctx))
             val definition = asJs(tool(null).declaration.toJson())
             definition.label = definition.name
+            definition.promptSnippet = builtinContributions.getValue(definition.name).snippet
             if (definition.name == "bash" && options?.exposeSessionEnvironment != false) {
                 definition.promptGuidelines = arrayOf(
                     "You can inspect PI_* environment variables for current model and session details."
                 )
             }
-            definition.constrainedSampling = json("type" to "json_schema", "strict" to "prefer")
+            if (definition.name == "bash") definition.constrainedSampling = json("type" to "json_schema", "strict" to "prefer")
             definition.execute = { id: String, args: dynamic, signal: dynamic, update: dynamic, ctx: dynamic ->
                 startPromise { execute(tool(ctx), id, args, signal, update) }
             }
@@ -83,6 +84,9 @@ fun jsNodeProcessTools(host: dynamic): dynamic {
         "createBashTool" to factory { createBashTool(NodeBash(it)) },
         "createGrepTool" to factory(localSearch = true) { createGrepTool(NodeSearch(it)) },
         "createFindTool" to factory { createFindTool(NodeSearch(it)) },
+        "relativizeFindResultPath" to { result: String, root: String, path: dynamic ->
+            relativizeFindResultPath(result, root, path ?: host.path)
+        },
         "createLsTool" to factory { createLsTool(NodeSearch(it)) }
     )
 }

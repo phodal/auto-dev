@@ -10,6 +10,7 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     private val extensions = loaded.extensions.unsafeCast<Array<dynamic>>()
     private val runtime: dynamic = loaded.runtime
     private val errors = mutableSetOf<dynamic>()
+    private var valid = true
     private val context: dynamic = json(
         "cwd" to session.cwd,
         "sessionManager" to session.sessionManager,
@@ -18,10 +19,13 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         "isIdle" to { session.isIdle },
         "hasPendingMessages" to { session.pendingMessageCount > 0 },
         "getContextUsage" to { session.getContextUsage() },
-        "abort" to { session.abort() }
+        "abort" to { session.abort(); Unit }
     )
 
     init {
+        context.waitForIdle = { session.waitForIdle() }
+        context.reload = { session.reload() }
+        context.navigateTree = { id: String, options: dynamic -> session.navigateTree(id, options) }
         runtime.createContext = { context }
         runtime.getActiveTools = { session.getActiveToolNames() }
         runtime.getThinkingLevel = { session.thinkingLevel }
@@ -41,7 +45,7 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         runtime.setActiveTools = { names: Array<String> -> session.setActiveToolsByName(names) }
         runtime.refreshTools = { session.refreshTools() }
         runtime.getSessionName = { session.sessionManager.getSessionName() }
-        runtime.setSessionName = { name: String -> session.sessionManager.appendSessionInfo(name) }
+        runtime.setSessionName = { name: String -> session.setSessionName(name) }
         runtime.appendEntry = { name: String, data: dynamic -> session.sessionManager.appendCustomEntry(name, data) }
         runtime.appendUsage = { data: dynamic ->
             session.sessionManager.appendUsage(data.kind, data.provider, data.model, data.usage, data.note)
@@ -78,6 +82,36 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
     }
 
     private fun emit(event: dynamic) = startPromise { fire(event) }
+
+    private fun boundary(base: dynamic, preview: dynamic) = startPromise {
+        var entries: dynamic = js("[]")
+        var next = false
+        var snapshot = preview(entries)
+        var verified = true
+        val type = base.type as String
+        for (handler in handlers(type)) {
+            val event = js("Object").assign(json(), base, json(
+                "entries" to entries, "continue" to next, "context" to snapshot
+            ))
+            try {
+                val result = resolve(handler(event, context))
+                if (result?.entries != null) entries = result.entries
+                if (result != null && result["continue"] != null) next = result["continue"] == true
+            } catch (failure: dynamic) {
+                for (listener in errors.toList()) listener(json("event" to type, "error" to failure.message))
+            }
+            try {
+                snapshot = preview(entries)
+                verified = true
+            } catch (failure: dynamic) {
+                verified = false
+                for (listener in errors.toList()) listener(json(
+                    "event" to type, "error" to "Invalid boundary entries: ${failure.message}"
+                ))
+            }
+        }
+        json("entries" to (if (verified) entries else js("[]")), "continue" to (next && verified))
+    }
 
     private fun command(name: String): dynamic {
         for (extension in extensions) {
@@ -152,8 +186,12 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         "emitError" to { event: dynamic -> for (handler in errors.toList()) handler(event) },
         "hasHandlers" to { name: String -> handlers(name).isNotEmpty() },
         "emit" to ::emit, "emitMessageEnd" to ::messageEnd, "emitToolCall" to ::emit,
+        "emitBoundary" to ::boundary,
+        "getActiveTools" to { check(valid) { "Extension runner is stale" }; session.getActiveToolNames() },
+        "setCommandActions" to { actions: dynamic -> js("Object").assign(context, actions) },
         "getCommand" to ::command, "createContext" to { context },
         "emitInput" to ::input, "emitBeforeAgentStart" to ::beforeAgentStart, "emitContext" to ::emitContext,
-        "invalidate" to { if (runtime.invalidate != null) runtime.invalidate() }
+        "invalidate" to { valid = false; if (runtime.invalidate != null) runtime.invalidate() },
+        "detach" to { valid = false }
     )
 }

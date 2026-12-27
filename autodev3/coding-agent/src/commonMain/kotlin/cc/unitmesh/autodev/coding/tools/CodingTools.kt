@@ -77,8 +77,7 @@ internal fun textResult(
 })
 
 fun createReadTool(files: FileOperations) = tool(
-    "read", "Read a text file from a 1-based line offset, with an optional line limit. Returns up to 2000 lines or 50KB.",
-    parameters("path" to stringField, "offset" to integerField, "limit" to integerField, required = listOf("path"))
+    "read", READ_DESCRIPTION, readParameters()
 ) { args, _ ->
     val path = args.text("path")
     val offset = args.integer("offset", 1).coerceAtLeast(1)
@@ -115,8 +114,7 @@ fun createReadTool(files: FileOperations) = tool(
 }
 
 fun createWriteTool(files: FileOperations) = tool(
-    "write", "Create or overwrite a text file, creating parent directories as needed.",
-    parameters("path" to stringField, "content" to stringField, required = listOf("path", "content")),
+    "write", WRITE_DESCRIPTION, writeParameters,
     ExecutionMode.SEQUENTIAL
 ) { args, _ ->
     val path = args.text("path")
@@ -149,12 +147,7 @@ fun prepareEditArguments(args: JsonObject): JsonObject {
 }
 
 fun createEditTool(files: FileOperations, nfkc: (String) -> String = { it }) = tool(
-    "edit", "Replace one or more unique, non-overlapping oldText regions of the original file with newText.",
-    parameters("path" to stringField, "edits" to buildJsonObject {
-        put("type", "array")
-        put("items", parameters("oldText" to stringField, "newText" to stringField, required = listOf("oldText", "newText")))
-        put("minItems", 1)
-    }, required = listOf("path", "edits")),
+    "edit", EDIT_DESCRIPTION, editParameters,
     ExecutionMode.SEQUENTIAL, ::prepareEditArguments
 ) { args, _ ->
     val path = args.text("path")

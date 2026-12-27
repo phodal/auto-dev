@@ -8,9 +8,7 @@ import kotlin.js.json
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.put
 
 internal suspend fun awaitNode(value: dynamic): dynamic =
     if (value == null || jsTypeOf(value.then) != "function") value else value.unsafeCast<Promise<dynamic>>().await()
@@ -71,6 +69,8 @@ private fun NodeFiles.factory(name: String, description: String, schema: JsonObj
         }
         val tool: dynamic = json(
             "name" to name, "label" to name, "description" to description,
+            "promptSnippet" to builtinContributions.getValue(name).snippet,
+            "promptGuidelines" to builtinContributions.getValue(name).guidelines.toTypedArray(),
             "parameters" to JSON.parse<dynamic>(schema.toString()),
             "constrainedSampling" to json("type" to "json_schema", "strict" to "prefer"),
             "execute" to execute
@@ -83,17 +83,9 @@ private fun NodeFiles.factory(name: String, description: String, schema: JsonObj
 @JsExport
 fun jsNodeFileTools(host: dynamic): dynamic {
     val node = NodeFiles(host)
-    val editList = buildJsonObject {
-        put("type", "array")
-        put("minItems", 1)
-        put("items", parameters("oldText" to stringField, "newText" to stringField, required = listOf("oldText", "newText")))
-    }
-    val edit = node.factory("edit", "Replace unique, non-overlapping text regions of the original file.",
-        parameters("path" to stringField, "edits" to editList, required = listOf("path", "edits")))
-    val write = node.factory("write", "Create or overwrite a text file, creating parent directories as needed.",
-        parameters("path" to stringField, "content" to stringField, required = listOf("path", "content")))
-    val read = node.factory("read", "Read text from a 1-based line offset, with an optional line limit.",
-        parameters("path" to stringField, "offset" to field("number"), "limit" to field("number"), required = listOf("path")))
+    val edit = node.factory("edit", EDIT_DESCRIPTION, editParameters)
+    val write = node.factory("write", WRITE_DESCRIPTION, writeParameters)
+    val read = node.factory("read", READ_DESCRIPTION, readParameters("number"))
     val single = { file: String, action: dynamic -> node.queued(arrayOf(file), action) }
     val many = { files: Array<String>, action: dynamic -> node.queued(files, action) }
     return json(

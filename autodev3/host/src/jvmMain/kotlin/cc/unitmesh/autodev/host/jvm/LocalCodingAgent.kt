@@ -5,6 +5,7 @@ package cc.unitmesh.autodev.host.jvm
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.OpenAIChatCompletions
 import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
@@ -92,7 +93,8 @@ class LocalCodingAgent private constructor(
             systemPrompt: String? = null,
             compaction: CompactionPolicy? = null,
             loadProjectResources: Boolean = true,
-            retryPolicy: RetryPolicy? = null
+            retryPolicy: RetryPolicy? = null,
+            sessionHooks: SessionHooks? = null
         ): LocalCodingAgent {
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
@@ -106,11 +108,15 @@ class LocalCodingAgent private constructor(
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
                     directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
+                    sessionHooks = sessionHooks,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
                             selectedTools = state.tools.map { it.name },
-                            toolSnippets = state.tools.associate { it.name to it.declaration.description },
+                            toolSnippets = state.tools.associate {
+                                it.name to (builtinContributions[it.name]?.snippet ?: it.declaration.description)
+                            },
+                            toolGuidelines = state.tools.associate { it.name to builtinContributions[it.name]?.guidelines.orEmpty() },
                             skills = skills.skills,
                             model = state.model,
                             customPrompt = systemPrompt

@@ -63,7 +63,11 @@ internal class JsSessionTools(private val options: dynamic, private val loaded: 
                 if (names.none { '*' in it }) names else catalog.keys.toList()
             }
             ?: toolNames(options.defaultToolNames) ?: base.map { it.name as String } else active
-        return select(requested + additions)
+        val activeNames = if (requested.none { '*' in it }) requested else {
+            val patterns = ToolSelection(requested)
+            catalog.keys.filter { patterns.allows(it) }
+        }
+        return select(activeNames + additions)
     }
 
     private fun loadout(declared: Array<dynamic>) = json(

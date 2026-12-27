@@ -9,6 +9,7 @@ import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionEvent
 import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
+import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.session.SessionManager
 import kotlinx.coroutines.CompletableDeferred
@@ -42,7 +43,8 @@ class ExecutionHost(
     compaction: CompactionPolicy? = null,
     hooks: ToolHooks = ToolHooks(),
     systemSections: ((AgentState) -> JsonObject)? = null,
-    retryPolicy: RetryPolicy? = null
+    retryPolicy: RetryPolicy? = null,
+    sessionHooks: SessionHooks? = null
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -76,6 +78,7 @@ class ExecutionHost(
         },
         systemPrompt = systemPrompt,
         compaction = compaction,
+        hooks = sessionHooks,
         systemSections = systemSections,
         retryPolicy = retryPolicy
     )
