@@ -301,6 +301,7 @@ class ExecutionHost(
                     }
                     active = null
                     observed.value = null
+                    nested.clear()
                     try {
                         pending?.let { pending = null; schedule(it) }
                     } finally {

@@ -269,7 +269,11 @@ const bridge = vm.newFunction("bridge", (kind, a, b, c, d) => {
       };
       if (JSON.stringify(frame).length > MAX_DONE_FRAME_CHARS) {
         finished = true;
-        postDone(false, JSON.stringify({ name: "Error", message: "Code Mode call exceeded the IPC limit" }));
+        postDone(false, JSON.stringify({
+          name: "Error",
+          kind: "sandbox",
+          message: "Code Mode call exceeded the IPC limit",
+        }));
         break;
       }
       post(frame);

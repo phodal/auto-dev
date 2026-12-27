@@ -31,7 +31,7 @@ ACP uses the same host path:
 ./cli/build/install/autodev3/bin/autodev3 acp --code-mode --workspace .
 ```
 
-The JVM host needs Node and the sidecar dependencies from `codemode/sidecar`. Set `AUTODEV3_CODEMODE_HOME` if the sidecar is not beside the install or the development tree.
+The JVM host needs Node and the sidecar dependencies from `codemode/sidecar`. Installed launches use the bundled `codemode` directory. Development runs must set `AUTODEV3_CODEMODE_HOME`; Code Mode does not search the workspace or launch directory for `sidecar.mjs`.
 
 `--code-mode` does not enable writes or shell. Those flags still apply only to direct tool calls.
 

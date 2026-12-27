@@ -341,19 +341,23 @@ class JvmCodeModeEngines(
 }
 
 object SidecarHome {
-    fun resolve(): Path {
-        val candidates = listOfNotNull(
-            System.getProperty("autodev3.codemode.home"),
-            System.getenv("AUTODEV3_CODEMODE_HOME"),
-            installHome()?.resolve("codemode")?.toString(),
-            Path.of("").toAbsolutePath().resolve("codemode/sidecar").toString(),
-            Path.of("").toAbsolutePath().resolve("codemode").toString(),
-            Path.of("").toAbsolutePath().resolve("autodev3/codemode/sidecar").toString()
-        )
-        for (candidate in candidates) {
-            val path = Path.of(candidate).toAbsolutePath().normalize()
-            if (Files.isRegularFile(path.resolve("sidecar.mjs"))) return path
+    fun resolve(): Path = resolve(
+        property = System.getProperty("autodev3.codemode.home"),
+        environment = System.getenv("AUTODEV3_CODEMODE_HOME"),
+        install = installHome()?.resolve("codemode")
+    )
+
+    internal fun resolve(property: String?, environment: String?, install: Path?): Path {
+        val explicit = listOfNotNull(property, environment).map { it.trim() }.filter { it.isNotEmpty() }
+        if (explicit.isNotEmpty()) {
+            for (candidate in explicit) {
+                val path = Path.of(candidate).toAbsolutePath().normalize()
+                if (Files.isRegularFile(path.resolve("sidecar.mjs"))) return path
+            }
+            error("Code Mode sidecar was not found. Set AUTODEV3_CODEMODE_HOME to the sidecar directory.")
         }
+        val installed = install?.toAbsolutePath()?.normalize()
+        if (installed != null && Files.isRegularFile(installed.resolve("sidecar.mjs"))) return installed
         error("Code Mode sidecar was not found. Set AUTODEV3_CODEMODE_HOME to the sidecar directory.")
     }
 
@@ -414,7 +418,7 @@ private fun parseError(payload: String): CodeModeError {
     val parsed = runCatching { Json.parseToJsonElement(payload).jsonObject }.getOrNull()
     return if (parsed == null) CodeModeError("script", payload.ifBlank { "Script failed" })
     else CodeModeError(
-        kind = "script",
+        kind = parsed.string("kind")?.takeIf { it.isNotBlank() } ?: "script",
         message = parsed.string("message") ?: payload,
         stack = parsed.string("stack")
     )

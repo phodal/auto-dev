@@ -45,10 +45,7 @@ fun createCodemodeTool(
         put("language", language.name.lowercase())
         result.pid?.let { put("pid", it) }
         if (truncated) {
-            put("truncation", if (cut.truncated) cut.toJson() else buildJsonObject {
-                put("truncated", true)
-                put("content", shown)
-            })
+            put("truncation", truncationDetails(cut, shown))
         }
         result.error?.let { error ->
             put("errorKind", error.kind)
@@ -122,16 +119,20 @@ internal fun utf8Prefix(text: String, maxBytes: Int): String {
 private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 
 // TruncationResult.toJson is internal; rebuild the same fields the coding tools already record.
-private fun cc.unitmesh.autodev.coding.tools.TruncationResult.toJson() = buildJsonObject {
-    put("content", content)
-    put("truncated", truncated)
-    put("truncatedBy", JsonPrimitive(truncatedBy))
-    put("totalLines", totalLines)
-    put("totalBytes", totalBytes)
+private fun truncationDetails(
+    cut: cc.unitmesh.autodev.coding.tools.TruncationResult,
+    shown: String
+) = buildJsonObject {
+    val outputLines = if (shown.isEmpty()) 0 else shown.count { it == '\n' } + if (shown.endsWith('\n')) 0 else 1
+    put("content", shown)
+    put("truncated", true)
+    put("truncatedBy", JsonPrimitive(cut.truncatedBy ?: "bytes"))
+    put("totalLines", cut.totalLines)
+    put("totalBytes", cut.totalBytes)
     put("outputLines", outputLines)
-    put("outputBytes", outputBytes)
-    put("lastLinePartial", lastLinePartial)
-    put("firstLineExceedsLimit", firstLineExceedsLimit)
-    put("maxLines", maxLines)
-    put("maxBytes", maxBytes)
+    put("outputBytes", shown.encodeToByteArray().size)
+    put("lastLinePartial", cut.lastLinePartial || shown != cut.content)
+    put("firstLineExceedsLimit", cut.firstLineExceedsLimit)
+    put("maxLines", cut.maxLines)
+    put("maxBytes", cut.maxBytes)
 }

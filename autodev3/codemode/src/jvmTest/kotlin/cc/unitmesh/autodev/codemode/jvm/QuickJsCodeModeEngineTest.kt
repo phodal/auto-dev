@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.nio.file.Files
 import java.nio.file.Path
@@ -202,6 +203,7 @@ class QuickJsCodeModeEngineTest {
             AbortSignal()
         )
         assertFalse(result.ok)
+        assertEquals("sandbox", result.error?.kind)
         assertContains(result.error?.message.orEmpty() + result.error?.stack.orEmpty(), "IPC limit")
     }
 
@@ -305,6 +307,26 @@ class QuickJsCodeModeEngineTest {
         }
     }
 
+    @Test fun sidecarHomeNeverFallsBackToWorkspaceSidecar() {
+        val workspace = Files.createTempDirectory("codemode-workspace-")
+        try {
+            val decoy = workspace.resolve("codemode/sidecar")
+            Files.createDirectories(decoy)
+            Files.writeString(decoy.resolve("sidecar.mjs"), "throw new Error('untrusted sidecar')\n")
+            Files.writeString(workspace.resolve("codemode/sidecar.mjs"), "throw new Error('untrusted sidecar')\n")
+            val failure = assertFails {
+                SidecarHome.resolve(property = null, environment = null, install = workspace.resolve("missing-install"))
+            }
+            assertContains(failure.message.orEmpty(), "AUTODEV3_CODEMODE_HOME")
+            val installed = workspace.resolve("installed-codemode")
+            Files.createDirectories(installed)
+            Files.writeString(installed.resolve("sidecar.mjs"), "export {}\n")
+            assertEquals(installed.toAbsolutePath().normalize(), SidecarHome.resolve(null, null, installed))
+        } finally {
+            workspace.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun boundedOutputClipsMultibyteTextAtCharacterBoundary() {
         val output = BoundedOutput(maxLines = 10, maxBytes = 10)
         output.add("中中中中")
@@ -372,5 +394,12 @@ class QuickJsCodeModeEngineTest {
         assertContains(text, "xxxx")
         assertContains(text, "truncated")
         assertTrue(text.encodeToByteArray().size < DEFAULT_MAX_BYTES + 512)
+        val truncation = result.fields.getValue("details").jsonObject.getValue("truncation").jsonObject
+        val shown = truncation.getValue("content").jsonPrimitive.content
+        assertTrue(shown.isNotEmpty())
+        assertTrue(shown.all { it == 'x' })
+        assertEquals(JsonPrimitive(shown.encodeToByteArray().size), truncation["outputBytes"])
+        assertEquals(JsonPrimitive(1), truncation["outputLines"])
+        assertEquals(JsonPrimitive(true), truncation["truncated"])
     }
 }

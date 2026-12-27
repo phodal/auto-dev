@@ -215,4 +215,12 @@ class NestedToolCallsTest {
         assertEquals(JsonPrimitive(false), snapshot["complete"])
         assertEquals(JsonPrimitive(count), summary.usage?.get("totalTokens"))
     }
+
+    @Test fun clearDropsUnclaimedRecords() = runTest {
+        val echo = AgentTool(ToolDeclaration("echo", "", empty)) { _, _, _, _ -> ToolResult.text("ok") }
+        val calls = runner(echo)
+        calls.execute("root", "echo")
+        calls.clear()
+        assertNull(calls.takeRecord("root"))
+    }
 }

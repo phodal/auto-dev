@@ -2,7 +2,7 @@ name: AutoDev 3
 
 on:
   push:
-    branches: [ autodev3 ]
+    branches: [ autodev3, autodev4 ]
     paths:
       - 'autodev3/**'
       - '.github/workflows/autodev3.yml'

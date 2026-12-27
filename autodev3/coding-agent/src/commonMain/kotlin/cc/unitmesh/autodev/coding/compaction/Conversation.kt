@@ -28,6 +28,7 @@ fun extractFileOpsFromMessage(message: JsonObject, fileOps: FileOperations) {
     val calls = when (message.text("role")) {
         "assistant" -> message.objects("content").filter { it.type == "toolCall" }
         "toolResult" -> (message["nestedCalls"] as? JsonObject)?.objects("calls").orEmpty()
+            .filter { it.text("status") == "ok" }
         else -> return
     }
     for (call in calls) {
