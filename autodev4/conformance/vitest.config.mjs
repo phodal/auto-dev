@@ -60,13 +60,23 @@ mapped.set("coding-agent/src/core/messages.ts", path.resolve(project, "coding-ag
 if (process.env.AUTODEV_SUITE === "cacheWarmer") {
   mapped.set("coding-agent/src/core/cache-warmer.ts", path.resolve(project, "coding-agent/js/cache-warmer.mjs"));
 }
-if (process.env.AUTODEV_SUITE === "settings") {
+if (["settings", "fileArguments"].includes(process.env.AUTODEV_SUITE)) {
+  for (const unit of ["frontmatter", "text"]) {
+    mapped.set("coding-agent/src/utils/" + unit + ".ts", path.resolve(project, "coding-agent/js/resources.mjs"));
+  }
   for (const unit of ["settings-manager", "settings-defaults", "settings-diagnostics"]) {
     mapped.set("coding-agent/src/core/" + unit + ".ts", path.resolve(project, "conformance/settings.mjs"));
   }
 }
-if (process.env.AUTODEV_SUITE === "modelProviders") {
+if (["modelProviders", "sdk", "sdkTools", "hostModes", "codeMode", "extensionUi"].includes(process.env.AUTODEV_SUITE)) {
   mapped.set("coding-agent/src/core/model-runtime.ts", path.resolve(project, "conformance/model-providers.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "fileArguments") {
+  mapped.set("coding-agent/src/cli/file-processor.ts", path.resolve(project, "conformance/file-arguments.mjs"));
+  mapped.set("coding-agent/src/core/tools/read.ts", path.resolve(project, "coding-agent/js/files.mjs"));
+}
+if (process.env.AUTODEV_SUITE === "runtimeCredentials") {
+  mapped.set("coding-agent/src/core/runtime-credentials.ts", path.resolve(project, "coding-agent/js/runtime-credentials.mjs"));
 }
 if (process.env.AUTODEV_SUITE === "providerComposer") {
   for (const unit of ["model-config", "model-runtime", "provider-composer"]) {
@@ -100,6 +110,10 @@ if (process.env.AUTODEV_SUITE === "loader") {
   for (const module of ["resource-loader", "extensions/loader"]) {
     mapped.set("coding-agent/src/core/" + module + ".ts", path.resolve(project, "conformance/extension-loader.mjs"));
   }
+}
+if (process.env.AUTODEV_SUITE === "extensionRunner") {
+  mapped.set("coding-agent/src/core/extensions/loader.ts", path.resolve(project, "conformance/extension-loader.mjs"));
+  mapped.set("coding-agent/src/core/extensions/runner.ts", path.resolve(project, "coding-agent/js/extensions.mjs"));
 }
 if (["tools", "localTools"].includes(process.env.AUTODEV_SUITE)) {
   const adapter = name => path.resolve(project, "coding-agent/js/" + name + ".mjs");

@@ -78,8 +78,10 @@ function runVitest(label, dir, files, overrides) {
     ...overrides,
   };
   const invocation = spawnSync(path.join(reference, "node_modules/.bin/vitest"), [
-    "run", ...files, "--config", bridge("vitest.config.mjs"), "--reporter=json", "--outputFile=" + json,
-  ], {cwd: dir, encoding: "utf8", env, timeout: 300_000});
+    "run", ...files, "--config", bridge("vitest.config.mjs"),
+    // The JSON reporter alone can omit unhandled rejections even on a failed exit.
+    "--reporter=default", "--reporter=json", "--outputFile.json=" + json,
+  ], {cwd: dir, encoding: "utf8", env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024});
   const output = (invocation.stdout ?? "") + (invocation.stderr ?? "");
   writeFileSync(path.join(runDirectory, label + ".log"), output);
   if (invocation.error) throw invocation.error;
@@ -91,7 +93,8 @@ function runVitest(label, dir, files, overrides) {
       if (test.status === "failed") console.error(test.fullName, test.failureMessages[0]?.slice(0, 600));
     }
   }
-  assert.equal(invocation.status, 0, "Vitest failed. See " + json);
+  assert.equal(invocation.status, 0, "Vitest failed. See " + path.join(runDirectory, label + ".log"));
+  assert.equal(report.success, true, "Vitest reported an unsuccessful run. See " + json);
   assert.equal(report.numFailedTests, 0);
   assert.equal(report.numFailedTestSuites, 0);
   assert.deepEqual(report.testResults.map(result => path.relative(dir, result.name)).sort(), files.sort());

@@ -110,10 +110,18 @@ test("timeout and operations abort keep the truncated full output path", async t
 
 test("caller abort still removes a truncated private log", async t => {
   const cwd = await workspace(t);
-  const before = new Set((await readdir(tmpdir())).filter(name => name.startsWith("autodev3-bash-")));
+  // Other test processes may be writing their own logs concurrently.
+  const previous = process.env.TMPDIR;
+  process.env.TMPDIR = cwd;
+  t.after(() => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+  });
+  const ready = Promise.withResolvers();
   const controller = new AbortController();
   const bash = tool(cwd, async (_command, _dir, { onData, signal }) => {
     for (let i = 1; i <= 3000; i++) onData(Buffer.from(`${i}\n`));
+    ready.resolve();
     await new Promise((_, reject) => {
       const fail = () => reject(new Error("aborted"));
       if (signal.aborted) fail();
@@ -121,8 +129,11 @@ test("caller abort still removes a truncated private log", async t => {
     });
   });
   const pending = bash.execute("abort-log", { command: "chatty" }, controller.signal);
+  await Promise.race([ready.promise, pending]);
+  const written = await readdir(cwd);
   controller.abort();
   await assert.rejects(pending);
-  const leftover = (await readdir(tmpdir())).filter(name => name.startsWith("autodev3-bash-") && !before.has(name));
-  assert.deepEqual(leftover, []);
+  assert.equal(written.length, 1);
+  assert.match(written[0], /^autodev3-bash-.*\.log$/);
+  assert.deepEqual(await readdir(cwd), []);
 });

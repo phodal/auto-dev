@@ -47,9 +47,11 @@ export const suites = {
   },
   settings: {
     package: "coding-agent",
-    files: ["settings-manager", "settings-manager-compaction", "settings-manager-bug", "settings-diagnostics"],
-    modules: ["settings-manager", "settings-defaults", "settings-diagnostics"]
-      .map(name => "coding-agent/src/core/" + name + ".ts"),
+    files: ["settings-manager", "settings-manager-compaction", "settings-manager-bug", "settings-diagnostics",
+      "suite/regressions/3616-settings-inmemory-reload", "suite/regressions/7572-provider-retry-settings-merge",
+      "suite/regressions/8337-utf8-bom-parsing"],
+    modules: ["core/settings-manager", "core/settings-defaults", "core/settings-diagnostics", "utils/frontmatter", "utils/text"]
+      .map(name => "coding-agent/src/" + name + ".ts"),
   },
   sdkTools: {
     package: "coding-agent",
@@ -62,6 +64,17 @@ export const suites = {
     package: "coding-agent",
     files: ["suite/regressions/6260-inline-extension-naming", "suite/regressions/8423-extension-factory-failure"],
     modules: ["coding-agent/src/core/resource-loader.ts", "coding-agent/src/core/extensions/loader.ts"],
+  },
+  fileArguments: {
+    package: "coding-agent",
+    files: ["block-images"],
+    modules: ["coding-agent/src/cli/file-processor.ts", "coding-agent/src/core/settings-manager.ts",
+      "coding-agent/src/core/tools/read.ts"],
+  },
+  runtimeCredentials: {
+    package: "coding-agent",
+    files: ["runtime-credentials"],
+    modules: ["coding-agent/src/core/runtime-credentials.ts"],
   },
   modelRuntime: {
     package: "coding-agent",
@@ -82,6 +95,8 @@ export const suites = {
       "coding-agent/src/core/session-manager.ts", "ai/src/compat.ts",
     ],
   },
+  // Pi supplies the built-in provider definitions and compatible test transports.
+  // Kotlin owns the session loop, model catalog, credential resolution and dispatch.
   sdk: {
     package: "coding-agent",
     files: [
@@ -147,7 +162,7 @@ export const suites = {
     ],
     modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/session-manager.ts",
       "coding-agent/src/core/model-resolver.ts", "coding-agent/src/core/agent-session-runtime.ts",
-      "coding-agent/src/core/session-cwd.ts",
+      "coding-agent/src/core/session-cwd.ts", "coding-agent/src/core/model-runtime.ts",
       "coding-agent/src/core/sdk.ts", "coding-agent/src/core/tools/bash.ts",
       "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts",
       "coding-agent/src/core/messages.ts"],
@@ -157,7 +172,7 @@ export const suites = {
     files: [
       ...["build-context", "custom-session-id", "file-operations", "labels", "load-entries",
         "migration", "save-entry", "session-name", "tree-traversal"].map(name => "session-manager/" + name),
-      "usage-totals", "branch-summarization", "compaction", "compaction-serialization", "compaction-nested-calls",
+      "session-info-modified-timestamp", "usage-totals", "branch-summarization", "compaction", "compaction-serialization", "compaction-nested-calls",
       "compaction-summary-reasoning", "session-context-edit",
       "suite/regressions/7497-session-discovery-symlink", "suite/regressions/8989-fork-compaction-label-boundary",
     ],
@@ -195,6 +210,13 @@ export const suites = {
 // These files also assert Pi package metadata, the host extension or catalog fixtures.
 // Report them separately so their mixed coverage does not increase the primary count.
 export const supplementary = {
+  // The host supplies TypeBox. Extension discovery and dispatch use the Kotlin SDK.
+  extensionRunner: {
+    package: "coding-agent",
+    files: ["extensions-runner", "extensions-input-event", "extensions-discovery"],
+    modules: ["coding-agent/src/core/extensions/runner.ts", "coding-agent/src/core/extensions/loader.ts",
+      "coding-agent/src/core/session-manager.ts"],
+  },
   // Pi supplies AuthStorage and the interactive driver. Both runtime layers use Kotlin.
   oauthShutdown: {
     package: "coding-agent",
@@ -216,7 +238,8 @@ export const supplementary = {
       "suite/print-mode-session-start-events",
       "suite/regressions/10470-rpc-session-replacement-start-once",
     ],
-    modules: ["coding-agent/src/core/agent-session-runtime.ts", "coding-agent/src/core/session-manager.ts"],
+    modules: ["coding-agent/src/core/agent-session-runtime.ts", "coding-agent/src/core/session-manager.ts",
+      "coding-agent/src/core/model-runtime.ts"],
   },
   // Pi provides the read renderer and shell selection. Tools run in an explicitly granted workspace.
   localTools: {
@@ -230,11 +253,11 @@ export const supplementary = {
   // Exercises the Kotlin session, nested calls and model context while Pi supplies the sandbox.
   codeMode: {
     package: "coding-agent", files: ["suite/agent-session-codemode"],
-    modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/sdk.ts"],
+    modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/sdk.ts", "coding-agent/src/core/model-runtime.ts"],
   },
   extensionUi: {
     package: "coding-agent", files: ["suite/regressions/5943-session-start-notify", "suite/regressions/9068-user-bash-fail-closed"],
-    modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/sdk.ts"],
+    modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/sdk.ts", "coding-agent/src/core/model-runtime.ts"],
   },
   identity: {
     package: "ai", files: ["identity"],
