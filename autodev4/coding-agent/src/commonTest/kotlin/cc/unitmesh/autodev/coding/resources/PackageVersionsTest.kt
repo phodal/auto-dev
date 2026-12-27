@@ -23,6 +23,28 @@ class PackageVersionsTest {
         assertNull(comparePackageVersions("1.2", "1.2.3"))
         assertNull(comparePackageVersions("latest", "1.0.0"))
         assertNull(comparePackageVersions("01.2.3", "1.2.3"))
+        assertEquals(0, comparePackageVersions("1.0.0-9007199254740992", "1.0.0-9007199254740992"))
+        assertTrue(comparePackageVersions("1.0.0-9007199254740992", "1.0.0-9007199254740991")!! > 0)
+        assertTrue(comparePackageVersions("1.0.0-9007199254740992", "1.0.0-alpha")!! < 0)
+        assertTrue(comparePackageVersions("1.0.0-2", "1.0.0-9007199254740992")!! < 0)
+        assertNull(comparePackageVersions("1.0.0-01", "1.0.0-1"))
+        assertNull(comparePackageVersions("1.0.0-9007199254740992", "1.0.0-01"))
+    }
+
+    @Test
+    fun canonicalVersionMatchesNpmValid() {
+        assertEquals("1.2.3", canonicalPackageVersion("1.2.3"))
+        assertEquals("1.2.3", canonicalPackageVersion("v1.2.3"))
+        assertEquals("1.2.3", canonicalPackageVersion("1.2.3+sha"))
+        assertEquals("1.2.3-beta", canonicalPackageVersion("1.2.3-beta+sha"))
+        assertEquals("1.2.3", canonicalPackageVersion(" 1.2.3 "))
+        assertNull(canonicalPackageVersion("01.2.3"))
+        assertNull(canonicalPackageVersion("V1.2.3"))
+        assertNull(canonicalPackageVersion("^1.2.3"))
+        assertNull(canonicalPackageVersion("1.2"))
+        assertNull(canonicalPackageVersion("latest"))
+        assertEquals("1.0.0-9007199254740992", canonicalPackageVersion("1.0.0-9007199254740992"))
+        assertNull(canonicalPackageVersion("1.0.0-01"))
     }
 
     @Test
@@ -56,7 +78,12 @@ class PackageVersionsTest {
         assertEquals("<0.0.0-0", canonicalPackageRange(">*"))
         assertEquals(">=1.2.0", canonicalPackageRange(">=1.2.x"))
         assertEquals(">=1.3.0", canonicalPackageRange(">1.2.x"))
-        assertEquals("<1.3.0", canonicalPackageRange("<=1.2.x"))
+        assertEquals("<1.3.0-0", canonicalPackageRange("<=1.2.x"))
+        assertEquals("<2.0.0-0", canonicalPackageRange("<=1.x"))
+        assertEquals("<1.0.0-0", canonicalPackageRange("<1.x"))
+        assertEquals("<1.2.0-0", canonicalPackageRange("<1.2.x"))
+        assertEquals(">=1.2.3-beta <2.0.0-0", canonicalPackageRange("^1.2.3-beta"))
+        assertEquals("1.0.0-9007199254740992", canonicalPackageRange("1.0.0-9007199254740992"))
     }
 
     @Test
@@ -83,6 +110,21 @@ class PackageVersionsTest {
         assertFalse(satisfiesPackageVersion("1.2.3", "latest"))
         assertFalse(satisfiesPackageVersion("not-a-version", "^1.0.0"))
         assertTrue(satisfiesPackageVersion("1.2.3", ">=1.2.3 <2.0.0-0"))
+        assertFalse(satisfiesPackageVersion("2.0.0-alpha", "<=1.x >=2.0.0-alpha"))
+        assertFalse(satisfiesPackageVersion("2.0.0-0", "<=1.x >=2.0.0-alpha"))
+        assertTrue(satisfiesPackageVersion("1.9.9", "<=1.x"))
+        assertFalse(satisfiesPackageVersion("2.0.0-alpha", "<=1.x"))
+        assertTrue(satisfiesPackageVersion("1.2.3-beta", "^1.2.3-beta"))
+        assertTrue(satisfiesPackageVersion("1.2.3-beta.0", "^1.2.3-beta"))
+        assertFalse(satisfiesPackageVersion("1.2.3-alpha", "^1.2.3-beta"))
+        assertTrue(satisfiesPackageVersion("1.2.3", "^1.2.3-beta"))
+        assertTrue(satisfiesPackageVersion("1.2.4", "^1.2.3-beta"))
+        assertFalse(satisfiesPackageVersion("1.2.2", "^1.2.3-beta"))
+        assertFalse(satisfiesPackageVersion("2.0.0-0", "^1.2.3-beta"))
+        assertFalse(satisfiesPackageVersion("2.0.0", "^1.2.3-beta"))
+        assertFalse(satisfiesPackageVersion("1.2.3-beta", "^1.2.3"))
+        assertTrue(satisfiesPackageVersion("1.0.0-9007199254740992", "1.0.0-9007199254740992"))
+        assertFalse(satisfiesPackageVersion("1.0.0-9007199254740992", "^1.0.0"))
     }
 
     @Test
@@ -124,6 +166,8 @@ class PackageVersionsTest {
         assertNull(comparePackageVersions("1.0.0", "9".repeat(5000)))
         assertNull(canonicalPackageRange("9007199254740992.0.0"))
         assertNull(comparePackageVersions("9007199254740992.0.0", "1.0.0"))
+        assertNull(canonicalPackageRange("1.0.0-01"))
+        assertEquals(0, comparePackageVersions("1.0.0-99999999999999999999", "1.0.0-99999999999999999999"))
         assertFalse(satisfiesPackageVersion("1.0.0", "1.0.0 || ".repeat(40) + "1.0.0"))
         assertNull(canonicalPackageRange(("^1.0.0 || ").repeat(40) + "^1.0.0"))
     }

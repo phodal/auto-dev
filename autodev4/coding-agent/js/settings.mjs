@@ -243,6 +243,13 @@ export class SettingsManager {
   setValue(path, value, scope = "global") {
     this.#core.set(scope, Array.isArray(path) ? path : path.split("."), json(value));
   }
+
+  editPackages(scope, edit) {
+    if (typeof this.#core.editPackages !== "function") {
+      throw new Error("Compiled Kotlin JsSettingsManager.editPackages is required");
+    }
+    this.#core.editPackages(scope, edit);
+  }
 }
 
 function settingPath(value) {

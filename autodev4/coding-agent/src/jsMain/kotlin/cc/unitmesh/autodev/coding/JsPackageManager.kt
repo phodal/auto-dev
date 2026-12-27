@@ -8,8 +8,10 @@ import cc.unitmesh.autodev.coding.resources.GitPackageSource
 import cc.unitmesh.autodev.coding.resources.LocalPackageSource
 import cc.unitmesh.autodev.coding.resources.NpmPackageSource
 import cc.unitmesh.autodev.coding.resources.PackageScope
+import cc.unitmesh.autodev.coding.resources.PackageSettingsEdit
 import cc.unitmesh.autodev.coding.resources.parseGitUrl as parseGitSource
 import cc.unitmesh.autodev.coding.resources.parsePackageSource
+import kotlinx.serialization.json.JsonElement
 import kotlin.js.Promise
 import kotlin.js.json
 
@@ -106,7 +108,9 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
             "local" -> resolveFrom(baseDirFor(scope), parsed.path as String)
             else -> return undefined
         }
-        return if (exists(path)) path else undefined
+        // Resolve explicit host selections first. Pi still exposes existing
+        // managed paths for inspection even when their current pin is stale.
+        return local.rememberedPath(source, scope) ?: if (exists(path)) path else undefined
     }
 
     fun listConfiguredPackages(): Array<dynamic> {
@@ -129,17 +133,15 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
     fun addSourceToSettings(source: String, options: dynamic = undefined): Boolean {
         val scope = settingsScope(options?.local == true)
         if (scope == PackageScope.Project) assertProjectTrusted()
-        val edit = plan.addSource(packagesOf(scope), source, scope)
-        if (edit.changed) writePackages(scope, exportPackages(edit.packages))
-        return edit.changed
+        return editPackages(scope) { packages -> plan.addSource(packages, source, scope) }
     }
 
     fun removeSourceFromSettings(source: String, options: dynamic = undefined): Boolean {
         val scope = settingsScope(options?.local == true)
         if (scope == PackageScope.Project) assertProjectTrusted()
-        val edit = plan.removeSource(packagesOf(scope), source, scope)
-        if (edit.changed) writePackages(scope, exportPackages(edit.packages))
-        return edit.changed
+        val changed = editPackages(scope) { packages -> plan.removeSource(packages, source, scope) }
+        if (changed) local.forgetHostInstall(source, scope.id)
+        return changed
     }
 
     fun getNpmInstallPath(source: dynamic, scope: String): String = npmInstallPath(source, scope)
@@ -178,7 +180,8 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
         for (entry in selected) {
             if (entry.scope == PackageScope.Project) assertProjectTrusted()
             withProgress("update", entry.source, "Updating ${entry.source}...") {
-                callHost("updatePackage", entry.source, entry.scope.id)
+                val root = callHost("updatePackage", entry.source, entry.scope.id)
+                local.refreshHostInstall(entry.source, entry.scope.id, root)
             }
         }
         undefined
@@ -193,7 +196,10 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
                     val resolved = resolveInput(parsed.path)
                     if (!exists(resolved)) error("Path does not exist: $resolved")
                 }
-                else -> callHost("installPackage", source, scope)
+                else -> {
+                    val root = callHost("installPackage", source, scope)
+                    local.rememberHostInstall(source, scope, root)
+                }
             }
         }
     }
@@ -206,6 +212,7 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
             if (parsePackageSource(source) !is LocalPackageSource) {
                 callHost("removePackage", source, scope)
             }
+            local.forgetHostInstall(source, scope)
         }
     }
 
@@ -228,12 +235,12 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
         progress(event)
     }
 
-    private suspend fun callHost(method: String, source: String, scope: String) {
+    private suspend fun callHost(method: String, source: String, scope: String): dynamic {
         val fn = host[method]
         if (missing(fn) || jsTypeOf(fn) != "function") {
             error("Package install, remove and update require an explicit host")
         }
-        awaitValue(fn.call(host, json("source" to source, "scope" to scope)))
+        return awaitValue(fn.call(host, json("source" to source, "scope" to scope)))
     }
 
     private fun boundOptions(): dynamic {
@@ -301,11 +308,32 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
         return host.hashSha256(value) as String
     }
 
+    private fun editPackages(
+        scope: PackageScope,
+        edit: (List<JsonElement>) -> PackageSettingsEdit,
+    ): Boolean {
+        if (scope == PackageScope.Project) assertProjectTrusted()
+        val layer = if (scope == PackageScope.Project) "project" else "global"
+        if (jsTypeOf(settings.editPackages) == "function") {
+            var changed = false
+            val written = settings.editPackages(layer) { current: dynamic ->
+                val result = edit(settingsPackages(json("packages" to current)))
+                changed = result.changed
+                exportPackages(result.packages).toTypedArray()
+            }
+            if (written == false) error("Settings write failed")
+            return changed
+        }
+        val result = edit(packagesOf(scope))
+        if (result.changed) writePackages(scope, exportPackages(result.packages))
+        return result.changed
+    }
+
     private fun writePackages(scope: PackageScope, packages: List<dynamic>) {
         if (scope == PackageScope.Project) assertProjectTrusted()
         val array = packages.toTypedArray()
         val layer = if (scope == PackageScope.Project) "project" else "global"
-        when {
+        val written = when {
             scope == PackageScope.Project && jsTypeOf(settings.setProjectPackages) == "function" ->
                 settings.setProjectPackages(array)
             scope != PackageScope.Project && jsTypeOf(settings.setPackages) == "function" ->
@@ -318,6 +346,7 @@ class JsDefaultPackageManager(private val options: dynamic, private val host: dy
                 settings.patch(layer, JSON.stringify(json("packages" to array)))
             else -> error("settingsManager cannot write packages")
         }
+        if (written == false) error("Settings write failed")
     }
 
     private fun readLayer(scope: String): dynamic {

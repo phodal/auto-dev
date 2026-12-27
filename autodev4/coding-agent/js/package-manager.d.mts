@@ -80,6 +80,8 @@ export interface PackageManagerSettings {
   getGlobalSettings?(): Record<string, unknown> | string;
   getProjectSettings?(): Record<string, unknown> | string;
   snapshot?(layer: string): string;
+  /** Apply the edit to the latest list under the storage lock. Throw or return false on failure. */
+  editPackages?(scope: "global" | "project", edit: (current: unknown[]) => unknown[]): void | boolean;
   setPackages?(packages: unknown[]): void;
   setProjectPackages?(packages: unknown[]): void;
   setValue?(path: string | string[], value: unknown, scope?: string): void;
@@ -124,7 +126,8 @@ export interface PackageManagerHost {
   /** Explicit install hook. The adapter never supplies this by default. */
   installPackage?(request: { source: string; scope: SourceScope }): Awaitable<string>;
   removePackage?(request: { source: string; scope: "user" | "project" }): Awaitable<void>;
-  updatePackage?(request: { source: string; scope: "user" | "project" }): Awaitable<void>;
+  /** Return a new absolute directory if the updated package changes location. */
+  updatePackage?(request: { source: string; scope: "user" | "project" }): Awaitable<string | void>;
 }
 
 export interface PackageManager {

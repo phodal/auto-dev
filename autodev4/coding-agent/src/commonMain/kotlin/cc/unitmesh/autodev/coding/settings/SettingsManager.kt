@@ -119,6 +119,16 @@ class SettingsManager(
         return update(scope) { replaceAt(it, path, 0, value) }
     }
 
+    /** Apply a packages edit to the freshest locked document, not a stale snapshot. */
+    fun editPackages(scope: SettingsScope, edit: (JsonArray) -> JsonArray): Boolean =
+        update(scope) { current ->
+            val packages = current["packages"] as? JsonArray ?: JsonArray(emptyList())
+            val next = edit(packages)
+            if (next == packages) current else JsonObject(current + ("packages" to next))
+        }
+
+    internal fun latestErrorMessage(): String? = errors.lastOrNull()?.error?.message
+
     /** Resolve or create an installation ID inside the global storage transaction. */
     fun getOrCreateDeviceId(newId: () -> String): String {
         var id = ""

@@ -14,6 +14,7 @@ import cc.unitmesh.autodev.coding.resources.enabledByOverrides as resourceEnable
 import cc.unitmesh.autodev.coding.resources.globCollectMatch
 import cc.unitmesh.autodev.coding.resources.globPattern
 import cc.unitmesh.autodev.coding.resources.overridePattern
+import cc.unitmesh.autodev.coding.resources.gitCheckoutMatches
 import cc.unitmesh.autodev.coding.resources.parsePackageSource
 import cc.unitmesh.autodev.coding.resources.resourcePosix
 import cc.unitmesh.autodev.coding.resources.satisfiesPackageVersion
@@ -68,6 +69,8 @@ internal class JsLocalPackagePaths(
     private val agentDir = absolute(text(options?.agentDir) ?: error("agentDir is required"))
     private val settings = options?.settingsManager
     private val builtins = strings(options?.builtinExtensions)
+    private data class InstallKey(val scope: String, val identity: String, val version: String?)
+    private val installs = mutableMapOf<InstallKey, String>()
 
     fun resolve(onMissing: dynamic = undefined): Promise<dynamic> = startPromise {
         val trusted = projectTrusted()
@@ -148,11 +151,13 @@ internal class JsLocalPackagePaths(
                     parsed.path
                 }
                 is NpmPackageSource -> {
-                    val cached = cachedNpmPackage(parsed, resolvedScope)
+                    val cached = rememberedPath(resolvedSource, resolvedScope)
+                        ?: cachedNpmPackage(parsed, resolvedScope)
                     cached ?: requestPackage(resolvedSource, resolvedScope, failures, onMissing) ?: continue
                 }
                 is GitPackageSource -> {
-                    val cached = cachedGitPackage(parsed, resolvedScope)
+                    val cached = rememberedPath(resolvedSource, resolvedScope)
+                        ?: cachedGitPackage(parsed, resolvedScope)
                     cached ?: requestPackage(resolvedSource, resolvedScope, failures, onMissing) ?: continue
                 }
             }
@@ -172,12 +177,14 @@ internal class JsLocalPackagePaths(
     private fun cachedGitPackage(source: GitPackageSource, scope: String): String? {
         if (scope == "temporary") {
             val root = temporaryGitPath(source) ?: return null
-            val installRoot = discovery.join(discovery.join(agentDir, "tmp"), "extensions")
-            return boundedCache(installRoot, root)
+            val installRoot = gitCacheRoot(scope) ?: return null
+            val bounded = boundedCache(installRoot, root) ?: return null
+            return if (gitCacheMatches(source, bounded)) bounded else null
         }
         val installRoot = gitInstallRoot(scope) ?: return null
         val root = managedChild(installRoot, source.host, source.path) ?: return null
-        return boundedCache(installRoot, root)
+        val bounded = boundedCache(installRoot, root) ?: return null
+        return if (gitCacheMatches(source, bounded)) bounded else null
     }
 
     private suspend fun requestPackage(
@@ -211,7 +218,7 @@ internal class JsLocalPackagePaths(
             require(root is String && host.path.isAbsolute(root) == true && discovery.isDirectory(root)) {
                 "Package host must supply an installed directory"
             }
-            val accepted = verifiedInstall(source, scope, root)
+            val accepted = rememberInstall(source, scope, root)
             emitProgress("complete", "install", source, null)
             return accepted
         } catch (e: dynamic) {
@@ -224,30 +231,113 @@ internal class JsLocalPackagePaths(
 
     // Hosts may return any absolute package directory. Managed npm leaves still
     // cannot escape the install root, and npm manifests must match name and range.
+    // Every pinned git checkout must match its ref, including host-selected paths.
     private fun verifiedInstall(source: String, scope: String, root: String): String {
-        val parsed = parsePackageSource(source)
-        if (parsed !is NpmPackageSource) return root
-        val installRoot = npmInstallRoot(scope)
-        val located = if (installRoot != null && lexicallyInside(installRoot, root)) {
-            boundedCache(installRoot, root) ?: error("Installed npm package escaped the install root")
-        } else root
-        if (!npmManifestMatches(parsed, located)) error("Installed npm package does not match $source")
-        return located
+        when (val parsed = parsePackageSource(source)) {
+            is NpmPackageSource -> {
+                val installRoot = npmInstallRoot(scope)
+                val located = if (installRoot != null && lexicallyInside(installRoot, root)) {
+                    boundedCache(installRoot, root) ?: error("Installed npm package escaped the install root")
+                } else root
+                if (!npmManifestMatches(parsed, located)) error("Installed npm package does not match $source")
+                return located
+            }
+            is GitPackageSource -> {
+                val installRoot = gitCacheRoot(scope)
+                val located = if (installRoot != null && lexicallyInside(installRoot, root)) {
+                    boundedCache(installRoot, root) ?: error("Installed git package escaped the install root")
+                } else root
+                if (!gitCacheMatches(parsed, located)) error("Installed git package does not match $source")
+                return located
+            }
+            else -> return root
+        }
+    }
+
+    internal fun rememberedPath(source: String, scope: String): String? {
+        val key = installKey(source, scope)
+        val path = installs[key] ?: return null
+        val verified = verifiedOrNull(source, scope, path)
+        if (verified == null) {
+            installs.remove(key)
+            return null
+        }
+        return verified
+    }
+
+    internal fun rememberHostInstall(source: String, scope: String, root: dynamic) {
+        if (missing(root)) return
+        val path = text(root) ?: error("Package host must supply an installed directory")
+        require(host.path.isAbsolute(path) == true && discovery.isDirectory(path)) {
+            "Package host must supply an installed directory"
+        }
+        rememberInstall(source, scope, path)
+    }
+
+    internal fun refreshHostInstall(source: String, scope: String, root: dynamic) {
+        if (!missing(root)) {
+            rememberHostInstall(source, scope, root)
+            return
+        }
+        rememberedPath(source, scope)
+    }
+
+    internal fun forgetHostInstall(source: String, scope: String) {
+        val match = installKey(source, scope)
+        installs.keys.removeAll { it.scope == match.scope && it.identity == match.identity }
+    }
+
+    private fun rememberInstall(source: String, scope: String, root: String): String {
+        val accepted = verifiedInstall(source, scope, root)
+        installs[installKey(source, scope)] = accepted
+        return accepted
+    }
+
+    private fun verifiedOrNull(source: String, scope: String, root: String): String? {
+        if (host.path.isAbsolute(root) != true || !discovery.isDirectory(root)) return null
+        return try {
+            verifiedInstall(source, scope, root)
+        } catch (_: dynamic) {
+            null
+        }
+    }
+
+    private fun installKey(source: String, scope: String): InstallKey = when (val parsed = parsePackageSource(source)) {
+        is NpmPackageSource -> InstallKey(scope, "npm:${parsed.name}", parsed.version)
+        is GitPackageSource -> InstallKey(scope, "git:${parsed.host}/${parsed.path}", parsed.ref)
+        is LocalPackageSource -> InstallKey(scope, "local:${parsed.path}", null)
     }
 
     private fun npmManifestMatches(source: NpmPackageSource, root: String): Boolean {
         val manifest = discovery.join(root, "package.json")
         if (!discovery.isFile(manifest) || !discovery.insideRoot(root, manifest)) return false
         val metadata = try {
-            js("JSON").parse(discovery.read(manifest))
+            js("JSON").parse(discovery.read(manifest).removePrefix("\uFEFF"))
         } catch (_: dynamic) {
             return false
         }
+        if (missing(metadata) || jsTypeOf(metadata) != "object" || isArray(metadata)) return false
         val installedName = metadata.name as? String
         val installedVersion = metadata.version as? String
         if (installedName != source.name || installedVersion.isNullOrEmpty()) return false
-        if (source.range != null && !satisfiesPackageVersion(installedVersion, source.range)) return false
-        return true
+        return npmVersionMatches(source, installedVersion)
+    }
+
+    // Dist-tags still accept any landed version. Legal ranges, including
+    // prerelease, use PackageVersions. Unrecognized range syntax is a miss.
+    private fun npmVersionMatches(source: NpmPackageSource, installedVersion: String): Boolean {
+        val requested = source.version ?: return true
+        if (source.range != null) {
+            return satisfiesPackageVersion(installedVersion, requested)
+        }
+        return npmDistTag(requested)
+    }
+
+    private fun npmDistTag(value: String): Boolean {
+        if (value.isEmpty()) return false
+        val first = value[0]
+        if (first !in 'A'..'Z' && first !in 'a'..'z') return false
+        return value.all { it in '0'..'9' || it in 'A'..'Z' || it in 'a'..'z' || it == '.' || it == '_' || it == '-' }
     }
 
     private fun npmInstallRoot(scope: String): String? = when (scope) {
@@ -262,6 +352,10 @@ internal class JsLocalPackagePaths(
         "user" -> discovery.join(agentDir, "git")
         else -> null
     }
+
+    private fun gitCacheRoot(scope: String): String? =
+        if (scope == "temporary") discovery.join(discovery.join(agentDir, "tmp"), "extensions")
+        else gitInstallRoot(scope)
 
     private fun temporaryDir(prefix: String): String? {
         if (jsTypeOf(host.hashSha256) != "function") return null
@@ -307,6 +401,42 @@ internal class JsLocalPackagePaths(
         val separator = discovery.separator()
         val prefix = if (resolvedRoot.endsWith(separator)) resolvedRoot else resolvedRoot + separator
         return resolvedPath.startsWith(prefix)
+    }
+
+    // Pinned git caches are accepted only when HEAD matches the requested ref.
+    // Reads stay inside the checkout and never spawn git or follow escaped pointers.
+    private fun gitCacheMatches(source: GitPackageSource, root: String): Boolean {
+        val ref = source.ref?.takeIf { it.isNotEmpty() } ?: return true
+        val gitDir = locateGitDir(root) ?: return false
+        return gitCheckoutMatches(ref) { relative -> readGitFile(gitDir, relative) }
+    }
+
+    private fun locateGitDir(root: String): String? {
+        val marker = discovery.join(root, ".git")
+        if (!discovery.exists(marker)) return null
+        if (!lexicallyInside(root, marker) || !discovery.insideRoot(root, marker)) return null
+        if (discovery.isDirectory(marker)) return marker
+        if (!discovery.isFile(marker)) return null
+        val text = try {
+            discovery.read(marker).trim()
+        } catch (_: dynamic) {
+            return null
+        }
+        if (!text.startsWith("gitdir:")) return null
+        val target = discovery.resolve(root, text.substring(7).trim())
+        if (target.isEmpty()) return null
+        if (!lexicallyInside(root, target) || !discovery.insideRoot(root, target)) return null
+        return if (discovery.isDirectory(target)) target else null
+    }
+
+    private fun readGitFile(gitDir: String, relative: String): String? {
+        val path = managedChild(gitDir, relative) ?: return null
+        if (!discovery.isFile(path) || !discovery.insideRoot(gitDir, path)) return null
+        return try {
+            discovery.read(path).trim().takeIf { it.isNotEmpty() }
+        } catch (_: dynamic) {
+            null
+        }
     }
 
     private fun resolveLocalPackage(

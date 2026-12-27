@@ -25,7 +25,7 @@ private class Version(
     }
 }
 
-private class PreId(val text: String, val number: Long?)
+private class PreId(val text: String, val number: Double?)
 
 private class Comp(val op: String, val version: Version?)
 
@@ -49,6 +49,9 @@ fun canonicalPackageRange(range: String): String? {
     }.trim()
     return formatted.ifEmpty { "*" }
 }
+
+fun canonicalPackageVersion(version: String): String? =
+    parseValidVersion(version)?.canonical()
 
 fun comparePackageVersions(left: String, right: String): Int? {
     if (left.length > MAX_INPUT_SCAN || right.length > MAX_INPUT_SCAN) return null
@@ -194,7 +197,8 @@ private fun replaceXRange(op: String, raw: String): String? {
                 p = 0
             }
         }
-        return "$gtlt$maj.$m.$p"
+        val pre = if (gtlt == "<") "-0" else ""
+        return "$gtlt$maj.$m.$p$pre"
     }
     if (x.minor == null) return rangePair(">=$major.0.0", "<${inc(major) ?: return null}.0.0-0")
     if (x.patch == null) return rangePair(">=$major.${x.minor}.0", "<$major.${inc(x.minor) ?: return null}.0-0")
@@ -324,24 +328,13 @@ private fun readPre(s: String, start: Int): Pair<List<PreId>, Int>? {
 private fun readPreIdent(s: String, start: Int): Pair<PreId, Int>? {
     if (start >= s.length) return null
     var i = start
-    var numeric = true
-    var hasNonDigit = false
-    while (i < s.length && isIdentChar(s[i])) {
-        if (s[i] !in '0'..'9') {
-            numeric = false
-            hasNonDigit = true
-        }
-        i += 1
-    }
+    while (i < s.length && isIdentChar(s[i])) i++
     if (i == start) return null
     val text = s.substring(start, i)
-    if (numeric) {
-        val number = readNumber(s, start) ?: return null
-        if (number.second != i) return null
-        return PreId(text, number.first) to i
-    }
-    if (!hasNonDigit) return null
-    return PreId(text, null) to i
+    if (text.any { it !in '0'..'9' }) return PreId(text, null) to i
+    if (text.length > 1 && text[0] == '0') return null
+    // npm compares numeric prerelease identifiers as numbers, without the core version's safe integer cap.
+    return PreId(text, text.toDouble()) to i
 }
 
 private fun readBuild(s: String, start: Int): Int? {
@@ -410,7 +403,7 @@ private fun comparePre(left: PreId, right: PreId): Int {
     val a = left.number
     val b = right.number
     return when {
-        a != null && b != null -> compareNumbers(a, b)
+        a != null && b != null -> a.compareTo(b)
         a != null -> -1
         b != null -> 1
         else -> left.text.compareTo(right.text)
