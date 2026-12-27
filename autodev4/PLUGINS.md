@@ -72,7 +72,7 @@ CLI 与 ACP 共用清单里的 `routing`。顶层允许 `plugins` 与 `routing`�
 
 ## 可复制的离线命令
 
-从 `autodev4/` 目录执行以下命令。三个 Node 示例都先使用 [.node-version](.node-version) 指定的版本，并构建 Kotlin/JS 库。
+从 `autodev4/` 目录执行以下命令。三个 Node 示例都先使用 [.node-version](.node-version) 指定的版本，并构建 Kotlin/JS 库。Java 示例先安装 CLI 发行物。
 
 ```sh
 ./gradlew jsNodeDevelopmentLibraryDistribution
@@ -102,7 +102,11 @@ node examples/plugins/standalone/run.mjs
 
 它要求显式 `cwd` 与 `agentDir`，并设置 `sdkImport: true`。[`local.mjs`](examples/plugins/standalone/extensions/local.mjs) 从 `@earendil-works/pi-coding-agent` 读取 `getAgentDir()`。成功时打印 `standalone local.mjs hello` 以及绑定目录。
 
-先编译仓库中的 Java 命令示例并打成自包含 JAR。
+Java 示例使用 `cli/build/install/autodev3` 中的发行物。编译 Java 命令示例并打成自包含 JAR 之前，先运行 `:cli:installDist` 生成该目录。完整构建说明见 [README.zh-CN.md](README.zh-CN.md)。
+
+```sh
+./gradlew :cli:installDist
+```
 
 ```sh
 mkdir -p build/plugin-demo/classes
@@ -143,7 +147,7 @@ ACP 同样接受 `--plugins`。写入工具还须同时满足启动时的 `--all
 
 `pi.exec(command, args, options)` 默认拒绝执行。受信宿主可以把 [execCommand](coding-agent/js/exec.mjs) 传给加载器，也可以传入限制命令和参数的函数。加载器的生命周期和调用方的取消信号都会传给它。授予进程能力前需评估插件本身，进程内模块可以自行导入 Node API。
 
-[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它核对 npm 包名、版本范围和清单路径。对指定 Git 引用的包，还会在本地核对 `HEAD` 与分支、标签或提交号。未找到引用、无法在包目录内核对引用或版本不匹配时，都按缺失处理。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
+[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它核对 npm 包名、版本范围和清单路径。对指定 Git 引用的包，还会在本地核对 `HEAD` 与分支、标签或提交号。支持 `packed-refs` 记录的目标提交，也可在包目录内按对象 ID 校验并展开最多八层带注释的松散标签，每个对象压缩前后均限 64 KiB。自定义文件系统需显式提供 `readLooseGitObject` 才能读取松散对象。如果标签对象仅存在于 pack 文件且没有记录目标提交，缓存校验会拒绝该标签。未找到引用、无法在包目录内核对引用或版本不匹配时，都按缺失处理。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
 
 宿主提供自定义安装目录时，返回绝对路径。包管理器在当前实例内按来源、版本与作用域记录该目录，后续解析先核对它，再检查默认缓存。`getInstalledPath` 与 Pi 一样可以返回已存在的目录，是否能加载其中的扩展以 `resolve` 校验为准。内置 `SettingsManager` 在锁内读取最新的包列表并应用变更，写回失败会抛错。自定义存储如需支持并发编辑，应提供同步的 `editPackages`，仅提供读取和设置方法时由宿主管理并发。
 
