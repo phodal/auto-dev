@@ -159,7 +159,25 @@ class UnevaluatedSchemaTest {
             {"${'$'}ref":"#/${'$'}defs/A","prefixItems":[{"type":"string"}],"unevaluatedItems":false,
              "${'$'}defs":{"A":{"${'$'}ref":"#/${'$'}defs/B"},"B":{"${'$'}ref":"#/${'$'}defs/A"}}}
         """
-        assertTrue(check(cycleItems, """["ok"]"""))
+        // An unproductive reference loop must not silently grant a match, even with siblings.
+        assertFalse(check(cycleItems, """["ok"]"""))
         assertFalse(check(cycleItems, """["ok",1]"""))
+
+        val referencedItems = """
+            {"${'$'}ref":"#/${'$'}defs/A","unevaluatedItems":false,
+             "${'$'}defs":{"A":{"prefixItems":[{"type":"string"}]}}}
+        """
+        assertTrue(check(referencedItems, """["ok"]"""))
+        assertFalse(check(referencedItems, """["ok",1]"""))
+    }
+
+    @Test fun rejectsReferencesThatNeverDescendIntoTheInput() {
+        val value = json("1")
+        for (draft in listOf("2020-12", "7")) {
+            val schema = CompiledSchema(json("""{"${'$'}ref":"#"}"""), draft)
+            assertFalse(schema.check(value))
+            assertTrue(schema.errors(value).any { "cyclic reference" in it.message })
+        }
+        assertFalse(check("""{"${'$'}dynamicRef":"#"}""", "1"))
     }
 }

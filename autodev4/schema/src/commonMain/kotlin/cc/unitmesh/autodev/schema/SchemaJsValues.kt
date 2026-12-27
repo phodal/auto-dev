@@ -10,7 +10,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.intOrNull
-import kotlin.math.abs
 
 // JS-only values travel as JsonElement: undefined, bigint with an n suffix,
 // NaN/Infinity names, and bytes as an object tagged with NUL keys.
@@ -18,7 +17,6 @@ internal const val SCHEMA_BYTES_TAG = "\u0000t"
 internal const val SCHEMA_BYTES_DATA = "\u0000d"
 
 private val INTEGER_TEXT = Regex("-?(?:0|[1-9][0-9]*)")
-private const val SAFE_INTEGER = 9007199254740991.0
 
 /** Represents an omitted argument in memory, distinct from explicit JSON null. */
 fun undefinedValue(): JsonElement = JsonUnquotedLiteral("undefined")
@@ -76,8 +74,7 @@ internal fun integerText(element: JsonElement): String? {
     val text = primitive.content
     if (INTEGER_TEXT.matches(text)) return text
     val number = primitive.doubleOrNull ?: return null
-    if (!number.isFinite() || number % 1.0 != 0.0 || abs(number) > SAFE_INTEGER) return null
-    return number.toLong().toString()
+    return exactIntegerDigits(number)
 }
 
 internal fun compareIntegerText(left: String, right: String): Int {
@@ -102,7 +99,7 @@ internal fun bigintMultipleOf(value: String, divisor: JsonElement): Boolean {
     val divisorNorm = normalizeInteger(divisorText)
     if (divisorNorm.second == "0") return false
     val valueNorm = normalizeInteger(value)
-    return remainderDigits(valueNorm.second, divisorNorm.second) == "0"
+    return digitRemainder(valueNorm.second, divisorNorm.second) == "0"
 }
 
 private fun normalizeInteger(text: String): Pair<Int, String> {
@@ -120,41 +117,3 @@ private fun compareDigits(left: String, right: String): Int {
     if (left.length != right.length) return left.length.compareTo(right.length)
     return left.compareTo(right)
 }
-
-private fun remainderDigits(value: String, divisor: String): String {
-    var remainder = "0"
-    for (digit in value) {
-        remainder = stripZeros(remainder + digit)
-        remainder = modDigits(remainder, divisor)
-    }
-    return remainder
-}
-
-private fun modDigits(value: String, divisor: String): String {
-    var current = value
-    while (compareDigits(current, divisor) >= 0) {
-        current = subtractDigits(current, divisor)
-    }
-    return current
-}
-
-private fun subtractDigits(left: String, right: String): String {
-    val out = CharArray(left.length)
-    var borrow = 0
-    var rightIndex = right.lastIndex
-    for (index in left.lastIndex downTo 0) {
-        var digit = left[index] - '0' - borrow
-        if (rightIndex >= 0) digit -= right[rightIndex] - '0'
-        if (digit < 0) {
-            digit += 10
-            borrow = 1
-        } else {
-            borrow = 0
-        }
-        out[index] = '0' + digit
-        rightIndex--
-    }
-    return stripZeros(out.concatToString())
-}
-
-private fun stripZeros(text: String): String = text.trimStart('0').ifEmpty { "0" }

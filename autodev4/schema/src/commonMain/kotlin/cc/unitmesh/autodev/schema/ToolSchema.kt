@@ -790,7 +790,7 @@ internal class ToolSchema(
                         SchemaViolation(path, "\$dynamicRef", "does not match the dynamically referenced schema"),
                     )
                 }
-            } ?: if (toolMode) listOf(SchemaViolation(path, "\$dynamicRef", "cyclic reference $ref")) else emptyList()
+            } ?: listOf(SchemaViolation(path, "\$dynamicRef", "cyclic reference $ref"))
         }
         return out
     }
@@ -805,7 +805,7 @@ internal class ToolSchema(
             target == null -> listOf(SchemaViolation(path, "false", "no value is allowed here"))
             else -> check(target.node, target.base)
         }
-    } ?: if (toolMode) listOf(SchemaViolation(path, "\$ref", "cyclic reference $ref")) else emptyList()
+    } ?: listOf(SchemaViolation(path, "\$ref", "cyclic reference $ref"))
 
     private fun dynamicTarget(ref: String, base: String): Resolved? {
         val initial = resolve(ref, base) ?: return null

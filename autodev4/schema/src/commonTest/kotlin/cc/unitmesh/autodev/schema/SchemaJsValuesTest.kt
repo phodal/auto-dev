@@ -63,6 +63,21 @@ class SchemaJsValuesTest {
         assertFalse(compiled("""{"multipleOf":0.5}""").check(bigint("3")))
         assertTrue(compiled("""{"type":"bigint","maximum":10,"multipleOf":5}""").check(bigint("10")))
         assertFalse(compiled("""{"type":"bigint","exclusiveMaximum":3}""").check(bigint("3")))
+        assertTrue(compiled("""{"type":"bigint","multipleOf":1e2}""").check(bigint("100")))
+        assertFalse(compiled("""{"type":"bigint","multipleOf":1e2}""").check(bigint("10")))
+        assertTrue(compiled("""{"type":"bigint","multipleOf":1e16}""").check(bigint("10000000000000000")))
+        assertFalse(compiled("""{"type":"bigint","multipleOf":1e16}""").check(bigint("10000000000000001")))
+        assertTrue(compiled("""{"type":"bigint","multipleOf":1e20}""").check(bigint("100000000000000000000")))
+        assertFalse(compiled("""{"type":"bigint","minimum":1e20}""").check(bigint("99999999999999999999")))
+        assertFalse(compiled("""{"type":"bigint","maximum":1e20}""").check(bigint("100000000000000000001")))
+        val ieee308 =
+            "100000000000000001097906362944045541740492309677311846336810682903157585404911491537163328978494688899061249669721172515611590283743140088328307009198146046031271664502933027185697489699588559043338384466165001178426897626212945177628091195786707458122783970171784415105291802893207873272974885715430223118336"
+        assertTrue(compiled("""{"type":"bigint","multipleOf":1e308}""").check(bigint(ieee308)))
+        assertFalse(compiled("""{"type":"bigint","multipleOf":1e308}""").check(bigint("1" + "0".repeat(308))))
+        assertTrue(compiled("""{"type":"bigint","minimum":1e308}""").check(bigint(ieee308)))
+        assertFalse(compiled("""{"type":"bigint","minimum":1e308}""").check(bigint("1" + "0".repeat(308))))
+        assertTrue(compiled("""{"multipleOf":0.1}""").check(json("0.3")))
+        assertFalse(compiled("""{"multipleOf":0.1}""").check(bigint("3")))
     }
 
     @Test

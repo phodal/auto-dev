@@ -32,4 +32,19 @@ class NumericSchemaTest {
             assertFalse(accepts("""{"type":"integer","multipleOf":0.123456789}""", "1e308", draft))
         }
     }
+
+    @Test
+    fun keepsDecimalPathAndExtremeIeeeBounds() {
+        for (draft in listOf("2020-12", "7")) {
+            assertTrue(accepts("""{"multipleOf":0.1}""", "0.3", draft))
+            assertTrue(accepts("""{"multipleOf":0.1}""", "1.2", draft))
+            assertFalse(accepts("""{"multipleOf":0.1}""", "0.30000000000000004", draft))
+            assertTrue(accepts("""{"multipleOf":-1.5}""", "-4.5", draft))
+            assertTrue(accepts("""{"type":"integer","multipleOf":0.5}""", "1.7976931348623157e308", draft))
+            assertTrue(accepts("""{"multipleOf":5e-324}""", "5e-324", draft))
+            assertFalse(accepts("""{"multipleOf":0.5}""", "5e-324", draft))
+            assertTrue(accepts("""{"multipleOf":3e-320}""", "1e-300", draft))
+            assertFalse(accepts("""{"multipleOf":6.7e100}""", "1.23456789e-222", draft))
+        }
+    }
 }
