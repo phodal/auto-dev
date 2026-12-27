@@ -5,12 +5,27 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 
 plugins {
     kotlin("multiplatform") version "2.4.21" apply false
+    kotlin("jvm") version "2.4.21" apply false
     id("com.android.library") version "8.13.2" apply false
 }
+
+// Clients communicate over the wire. No IDE runtime or SDK belongs on an AutoDev 3 classpath.
+val idePackages = listOf(
+    "com.intellij", "com.jetbrains.intellij", "org.jetbrains.intellij",
+    "org.jetbrains.idea", "org.jetbrains.jewel", "org.jetbrains.platform"
+)
 
 subprojects {
     group = "cc.unitmesh.autodev"
     version = "3.0.0-SNAPSHOT"
+    configurations.configureEach {
+        resolutionStrategy.eachDependency {
+            check(idePackages.none { requested.group == it || requested.group.startsWith("$it.") }) {
+                "AutoDev 3 must be usable without a JetBrains IDE: $requested"
+            }
+        }
+    }
+    if (name == "cli") return@subprojects
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "com.android.library")
 

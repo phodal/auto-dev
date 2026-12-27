@@ -1,11 +1,12 @@
 @file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
 
-package cc.unitmesh.autodev.host.jvm
+package cc.unitmesh.autodev.cli
 
 import cc.unitmesh.autodev.agent.AgentEvent
 import cc.unitmesh.autodev.agent.toJson
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.jvm.LocalCodingAgent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*

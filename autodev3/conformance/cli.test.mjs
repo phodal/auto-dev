@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const executable = fileURLToPath(new URL("../host/build/install/autodev3/bin/autodev3", import.meta.url));
+const executable = fileURLToPath(new URL("../cli/build/install/autodev3/bin/autodev3", import.meta.url));
 
 async function run(args, env = {}, input = "") {
   const child = spawn(executable, args, {
