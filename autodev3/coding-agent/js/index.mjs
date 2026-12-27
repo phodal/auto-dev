@@ -6,6 +6,7 @@ import { streamOpenAICompletions } from "../../ai/js/chat.mjs";
 export { Agent, AgentSession, SessionManager, streamOpenAICompletions };
 export * from "./files.mjs";
 export * from "./process.mjs";
+export * from "./messages.mjs";
 export * from "./prompt.mjs";
 export * from "./usage.mjs";
 

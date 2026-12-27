@@ -68,7 +68,8 @@ export const suites = {
     ],
     modules: ["coding-agent/src/core/agent-session.ts", "coding-agent/src/core/session-manager.ts",
       "coding-agent/src/core/sdk.ts", "coding-agent/src/core/tools/bash.ts",
-      "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts"],
+      "coding-agent/src/core/usage-totals.ts", "coding-agent/src/core/system-prompt.ts",
+      "coding-agent/src/core/messages.ts"],
   },
   sessions: {
     package: "coding-agent",
@@ -100,7 +101,7 @@ export const suites = {
         "tools/file-mutation-queue", "tools/edit", "tools/edit-diff", "tools/read", "tools/write", "tools/truncate",
         "tools/grep", "tools/find", "tools/bash"]
         .map(name => "coding-agent/src/core/" + name + ".ts"),
-      "coding-agent/src/utils/frontmatter.ts",
+      "coding-agent/src/core/messages.ts", "coding-agent/src/utils/frontmatter.ts",
     ],
     children: ["edit-diff.ts", "read.ts"],
   },
