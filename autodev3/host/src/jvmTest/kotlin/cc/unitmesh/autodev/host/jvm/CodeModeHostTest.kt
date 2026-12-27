@@ -103,7 +103,7 @@ class CodeModeHostTest {
             ).use { agent ->
                 val run = agent.prompt("inspect the workspace with code mode")
                 val result = run.messages.single { it.role == "toolResult" }
-                assertEquals(JsonPrimitive(false), result.fields["isError"] ?: JsonPrimitive(false))
+                assertEquals(JsonPrimitive(false), result.fields["isError"] ?: JsonPrimitive(false), result.text)
                 assertContains(result.text, "notes.txt")
                 assertContains(result.text, "beta needle")
                 assertContains(result.text, "readme.md")
