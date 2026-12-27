@@ -4,6 +4,9 @@ import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.coding.applyDrafts
+import cc.unitmesh.autodev.durable.DurableStore
+import cc.unitmesh.autodev.durable.DurableTransaction
+import cc.unitmesh.autodev.durable.SessionLease
 import cc.unitmesh.autodev.host.*
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import kotlinx.coroutines.test.runTest
@@ -59,6 +62,45 @@ class SqliteSessionTest {
                 assertIs<Receipt.Completed>(it.receipts.lookup(operation))
             }
             store.close()
+        }
+    }
+
+    @Test fun failedApplyDraftsLeavesNoPartialDraftsAfterRestart() = fixture { home, binding ->
+        val database = home.resolve("autodev.sqlite")
+        Files.createDirectories(home)
+        val inner = SqliteDurableStore.open(database)
+        val store = FailNextCommit(inner)
+        DurableSession.open(store, binding, owner = "writer-a").use { session ->
+            session.manager.appendMessage(Message.user("question").fields)
+            val before = session.manager.entryCount
+            store.fail = true
+            assertFails {
+                session.manager.applyDrafts(listOf(
+                    buildJsonObject {
+                        put("type", "custom_message")
+                        put("customType", "instruction")
+                        put("content", "one")
+                        put("display", false)
+                    },
+                    buildJsonObject {
+                        put("type", "custom_message")
+                        put("customType", "instruction")
+                        put("content", "two")
+                        put("display", false)
+                    },
+                ))
+            }
+            assertEquals(before, session.manager.entryCount)
+        }
+        store.close()
+        openSqliteSession(home, binding, false).let { (reopened, session) ->
+            session.use {
+                assertEquals(1, it.manager.entryCount)
+                assertTrue(it.manager.getEntries().none { entry ->
+                    entry.toString().contains("\"one\"") || entry.toString().contains("\"two\"")
+                })
+            }
+            reopened.close()
         }
     }
 
@@ -144,4 +186,13 @@ class SqliteSessionTest {
             assertEquals((snapshot.entries.first()["id"] as kotlinx.serialization.json.JsonPrimitive).content, snapshot.leafId)
         }
     }
+}
+
+private class FailNextCommit(private val inner: SqliteDurableStore) : DurableStore by inner {
+    var fail = false
+    override suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T {
+        if (fail) error("injected commit failure")
+        return inner.commit(lease, block)
+    }
+    override fun close() = inner.close()
 }
