@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.coding.nested
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.agent.runToolCall as runAgentToolCall
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.usage.combineUsage
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
@@ -40,7 +41,10 @@ class AgentNestedToolCallHost(
     override suspend fun emit(parentToolCallId: String, event: AgentEvent) = onEvent(parentToolCallId, event)
 }
 
-class NestedToolCallRunner(private val host: NestedToolCallHost) {
+class NestedToolCallRunner(
+    private val host: NestedToolCallHost,
+    private val reserved: (String) -> Boolean = { false }
+) {
     private class Scope(val recorder: NestedCallRecorder = NestedCallRecorder(), val holdsQueue: Boolean = false) {
         val nextId = MutableStateFlow(1)
     }
@@ -56,7 +60,10 @@ class NestedToolCallRunner(private val host: NestedToolCallHost) {
         onUpdate: ToolUpdate = {}
     ): ToolOutcome {
         val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope()) }.getValue(callerId)
-        val id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
+        var id: String
+        do {
+            id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
+        } while (reserved(id))
         val call = ToolCall(buildJsonObject {
             put("type", "toolCall")
             put("id", id)
@@ -91,6 +98,16 @@ class NestedToolCallRunner(private val host: NestedToolCallHost) {
     fun takeRecord(toolCallId: String): NestedCallSummary? {
         val recorder = scopes.getAndUpdate { it - toolCallId }[toolCallId]?.recorder ?: return null
         return NestedCallSummary(recorder.snapshot(), recorder.totalUsage)
+    }
+
+    internal fun attach(message: Message): Message {
+        if (message.role != "toolResult") return message
+        val id = message.fields.string("toolCallId") ?: return message
+        val record = takeRecord(id) ?: return message
+        val fields = message.fields.toMutableMap()
+        record.calls?.let { fields["nestedCalls"] = it }
+        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
+        return Message(JsonObject(fields))
     }
 
     fun clear() {

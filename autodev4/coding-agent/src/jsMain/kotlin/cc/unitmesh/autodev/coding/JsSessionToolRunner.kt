@@ -4,7 +4,6 @@ import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
-import cc.unitmesh.autodev.coding.usage.combineUsage
 import kotlin.js.json
 import kotlinx.serialization.json.*
 
@@ -202,15 +201,7 @@ internal class JsSessionToolRunner(
         }
     )
 
-    fun withNestedCalls(message: Message): Message {
-        if (message.role != "toolResult") return message
-        val id = message.fields.string("toolCallId") ?: return message
-        val record = nested.takeRecord(id) ?: return message
-        val fields = message.fields.toMutableMap()
-        record.calls?.let { fields["nestedCalls"] = it }
-        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
-        return Message(JsonObject(fields))
-    }
+    fun withNestedCalls(message: Message) = nested.attach(message)
 
     fun clear() = nested.clear()
 }

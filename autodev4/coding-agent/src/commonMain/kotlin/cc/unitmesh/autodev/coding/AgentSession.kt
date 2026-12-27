@@ -4,6 +4,7 @@ import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.estimate.effectiveLevel
 import cc.unitmesh.autodev.coding.compaction.*
+import cc.unitmesh.autodev.coding.nested.SessionNestedCalls
 import cc.unitmesh.autodev.coding.prompt.diffSystemPromptSections
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.usage.getContextUsage
@@ -40,7 +41,12 @@ class AgentSession(
     private val active = MutableStateFlow<Work?>(null)
     private val session = manager.sessionId
     private var settings = config
-    private val agent = existingAgent ?: Agent(
+    private val nested = SessionNestedCalls(
+        context = { AgentContext(state.messages, state.tools) },
+        config = { settings },
+        emit = ::emitNested
+    )
+    private val agent: Agent = existingAgent ?: Agent(
         sessionConfig(config), steeringMode = steeringMode, followUpMode = followUpMode
     )
     private var compactionPolicy = compaction
@@ -146,8 +152,12 @@ class AgentSession(
         })
     }
 
+    private suspend fun emitNested(parentId: String, event: AgentEvent) = agent.publishNestedToolEvent(parentId, event)
+
     private fun sessionConfig(config: LoopConfig): LoopConfig = config.copy(
         sessionId = session,
+        hooks = nested.bind(config.hooks),
+        prepareToolResult = { nested.attach(config.prepareToolResult(it)) },
         transformContext = { messages, signal ->
             val transformed = config.transformContext(messages, signal)
             val forced = forceSystemPrompt?.invoke()
@@ -280,6 +290,7 @@ class AgentSession(
             agent.replaceMessages(history())
             throw failure
         } finally {
+            nested.clear()
             retry.value = 0
         }
     }

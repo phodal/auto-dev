@@ -160,8 +160,10 @@ class JsAgentSession(private val options: dynamic) {
                 agent.sessionConfig().prepareRequest(context, model, level, signal)
             }, transformContext = { messages, signal ->
                 hideToolDeclarations(config.transformContext(messages, signal), tools.hidden)
+            }, prepareToolResult = { message ->
+                calls.withNestedCalls(config.prepareToolResult(message))
             }, finalizeMessage = { original ->
-                val message = calls.withNestedCalls(config.finalizeMessage(original))
+                val message = config.finalizeMessage(original)
                 val raw = agent.values.event(AgentEvent.MessageEnd(message))
                 val replacement = resolve(_emitExtensionEvent(raw))
                 if (replacement?.role == null) message else {

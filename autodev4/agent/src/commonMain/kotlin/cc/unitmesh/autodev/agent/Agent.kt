@@ -224,6 +224,18 @@ class Agent(
         }
     }
 
+    /** Forward child progress to the same observers without creating a second transcript turn. */
+    suspend fun publishNestedToolEvent(parentToolCallId: String, event: AgentEvent) {
+        val activeSignal = checkNotNull(signal) { "There is no active run" }
+        val nested = when (event) {
+            is AgentEvent.ToolStart -> event.copy(parentToolCallId = parentToolCallId)
+            is AgentEvent.ToolUpdate -> event.copy(parentToolCallId = parentToolCallId)
+            is AgentEvent.ToolEnd -> event.copy(parentToolCallId = parentToolCallId)
+            else -> error("Expected a tool event")
+        }
+        eventLock.withLock { notifyListeners(nested, activeSignal) }
+    }
+
     // Persistence must succeed before any observer can see a completed message.
     private suspend fun publish(event: AgentEvent, signal: AbortSignal) = eventLock.withLock {
         if (event is AgentEvent.MessageEnd) {
@@ -248,6 +260,10 @@ class Agent(
                 else -> state
             }
         }
+        notifyListeners(event, signal)
+    }
+
+    private suspend fun notifyListeners(event: AgentEvent, signal: AbortSignal) {
         // Like a live ordered set, skip unsubscribed listeners and visit additions during delivery.
         var delivered: MutableSet<Subscription>? = null
         while (true) {

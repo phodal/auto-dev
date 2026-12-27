@@ -43,7 +43,8 @@ data class ToolInput(
     val assistant: Message,
     val call: ToolCall,
     val arguments: JsonObject,
-    val signal: AbortSignal
+    val signal: AbortSignal,
+    val parentToolCallId: String? = null
 )
 
 data class BeforeTool(
@@ -82,6 +83,8 @@ data class ToolHooks(
     val missing: (ToolCall) -> String? = { null },
     // Foreign-language hooks may edit the returned object in place before returning overrides.
     internal val snapshotResult: (ToolResult) -> ToolResult = { it },
+    // Session-specific capabilities live only inside the actual tool body.
+    val aroundExecution: suspend (ToolInput, suspend () -> ToolResult) -> ToolResult = { _, run -> run() },
 )
 
 data class Turn(
@@ -115,6 +118,7 @@ data class LoopConfig(
     val followUp: suspend () -> List<Message> = { emptyList() },
     // An injected Pi stream can settle a pre-cancelled request from an already buffered response.
     internal val forwardInitialAbort: Boolean = false,
+    val prepareToolResult: (Message) -> Message = { it },
     val finalizeMessage: suspend (Message) -> Message = { it }
 ) {
     override fun toString() = "LoopConfig(model=$model, thinkingLevel=$thinkingLevel, toolExecution=$toolExecution)"
@@ -126,9 +130,12 @@ sealed interface AgentEvent {
     data class MessageStart(val message: Message) : AgentEvent
     data class MessageUpdate(val frame: AssistantFrame) : AgentEvent
     data class MessageEnd(val message: Message) : AgentEvent
-    data class ToolStart(val call: ToolCall) : AgentEvent
-    data class ToolUpdate(val call: ToolCall, val partial: ToolResult) : AgentEvent
-    data class ToolEnd(val outcome: ToolOutcome) : AgentEvent
+    sealed interface ToolEvent : AgentEvent { val parentToolCallId: String? }
+    data class ToolStart(val call: ToolCall, override val parentToolCallId: String? = null) : ToolEvent
+    data class ToolUpdate(
+        val call: ToolCall, val partial: ToolResult, override val parentToolCallId: String? = null
+    ) : ToolEvent
+    data class ToolEnd(val outcome: ToolOutcome, override val parentToolCallId: String? = null) : ToolEvent
     data class TurnEnd(val message: Message, val toolResults: List<Message>) : AgentEvent
     data class AgentEnd(val messages: List<Message>) : AgentEvent
 }

@@ -104,13 +104,16 @@ private suspend fun execute(
         var accepting = true
         val started = TimeSource.Monotonic.markNow()
         val result = try {
-            ToolOutcome(call, tool.execute(call.id, input.arguments, input.signal) { partial ->
+            val send: ToolUpdate = { partial ->
                 lock.withLock {
                     if (!accepting || !isActive) return@withLock
                     // An inline throw belongs to execute(). A suspended delivery settles separately.
                     val delivery = async(start = CoroutineStart.UNDISPATCHED) { update(partial) }
                     if (delivery.isCompleted) delivery.await() else pending += delivery
                 }
+            }
+            ToolOutcome(call, hooks.aroundExecution(input) {
+                tool.execute(call.id, input.arguments, input.signal, send)
             })
         } catch (e: Exception) {
             failed(call, e.userMessage()).copy(refused = e is ToolExecutionRefused)
@@ -182,7 +185,7 @@ internal suspend fun executeBatch(
     }
     val messages = mutableListOf<Message>()
     suspend fun record(outcome: ToolOutcome) {
-        val message = outcome.message()
+        val message = config.prepareToolResult(outcome.message())
         emit(AgentEvent.MessageStart(message))
         val final = config.finalizeMessage(message)
         emit(AgentEvent.MessageEnd(final))

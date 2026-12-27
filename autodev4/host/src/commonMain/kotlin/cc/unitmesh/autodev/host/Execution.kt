@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.host
 import cc.unitmesh.autodev.agent.AgentTool
 import cc.unitmesh.autodev.agent.ToolExecutionRefused
 import cc.unitmesh.autodev.agent.ToolResult
+import cc.unitmesh.autodev.coding.nested.withoutNestedToolScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -112,7 +113,7 @@ internal fun Registration.bind(
     val attempt = currentAttempt()
     val operation = Operation(binding, OperationKey(binding.sessionId, attempt, id), tool.name, version, effect, args)
     val permission = try {
-        signal.awaitCallback { authorizer.authorize(operation) }
+        withoutNestedToolScope { signal.awaitCallback { authorizer.authorize(operation) } }
     } catch (failure: ToolExecutionRefused) {
         throw failure
     } catch (failure: Exception) {
@@ -127,7 +128,7 @@ internal fun Registration.bind(
     if (signal.aborted || currentAttempt() != attempt) throw ToolExecutionRefused("Operation aborted")
     if (effect == Effect.READ) return@AgentTool tool.execute(id, args, signal, update)
 
-    when (val previous = withContext(NonCancellable) { receipts.claim(operation) }) {
+    when (val previous = withContext(NonCancellable) { withoutNestedToolScope { receipts.claim(operation) } }) {
         Receipt.Conflict -> throw ToolExecutionRefused("Operation id was already used with different arguments or execution scope")
         Receipt.Unknown -> throw ToolExecutionRefused("Operation outcome unknown. Reconcile the previous invocation before retrying.")
         is Receipt.Completed -> previous.result
@@ -139,7 +140,7 @@ internal fun Registration.bind(
                 // Execute has not started, so dropping this intent cannot hide a side effect.
                 withContext(NonCancellable) {
                     try {
-                        receipts.release(operation)
+                        withoutNestedToolScope { receipts.release(operation) }
                     } catch (_: Exception) {
                         // Keep the unknown intent so a retry cannot run.
                     }
@@ -149,7 +150,7 @@ internal fun Registration.bind(
             // A transport exception or lost process must leave an unknown receipt, never an implicit retry.
             try {
                 val result = tool.execute(id, args, signal, update)
-                withContext(NonCancellable) { receipts.complete(operation, result) }
+                withContext(NonCancellable) { withoutNestedToolScope { receipts.complete(operation, result) } }
                 result
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
