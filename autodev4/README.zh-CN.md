@@ -1,4 +1,4 @@
-# AutoDev 3
+# AutoDev 4
 
 这是在 AutoDev 仓库中独立构建的 Kotlin Multiplatform 编码智能体。运行循环、会话树、工具和模型协议按 [Pi 1.12.0](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008) 的行为重新实现。JVM CLI 可以直接对本地项目工作，也可以作为 [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) 进程运行。旧版各端的启动命令、工程和用户目录保持原样。
 
@@ -13,7 +13,7 @@
 从仓库根目录进入独立工程。使用 JDK 21 和目录内的 Gradle Wrapper，JVM 入口无需 Android SDK、Node、Xcode 或任何 IDE。
 
 ```sh
-cd autodev3
+cd autodev4
 ./gradlew --configuration-cache --max-workers=2 :cli:installDist
 export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
 "$AUTODEV3_BIN" --help
@@ -45,7 +45,7 @@ CLI 和 ACP 要求服务使用 HTTPS，本机回环地址也允许 HTTP。API �
 
 ### 使用 DeepSeek
 
-仓库根目录的 [配置模板](../.env.example)使用 [DeepSeek 的 OpenAI 兼容接口](https://api-docs.deepseek.com/)。首次使用时在本机复制到同目录的 `.env`，填写 `DEEPSEEK_API_KEY`，按账户可用模型调整 `AUTODEV3_MODEL`。以下命令从 `autodev3/` 运行，会向配置的服务发送请求。
+仓库根目录的 [配置模板](../.env.example)使用 [DeepSeek 的 OpenAI 兼容接口](https://api-docs.deepseek.com/)。首次使用时在本机复制到同目录的 `.env`，填写 `DEEPSEEK_API_KEY`，按账户可用模型调整 `AUTODEV3_MODEL`。以下命令从 `autodev4/` 运行，会向配置的服务发送请求。
 
 ```sh
 "$AUTODEV3_BIN" --env-file ../.env --workspace "$repo" -- '读取 README 并列出验证命令'
@@ -64,7 +64,7 @@ CLI 和 ACP 只会读取显式指定的配置文件。传入 `--env-file` 时，
 
 ## 嵌入 Node 宿主
 
-使用 [固定的 Node 版本](.node-version)。下面的命令仍从 `autodev3/` 执行，沿用前面的环境。基础 SDK 默认只注册调用方提供的工具。示例使用内存会话，由宿主明确选择读取能力。
+使用 [固定的 Node 版本](.node-version)。下面的命令仍从 `autodev4/` 执行，沿用前面的环境。基础 SDK 默认只注册调用方提供的工具。示例使用内存会话，由宿主明确选择读取能力。
 
 ```sh
 ./gradlew --max-workers=2 jsNodeDevelopmentLibraryDistribution
@@ -107,7 +107,7 @@ node conformance/run.mjs --no-build
 
 第一个命令适合日常 JVM 开发。第二个命令在 Apple Silicon 上验证全部目标，需要 Android SDK 37、Xcode 与 iOS Simulator、Chrome 和 Node 工具链。`:host:installCli` 保留早期安装路径，发行物来自 `:cli`。使用模块级任务清理，例如 `./gradlew :ai:clean`。多个 Agent 同时构建要分开工作目录，避免争写 JS 和 Wasm 输出。
 
-最后两个命令分别运行独立客户端测试、Pi 原版与 Kotlin/JS 的差分测试。首次对照需要 Git、npm、`fd`、`rg` 和可访问依赖源的网络。详情见[复现方法](CONFORMANCE.md)。只验证 AutoDev 3，无需启动旧版 Gradle 工程。
+最后两个命令分别运行独立客户端测试、Pi 原版与 Kotlin/JS 的差分测试。首次对照需要 Git、npm、`fd`、`rg` 和可访问依赖源的网络。详情见[复现方法](CONFORMANCE.md)。只验证 AutoDev 4，无需启动旧版 Gradle 工程。
 
 ## 版本选择
 

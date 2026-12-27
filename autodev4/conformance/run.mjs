@@ -11,7 +11,7 @@ import { suites, supplementary } from "./suites.mjs";
 
 const flags = new Set(process.argv.slice(2));
 for (const flag of flags) assert(["--offline", "--no-build", "--prepare"].includes(flag), "Unknown option " + flag);
-const library = path.join(root, "autodev3");
+const library = path.join(root, "autodev4");
 const bridge = name => path.join(library, "conformance", name);
 const text = file => readFileSync(file, "utf8");
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -164,7 +164,7 @@ function run(name, suite, upstream) {
     const compiled = "autodev3-" + suite.package + ".mjs";
     assert(events.some(event => event.kotlin === compiled), "No compiled library loaded for " + compiled);
     for (const file of suite.children ?? []) {
-      assert(events.some(event => event.id?.endsWith("/" + file) && event.url?.includes("/autodev3/")),
+      assert(events.some(event => event.id?.endsWith("/" + file) && event.url?.includes("/autodev4/")),
         "Child process missed Kotlin implementation for " + file);
     }
   }

@@ -338,7 +338,7 @@ class JavaModelRoutingTest {
     private fun exampleSource(relative: String): Path {
         val path = Path.of("examples/plugins").resolve(relative)
         val starts = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
-        return starts.map { it.resolve(path) }.plus(starts.map { it.resolve("autodev3").resolve(path) })
+        return starts.map { it.resolve(path) }.plus(starts.map { it.resolve("autodev4").resolve(path) })
             .first { Files.isRegularFile(it) }
     }
 }

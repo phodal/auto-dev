@@ -1,8 +1,8 @@
-# AutoDev 3 运行时架构
+# AutoDev 4 运行时架构
 
 ## 决策
 
-以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev3/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。五个 KMP 模块与一个 JVM 可执行模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
+以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev4/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。五个 KMP 模块与一个 JVM 可执行模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
 
 对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](NOTICE.md)。
 
@@ -53,7 +53,7 @@ flowchart TD
 
 ### 独立宿主与编辑器
 
-AutoDev 3 在没有 IDEA 的机器上也应完成同一任务。JVM 通过 ACP stdio 提供独立入口，协议类型只在 JVM 适配层出现。编辑器提供提示、展示结果、请求取消和回应单次授权。Host 固定磁盘工作区和执行策略，拒绝切换目录或转交 MCP 服务。IDEA MCP、PSI、Jewel 和 IntelliJ SDK 均不进入构建图。具体取舍见[编辑器解耦设计](IDE-INDEPENDENCE.md)。
+AutoDev 4 在没有 IDEA 的机器上也应完成同一任务。JVM 通过 ACP stdio 提供独立入口，协议类型只在 JVM 适配层出现。编辑器提供提示、展示结果、请求取消和回应单次授权。Host 固定磁盘工作区和执行策略，拒绝切换目录或转交 MCP 服务。IDEA MCP、PSI、Jewel 和 IntelliJ SDK 均不进入构建图。具体取舍见[编辑器解耦设计](IDE-INDEPENDENCE.md)。
 
 ### 运行中如何更换会话和插件
 

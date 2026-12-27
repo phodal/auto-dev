@@ -4,7 +4,7 @@
 
 ## 核心源码对应关系
 
-| [Pi agent/src](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008/packages/agent/src) | AutoDev 3 | 约定 |
+| [Pi agent/src](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008/packages/agent/src) | AutoDev 4 | 约定 |
 |---|---|---|
 | `index.ts` | [index.mjs](agent/js/index.mjs)、[facade.mjs](agent/js/facade.mjs) | 将 Kotlin/JS 导出组合成 Pi 命名的函数和 `Agent` 类 |
 | `agent.ts` | [Agent.kt](agent/src/commonMain/kotlin/cc/unitmesh/autodev/agent/Agent.kt)、[JsAgent.kt](agent/src/jsMain/kotlin/cc/unitmesh/autodev/agent/JsAgent.kt) | 共享层用快照和 `resume`，JS 兼容可变属性、`continue` 和 `prompt` 的返回约定 |
@@ -27,7 +27,7 @@
 
 ### 如何复现
 
-从 `autodev3/` 目录运行。使用[工程指定的 Node 版本](.node-version)、JDK 21、Git、npm、fd 和 rg。首次需要网络准备固定提交和依赖，无需模型密钥。
+从 `autodev4/` 目录运行。使用[工程指定的 Node 版本](.node-version)、JDK 21、Git、npm、fd 和 rg。首次需要网络准备固定提交和依赖，无需模型密钥。
 
 ```sh
 ./gradlew --max-workers=4 build jsNodeDevelopmentLibraryDistribution :host:installCli

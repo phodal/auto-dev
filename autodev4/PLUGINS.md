@@ -4,7 +4,7 @@ KMP `ExecutionHost` 加载进程内可信插件。`PluginGrant` 在创建时固�
 
 另一条入口是 JS 会话的 `resourceLoader`。它接入 Pi 风格扩展，提示词 `/命令` 会立刻调度，并暴露会话上下文。宿主只打开显式工厂、路径或 JAR。SDK 只打开显式工厂或路径。两条入口都不扫描工作区。
 
-以下命令均在 `cd autodev3` 之后执行。CLI 发行物在 `cli/build/install/autodev3`。JS 宿主入口在 [`host/js/index.mjs`](host/js/index.mjs)。SDK 加载器在 [`coding-agent/js/extensions.mjs`](coding-agent/js/extensions.mjs)。
+以下命令均在 `cd autodev4` 之后执行。CLI 发行物在 `cli/build/install/autodev3`。JS 宿主入口在 [`host/js/index.mjs`](host/js/index.mjs)。SDK 加载器在 [`coding-agent/js/extensions.mjs`](coding-agent/js/extensions.mjs)。
 
 ## 两套入口
 
@@ -172,7 +172,7 @@ JS
 
 ## 与 Pi 的能力和差异
 
-| 主题 | Pi | AutoDev 3 宿主插件 | SDK resourceLoader |
+| 主题 | Pi | AutoDev 4 宿主插件 | SDK resourceLoader |
 |---|---|---|---|
 | 发现 | 扫描项目与全局 `extensions/`，并用 jiti 加载 `.ts` | 只打开宿主给出的工厂、ESM 路径或 JAR | 只打开显式 factories 或 paths |
 | 命令 | `registerCommand` 后由 `/name` 调度，重名加序号 | 独立 `commands` 授权，只由宿主调用，重名失败 | 与 Pi 相同，由 `/name` 调度 |

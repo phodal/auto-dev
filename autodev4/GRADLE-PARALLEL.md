@@ -1,4 +1,4 @@
-# AutoDev 3 Gradle 并行提速评估
+# AutoDev 4 Gradle 并行提速评估
 
 基线为 `6ebe181af` 的独立 `autodev3` 构建，Gradle 9.8.1、Kotlin 2.5.0、AGP 9.4.1、Node 26.15.1。结论适用于这组版本和任务图。
 
@@ -11,7 +11,7 @@
 
 ## 实测方法和 JVM/CLI 结果
 
-在 Apple Silicon macOS 27.3、16 逻辑核、64 GiB 内存、Xcode 27.3 上，从提交用 `git archive` 提取到 `build/pi-logs/gradle-parallel-study/autodev3`。使用该副本的 wrapper、指定的 Homebrew JDK 21 和 Android SDK。按顺序运行，Gradle 限 2 workers，保留仓库的 Gradle JVM 和 Kotlin daemon 各 4 GiB 堆上限。使用预热的用户级依赖和工具缓存，`/usr/bin/time -p` 记录墙钟秒数。机器同时有主线开发活动，未独占 CPU、I/O 或 daemon，样本量也较小。以下数字是量级和方向，不能外推到冷 CI 或更多 workers。
+在 Apple Silicon macOS 27.3、16 逻辑核、64 GiB 内存、Xcode 27.3 上，从提交用 `git archive` 提取到 `build/pi-logs/gradle-parallel-study/autodev4`。使用该副本的 wrapper、指定的 Homebrew JDK 21 和 Android SDK。按顺序运行，Gradle 限 2 workers，保留仓库的 Gradle JVM 和 Kotlin daemon 各 4 GiB 堆上限。使用预热的用户级依赖和工具缓存，`/usr/bin/time -p` 记录墙钟秒数。机器同时有主线开发活动，未独占 CPU、I/O 或 daemon，样本量也较小。以下数字是量级和方向，不能外推到冷 CI 或更多 workers。
 
 | JVM/CLI 条件 | 墙钟时间 | 证据 |
 |---|---:|---|
@@ -25,7 +25,7 @@
 强制执行顺序为串行、并行、配置缓存首次、并行、串行、配置缓存复用，统一使用下列入口并附加 `--no-build-cache --rerun-tasks`。前两组暖输出对照使用 `:cli:installDist`，未经过宿主兼容安装任务。JVM XML 共 188 个测试，零失败、错误或跳过。该提交的 `:cli:test` 为 `NO-SOURCE`。通过宿主安装目录运行 `autodev3 --help`，返回正常用法。
 
 ```sh
-cd autodev3
+cd autodev4
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 ./gradlew --max-workers=2 --configuration-cache \
@@ -85,12 +85,12 @@ Native 的编译及链接包含 JVM 堆以外的消耗。Web 侧还有 Kotlin �
 
 ## 多 Agent 和可复用缓存
 
-从仓库根目录运行 [autodev3-agent-check.sh](../docs/test-scripts/autodev3-agent-check.sh)。脚本需要 Git、Python 3 和本机已缓存的 Gradle 工具链。每次用独立临时目录复制当前源码，包含工作区里尚未提交的代码，跳过符号链接、构建输出、`.env` 和依赖目录。脚本保留副本供检查，改动需人工审阅合入。源码快照只用于隔离构建输出，不能限制进程访问其它文件。
+从仓库根目录运行 [autodev4-agent-check.sh](../docs/test-scripts/autodev4-agent-check.sh)。脚本需要 Git、Python 3 和本机已缓存的 Gradle 工具链。每次用独立临时目录复制当前源码，包含工作区里尚未提交的代码，跳过符号链接、构建输出、`.env` 和依赖目录。脚本保留副本供检查，改动需人工审阅合入。源码快照只用于隔离构建输出，不能限制进程访问其它文件。
 
 ```sh
-docs/test-scripts/autodev3-agent-check.sh
-docs/test-scripts/autodev3-agent-check.sh :host:jsNodeTest :host:wasmJsNodeTest
-work=$(docs/test-scripts/autodev3-agent-check.sh --snapshot-only)
+docs/test-scripts/autodev4-agent-check.sh
+docs/test-scripts/autodev4-agent-check.sh :host:jsNodeTest :host:wasmJsNodeTest
+work=$(docs/test-scripts/autodev4-agent-check.sh --snapshot-only)
 ```
 
 第二份同提交归档拥有全新的项目目录。第一份以 `--build-cache --rerun-tasks` 执行 31 个 JVM/CLI 任务后，第二份使用共享 Gradle 用户缓存，在 2.32 s 完成相同入口，**16 个任务 FROM-CACHE，15 个实际执行**。命中覆盖 5 个模块的 JVM 主/测试编译、5 个 JVM 测试任务和 CLI 编译。CLI 安装、归档与部分装配仍执行。公共任务缓存预先已有内容，因此证据是跨绝对路径可恢复，无法归因每个条目都由该次 seed 新写入。两份副本随后各以 1 worker 同时发起有暖输出的相同入口，均成功，分别 0.79 s 和 1.99 s。这个并发探针验证目录隔离下可同时调用，吞吐和重负载扩展仍需验证。
@@ -141,5 +141,5 @@ done
 study=build/pi-logs/gradle-parallel-study
 mkdir -p "$study"
 git archive 6ebe181af autodev3 | tar -xf - -C "$study"
-cd "$study/autodev3"
+cd "$study/autodev4"
 ```

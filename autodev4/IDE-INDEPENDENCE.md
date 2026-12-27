@@ -1,4 +1,4 @@
-# AutoDev 3 的独立运行时与 ACP 客户端
+# AutoDev 4 的独立运行时与 ACP 客户端
 
 2026-12-27 · 补充 [运行时架构](ARCHITECTURE.md)
 
@@ -56,7 +56,7 @@ CLI / Desktop / Web / Mobile ────────┤
 {
   "agent_servers": {
     "AutoDev": {
-      "command": "/absolute/path/to/auto-dev/autodev3/cli/build/install/autodev3/bin/autodev3",
+      "command": "/absolute/path/to/auto-dev/autodev4/cli/build/install/autodev3/bin/autodev3",
       "args": ["acp", "--workspace", "/absolute/path/to/repo"],
       "use_idea_mcp": false,
       "use_custom_mcp": false
