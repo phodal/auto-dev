@@ -106,7 +106,7 @@ internal suspend fun Arguments.openAgent(
         workspace, home, bound?.model ?: stamped, sessionId = sessionId, effects = effects, modelOptions = options,
         loadProjectResources = resources, loadProjectContext = projectContext,
         authorizer = authorizer, createIfMissing = create,
-        retryPolicy = RetryPolicy(), pluginGrants = plugins?.grants.orEmpty(),
+        retryPolicy = RetryPolicy(), pluginGrants = plugins?.grants.orEmpty(), storage = storage,
         modelTargets = bound?.targets.orEmpty(), thinkingLevel = bound?.thinkingLevel ?: "off",
         automaticCompaction = resolved.settings(),
     )

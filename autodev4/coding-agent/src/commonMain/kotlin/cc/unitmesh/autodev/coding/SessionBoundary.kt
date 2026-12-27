@@ -28,7 +28,23 @@ class SessionHooks(
 )
 
 /** Journal drafts must be validated together against this branch before the first entry is committed. */
-private fun SessionManager.applyDrafts(drafts: List<JsonObject>): List<JsonObject> = drafts.map { draft ->
+fun SessionManager.applyDrafts(drafts: List<JsonObject>): List<JsonObject> {
+    if (!supportsBatchCommit) return appendDrafts(drafts)
+    val planned = planDrafts(drafts)
+    commitJournal(planned, planned.lastOrNull()?.entryId ?: leafId)
+    publishCommitted(planned)
+    return planned
+}
+
+private fun SessionManager.planDrafts(drafts: List<JsonObject>): List<JsonObject> {
+    val copy = SessionManager.inMemory(cwd, sessionId, listOf(header) + getEntries())
+    if (leafId == null) copy.resetLeaf() else copy.branch(checkNotNull(leafId))
+    val before = copy.entryCount
+    copy.appendDrafts(drafts)
+    return copy.getEntries().drop(before)
+}
+
+private fun SessionManager.appendDrafts(drafts: List<JsonObject>): List<JsonObject> = drafts.map { draft ->
     fun text(key: String) = requireNotNull(draft.string(key)) { "Missing $key" }
     val id = when (draft.type) {
         "custom" -> appendCustomEntry(text("customType"), draft["data"])

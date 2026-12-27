@@ -2,7 +2,7 @@
 
 ## 决策
 
-以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev4/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。五个 KMP 模块与一个 JVM 可执行模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
+以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev4/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。KMP 模块与 JVM 模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
 
 对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](NOTICE.md)。
 
@@ -38,7 +38,9 @@ flowchart TD
 | `ai` | 模型描述、内容块、工具声明、上下文、流式响应和结束原因 | 系统消息重放得到有效提示和工具列表。模型输入从 transcript 派生，私有元数据只在必要的边界投影 |
 | `agent` | 无状态循环、工具批次、钩子和有状态 Agent | Agent 持有队列和正在运行的状态。工具执行只认结构化 toolCall，任意文本均不触发工具或结束任务 |
 | `coding-agent` | AgentSession、会话树、压缩、项目资源、内置工具、扩展 | 工作区和进程操作通过可替换端口执行。按父节点恢复分支，不从历史重新执行写入 |
-| `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对 |
+| `durable` | 单写者租约、fencing token 和原子提交接口 | 过期或被接管的 writer 不能提交。一次提交中的日志、分支选择和回执要么全部可见，要么全部不可见 |
+| `storage-sqlite` | JVM SQLite 实现的 DurableStore | 使用 WAL 与 `BEGIN IMMEDIATE`。驱动不进入 commonMain 或其他平台 |
+| `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对。默认仍使用 `SessionDirectory` 文件后端 |
 | `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
 

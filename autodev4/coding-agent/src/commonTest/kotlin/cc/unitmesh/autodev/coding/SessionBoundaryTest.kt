@@ -78,6 +78,26 @@ class SessionBoundaryTest {
         assertEquals(2, manager.entryCount)
     }
 
+    @Test fun batchJournalCommitPublishesDraftsOnlyAfterTheHostWriteSucceeds() {
+        val persisted = mutableListOf<JsonObject>()
+        val journaled = SessionManager.inMemory()
+        journaled.attachJournal(select = {}, write = { error("drafts must use the batch commit") }) { entries, leaf ->
+            persisted += entries
+            assertEquals(entries.last()["id"], JsonPrimitive(leaf))
+        }
+        val committed = journaled.applyDrafts(listOf(marker("one"), marker("two")))
+        assertEquals(2, committed.size)
+        assertEquals(committed, persisted)
+        assertEquals(2, journaled.entryCount)
+        val failing = SessionManager.inMemory()
+        failing.attachJournal(select = {}, write = { error("drafts must use the batch commit") }) { _, _ ->
+            error("disk failed")
+        }
+        assertFails { failing.applyDrafts(listOf(marker("lost"))) }
+        assertEquals(0, failing.entryCount)
+        assertEquals(0, failing.getEntries().size)
+    }
+
     @Test fun abortKeepsSubmittedDraftsButSuppressesTheNextProviderCall() = runTest {
         val entered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()

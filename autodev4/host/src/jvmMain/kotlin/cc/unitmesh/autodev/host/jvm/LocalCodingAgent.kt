@@ -73,9 +73,19 @@ fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
     }
 }
 
+enum class SessionStorage { FILES, SQLITE }
+
+private class OpenedSession(
+    val manager: cc.unitmesh.autodev.coding.session.SessionManager,
+    val receipts: ReceiptStore,
+    private val closeSession: () -> Unit,
+) : AutoCloseable {
+    override fun close() = closeSession()
+}
+
 class LocalCodingAgent private constructor(
     val runtime: ExecutionHost,
-    private val directory: SessionDirectory,
+    private val directory: OpenedSession,
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
@@ -123,6 +133,7 @@ class LocalCodingAgent private constructor(
             thinkingLevel: String = "off",
             automaticCompaction: CompactionSettings? = null,
             loadProjectContext: Boolean = false,
+            storage: SessionStorage = SessionStorage.FILES,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -135,7 +146,17 @@ class LocalCodingAgent private constructor(
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
-            val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
+            val directory = when (storage) {
+                SessionStorage.FILES -> SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
+                    OpenedSession(opened.manager, opened.receipts, opened::close)
+                }
+                SessionStorage.SQLITE -> openSqliteSession(sessionHome, binding, createIfMissing).let { (store, opened) ->
+                    OpenedSession(opened.manager, opened.receipts) {
+                        opened.close()
+                        store.close()
+                    }
+                }
+            }
             try {
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,

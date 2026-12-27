@@ -5,6 +5,7 @@ coroutines = "1.11.0"
 serialization = "1.13.0"
 acp = "0.37.0"
 slf4j = "2.0.20"
+sqlite = "3.55.0.0"
 
 [plugins]
 multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
@@ -18,3 +19,4 @@ serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-jso
 acp-sdk = { module = "com.agentclientprotocol:acp", version.ref = "acp" }
 acp-model = { module = "com.agentclientprotocol:acp-model", version.ref = "acp" }
 slf4j-nop = { module = "org.slf4j:slf4j-nop", version.ref = "slf4j" }
+sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqlite" }

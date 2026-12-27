@@ -45,6 +45,7 @@ export AUTODEV3_API_KEY=...   # if the endpoint requires a key
 | `--workspace PATH` | Project directory. Defaults to the current directory |
 | `--state-dir PATH` | Session journals and receipts. Defaults to `~/.autodev3/sessions` |
 | `--session ID` | Create or reopen a named session |
+| `--store files` or `--store sqlite` | Session storage. Defaults to `files` (`SessionDirectory`). `sqlite` uses the atomic SQLite backend |
 | `--allow-write` | Enable `edit` and `write` inside the workspace |
 | `--allow-shell` | Enable local Bash with the current user's OS permissions |
 | `--no-resources` | Skip project skills and prompt templates |
@@ -104,6 +105,8 @@ Older `mpp-*` entry points remain in the repository so existing products keep wo
 | `ai` | Model descriptors, content blocks, tool declarations, transcripts, streaming, stop reasons |
 | `agent` | Stateless loop, tool batches, hooks, and the stateful Agent |
 | `coding-agent` | AgentSession, session tree, compaction, project resources, built-in tools |
+| `durable` | Single-writer leases, fencing tokens, and atomic DurableStore commits |
+| `storage-sqlite` | JVM SQLite backend for DurableStore, receipts, and leases |
 | `host` | Session ownership, execution location, authorization, receipts, plugin lifecycle |
 | `cli` | JVM executable `autodev3`, including prompt mode and `acp` |
 

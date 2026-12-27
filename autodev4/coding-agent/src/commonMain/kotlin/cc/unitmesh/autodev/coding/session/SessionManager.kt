@@ -28,15 +28,40 @@ class SessionManager private constructor(val cwd: String) {
     private val labels = linkedMapOf<String, JsonObject>()
     internal var beforeAppend: ((JsonObject) -> Unit)? = null
     private var beforeSelect: ((String?) -> Unit)? = null
+    private var beforeCommit: ((List<JsonObject>, String?) -> Unit)? = null
 
     /** A failed append must leave the entry invisible in both the tree and the active branch. */
     fun attachJournal(write: (JsonObject) -> Unit) = attachJournal(null, write)
 
     /** A host may persist an explicit leaf selection without appending a synthetic conversation entry. */
-    fun attachJournal(select: ((String?) -> Unit)?, write: (JsonObject) -> Unit) {
+    fun attachJournal(select: ((String?) -> Unit)?, write: (JsonObject) -> Unit) =
+        attachJournal(select, write, null)
+
+    /**
+     * [commit] persists a validated batch of entries and the resulting leaf in one host transaction.
+     * Boundary drafts use this path so a mid-commit failure cannot leave a partial journal.
+     */
+    fun attachJournal(
+        select: ((String?) -> Unit)?,
+        write: (JsonObject) -> Unit,
+        commit: ((entries: List<JsonObject>, leafId: String?) -> Unit)?,
+    ) {
         check(beforeAppend == null) { "A journal is already attached" }
         beforeSelect = select
         beforeAppend = write
+        beforeCommit = commit
+    }
+
+    internal val supportsBatchCommit: Boolean get() = beforeCommit != null
+
+    /** Persist [entries] and [leafId] without publishing them to the in-memory tree. */
+    internal fun commitJournal(entries: List<JsonObject>, leafId: String?) {
+        checkNotNull(beforeCommit)(entries, leafId)
+    }
+
+    /** Publish entries that a successful [commitJournal] already wrote. */
+    internal fun publishCommitted(entries: List<JsonObject>) {
+        for (entry in entries) record(entry)
     }
 
     lateinit var header: JsonObject
