@@ -15,6 +15,8 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.*
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
@@ -36,6 +38,20 @@ private fun publish(path: Path, value: JsonObject) {
         syncWrite(temp, value.toString())
         // Publish once. ATOMIC_MOVE may replace an existing intent or result.
         Files.createLink(path, temp)
+    } finally {
+        Files.deleteIfExists(temp)
+    }
+}
+
+private fun saveSelection(path: Path, session: String, bytes: Long, id: String?) {
+    val temp = Files.createTempFile(path.parent, ".branch-", ".partial")
+    try {
+        syncWrite(temp, buildJsonObject {
+            put("sessionId", session)
+            put("bytes", bytes)
+            put("leafId", JsonPrimitive(id))
+        }.toString())
+        Files.move(temp, path, ATOMIC_MOVE, REPLACE_EXISTING)
     } finally {
         Files.deleteIfExists(temp)
     }
@@ -184,8 +200,26 @@ class SessionDirectory private constructor(
         manager = SessionManager.inMemory(binding.workspace, binding.sessionId, records)
         if (created) publish(log, manager.header)
         var logSize = Files.size(log)
+        val selection = directory.resolve("selection.json")
+        if (!Files.notExists(selection, NOFOLLOW_LINKS)) {
+            val selected = load(selection)
+            require(selected.requiredText("sessionId") == binding.sessionId) { "Wrong session selection" }
+            val savedSize = selected.getValue("bytes").jsonPrimitive.long
+            require(savedSize in 1..logSize) { "Journal is shorter than the selected revision" }
+            // Every append durably records its own parent. Only a selection after the last append can win.
+            if (savedSize == logSize) {
+                if (selected["leafId"] == JsonNull) manager.resetLeaf()
+                else manager.branch(selected.requiredText("leafId"))
+            }
+        }
         // Prefix records with a newline. Even a valid final record without a trailing newline remains readable.
-        manager.attachJournal { entry ->
+        manager.attachJournal(select = { leaf ->
+            synchronized(channel) {
+                check(channel.isOpen && directory.toRealPath() == directory) { "Session closed or moved" }
+                check(Files.isRegularFile(log, NOFOLLOW_LINKS) && Files.size(log) == logSize) { "Journal changed" }
+                saveSelection(selection, binding.sessionId, logSize, leaf)
+            }
+        }) { entry ->
             synchronized(channel) {
                 check(channel.isOpen && directory.toRealPath() == directory) { "Session closed or moved" }
                 entry.validateEntry(binding.sessionId) { manager.getEntry(it) != null }

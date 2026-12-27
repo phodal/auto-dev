@@ -2,6 +2,9 @@ package cc.unitmesh.autodev.host
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.NavigationOptions
+import cc.unitmesh.autodev.coding.compaction.Summarizer
 import cc.unitmesh.autodev.coding.session.SessionManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
@@ -91,6 +94,7 @@ class ExecutionHostTest {
                 request.signal.awaitAbort()
                 Message.assistant(model, emptyList(), StopReason.ABORTED)
             } else {
+                assertFalse(request.messages.any { it.text == "still pending" || it.text == "deferred" })
                 secondStarted.complete(Unit)
                 accepted.await()
                 answer("second run")
@@ -108,13 +112,18 @@ class ExecutionHostTest {
         assertFailsWith<IllegalArgumentException> { host.sendNow(observed, "unconfirmed", false) }
         assertFalse(host.stop(observed.copy(id = "stale")))
         assertFalse(host.steer(observed.copy(id = "stale"), "wrong run"))
+        assertTrue(host.steer(observed, "still pending"))
+        assertTrue(host.followUp(observed, "deferred"))
         val next = async { host.sendNow(observed, "next", true) }
         exiting.await()
         assertFalse(secondStarted.isCompleted)
         assertFailsWith<IllegalStateException> { host.prompt("overtake") }
         canExit.complete(Unit)
         secondStarted.await()
-        assertTrue(first.await().aborted)
+        val stopped = first.await()
+        assertTrue(stopped.aborted)
+        assertEquals("still pending", stopped.pendingSteering.single().text)
+        assertEquals("deferred", stopped.pendingFollowUps.single().text)
         assertNotEquals(observed, host.attempts.value)
         assertFalse(host.stop(observed))
         assertFalse(host.followUp(observed, "stale follow-up"))
@@ -122,6 +131,34 @@ class ExecutionHostTest {
         assertEquals("second run", next.await().messages.last().text)
         assertNull(host.attempts.value)
         assertEquals(2, requests)
+    }
+
+    @Test fun branchChangesShareAttemptOwnershipAndCannotAcceptPrompts() = runTest {
+        val target = session.appendMessage(Message.user("first").fields)
+        val previous = session.appendMessage(answer("reply").fields)
+        val started = CompletableDeferred<Unit>()
+        val host = ExecutionHost(binding, session, model, ModelStream { _, _ -> fail("No model") },
+            emptyList(), allow, compaction = CompactionPolicy(Summarizer { _, _ ->
+                started.complete(Unit)
+                awaitCancellation()
+            }))
+        val navigation = async { host.navigateTree(target, NavigationOptions(summarize = true)) }
+        started.await()
+        val attempt = assertNotNull(host.attempts.value)
+        assertFalse(host.steer(attempt, "interrupt"))
+        assertFalse(host.followUp(attempt, "queue"))
+        assertFailsWith<IllegalStateException> { host.sendNow(attempt, "replace", true) }
+        assertFailsWith<IllegalStateException> { host.prompt("new turn") }
+        assertFailsWith<IllegalStateException> { host.compact() }
+        assertTrue(host.stop(attempt))
+        assertTrue(navigation.await().aborted)
+        assertEquals(previous, host.leafId)
+        assertEquals("first", host.navigateTree(target).editorText)
+        assertNull(host.leafId)
+        assertTrue(host.state.messages.isEmpty())
+        assertEquals(1, host.tree().size)
+        assertNull(host.attempts.value)
+        host.close()
     }
 
     @Test fun cannotOpenASessionWithADifferentWorkspace() {

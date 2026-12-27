@@ -7,6 +7,9 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.AgentSession
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionEvent
+import cc.unitmesh.autodev.coding.NavigationOptions
+import cc.unitmesh.autodev.coding.NavigationResult
+import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.session.SessionManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -19,7 +22,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.uuid.Uuid
 
 data class Attempt(val sessionId: String, val id: String)
-data class RunResult(val attempt: Attempt, val messages: List<Message>, val aborted: Boolean)
+data class RunResult(
+    val attempt: Attempt, val messages: List<Message>, val aborted: Boolean,
+    val pendingSteering: List<Message> = emptyList(), val pendingFollowUps: List<Message> = emptyList()
+)
 
 /** A host session has a fixed principal, target, model adapter, and set of registered capabilities. */
 class ExecutionHost(
@@ -38,10 +44,12 @@ class ExecutionHost(
     systemSections: ((AgentState) -> JsonObject)? = null,
     retryPolicy: RetryPolicy? = null
 ) {
-    private class Active(sessionId: String) {
+    private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
         val signal = AbortSignal()
         val done = CompletableDeferred<Unit>()
+        var steering = emptyList<Message>()
+        var followUps = emptyList<Message>()
     }
 
     private val control = Mutex()
@@ -74,6 +82,8 @@ class ExecutionHost(
 
     val state: AgentState get() = session.state
     val states get() = session.states
+    val leafId get() = session.manager.leafId
+    fun tree() = session.manager.getTree()
     fun stats() = session.stats()
     fun subscribe(listener: AgentListener) = session.subscribe(listener)
     fun subscribeRetry(listener: suspend (RetryEvent) -> Unit) = session.subscribeRetry(listener)
@@ -93,6 +103,14 @@ class ExecutionHost(
     suspend fun prompt(text: String): RunResult = execute(Active(binding.sessionId), text)
     suspend fun resume(): RunResult = execute(Active(binding.sessionId), null)
 
+    suspend fun navigateTree(entry: String, options: NavigationOptions = NavigationOptions()): NavigationResult =
+        own(Active(binding.sessionId, acceptsMessages = false)) {
+            session.navigateTree(entry, options, signal = it.signal)
+        }
+
+    suspend fun compact(instructions: String? = null): CompactionResult? =
+        own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }
+
     suspend fun stop(expected: Attempt): Boolean = control.withLock {
         val run = active ?: return@withLock false
         if (run.attempt != expected) return@withLock false
@@ -106,7 +124,7 @@ class ExecutionHost(
 
     private suspend fun enqueue(expected: Attempt, text: String, steer: Boolean): Boolean = control.withLock {
         val run = active ?: return@withLock false
-        if (expected != run.attempt || run.signal.aborted) return@withLock false
+        if (!run.acceptsMessages || expected != run.attempt || run.signal.aborted) return@withLock false
         if (steer) session.steer(Message.user(text)) else session.followUp(Message.user(text))
         true
     }
@@ -117,6 +135,7 @@ class ExecutionHost(
         val next = Active(binding.sessionId)
         val before = control.withLock {
             val current = checkNotNull(active) { "The observed attempt has already finished" }
+            check(current.acceptsMessages) { "Wait for session maintenance to finish" }
             check(current.attempt == expected && replacement == null) { "Attempt changed" }
             replacement = next
             current.signal.abort()
@@ -133,6 +152,13 @@ class ExecutionHost(
     }
 
     private suspend fun execute(run: Active, text: String?): RunResult {
+        val messages = own(run) {
+            if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
+        }
+        return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
+    }
+
+    private suspend fun <T> own(run: Active, block: suspend (Active) -> T): T {
         control.withLock {
             check(!closed) { "Session is closed" }
             check(active == null && (replacement == null || replacement === run)) { "A prompt is already active" }
@@ -141,11 +167,16 @@ class ExecutionHost(
             observed.value = run.attempt
         }
         try {
-            val messages = if (text == null) session.resume(run.signal) else session.prompt(text, run.signal)
-            return RunResult(run.attempt, messages, run.signal.aborted)
+            return block(run)
         } finally {
             withContext(NonCancellable) {
                 control.withLock {
+                    // Never deliver accepted input to a different attempt after a stop or explicit end.
+                    if (run.acceptsMessages) {
+                        run.steering = session.steeringMessages()
+                        run.followUps = session.followUpMessages()
+                        session.clearAllQueues()
+                    }
                     active = null
                     observed.value = null
                     run.done.complete(Unit)

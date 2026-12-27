@@ -51,6 +51,34 @@ class SessionDirectoryTest {
         SessionDirectory.open(home, binding).use { assertEquals(entries.size + 1, it.manager.entryCount) }
     }
 
+    @Test fun explicitSelectionSurvivesRestartUntilANewerRecordIsWritten() = fixture { home, binding ->
+        val log = home.resolve(binding.sessionId).resolve("session.jsonl")
+        val selected = SessionDirectory.open(home, binding).use { directory ->
+            val first = directory.manager.appendMessage(Message.user("first").fields)
+            directory.manager.appendMessage(Message.user("old tip").fields)
+            val text = Files.readString(log)
+            directory.manager.branch(first)
+            assertEquals(text, Files.readString(log))
+            first
+        }
+        val fresh = SessionDirectory.open(home, binding).use { directory ->
+            assertEquals(selected, directory.manager.leafId)
+            directory.manager.appendMessage(Message.user("new tip").fields)
+        }
+        SessionDirectory.open(home, binding).use { directory ->
+            assertEquals(fresh, directory.manager.leafId)
+            assertEquals(2, directory.manager.getChildren(selected).size)
+            directory.manager.resetLeaf()
+        }
+        val closed = SessionDirectory.open(home, binding).use { directory ->
+            assertNull(directory.manager.leafId)
+            assertTrue(directory.manager.buildSessionContext().messages.isEmpty())
+            directory.manager
+        }
+        assertFailsWith<IllegalStateException> { closed.branch(fresh) }
+        assertNull(closed.leafId)
+    }
+
     @Test fun rejectsCorruptionWithoutChangingHistoryOrKeepingTheLock() = fixture { home, binding ->
         val dir = home.resolve(binding.sessionId)
         val log = dir.resolve("session.jsonl")

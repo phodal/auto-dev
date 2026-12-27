@@ -27,10 +27,15 @@ class SessionManager private constructor(val cwd: String) {
     private val index = mutableMapOf<String, JsonObject>()
     private val labels = linkedMapOf<String, JsonObject>()
     internal var beforeAppend: ((JsonObject) -> Unit)? = null
+    private var beforeSelect: ((String?) -> Unit)? = null
 
     /** A failed append must leave the entry invisible in both the tree and the active branch. */
-    fun attachJournal(write: (JsonObject) -> Unit) {
+    fun attachJournal(write: (JsonObject) -> Unit) = attachJournal(null, write)
+
+    /** A host may persist an explicit leaf selection without appending a synthetic conversation entry. */
+    fun attachJournal(select: ((String?) -> Unit)?, write: (JsonObject) -> Unit) {
         check(beforeAppend == null) { "A journal is already attached" }
+        beforeSelect = select
         beforeAppend = write
     }
 
@@ -217,10 +222,12 @@ class SessionManager private constructor(val cwd: String) {
 
     fun branch(branchFromId: String) {
         requireEntry(branchFromId)
+        if (leafId != branchFromId) beforeSelect?.invoke(branchFromId)
         leafId = branchFromId
     }
 
     fun resetLeaf() {
+        if (leafId != null) beforeSelect?.invoke(null)
         leafId = null
     }
 
