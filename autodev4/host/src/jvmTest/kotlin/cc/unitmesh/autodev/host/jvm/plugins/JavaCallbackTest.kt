@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.host.jvm.plugins
 
+import cc.unitmesh.autodev.agent.AgentEvent
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.host.*
@@ -11,6 +12,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import kotlin.test.*
@@ -46,6 +50,121 @@ class JavaCallbackTest {
     }.asHostPlugin()
 
     private suspend fun ExecutionHost.lookup() = prompt("search").messages.single { it.role == "toolResult" }
+
+    @Test fun blockingConsumerKeepsSyncOrderAndPromptWaitsForAccept() = runBlocking {
+        val host = host()
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val firstEntered = CompletableDeferred<Unit>()
+        val firstRelease = CountDownLatch(1)
+        val secondStarted = AtomicBoolean()
+        host.reloadPlugins(listOf(plugin {
+            on("agent_start") {
+                events += "first"
+                firstEntered.complete(Unit)
+                firstRelease.await()
+            }
+            on("agent_start") {
+                secondStarted.set(true)
+                events += "second"
+            }
+            on("agent_end") { events += "end" }
+        }))
+        withTimeout(5000) {
+            val run = async { host.prompt("order") }
+            try {
+                firstEntered.await()
+                assertFalse(secondStarted.get())
+                assertFalse(run.isCompleted)
+                firstRelease.countDown()
+                assertFalse(run.await().aborted)
+            } finally {
+                firstRelease.countDown()
+                run.cancel()
+            }
+        }
+        assertEquals(listOf("first", "second", "end"), events)
+        host.close()
+    }
+
+    @Test fun stopInterruptsCooperativeConsumerThenCloseDisposes() = runBlocking {
+        val host = host()
+        val entered = CompletableDeferred<Unit>()
+        val blocked = CountDownLatch(1)
+        val interrupted = AtomicBoolean()
+        val seen = Collections.synchronizedList(mutableListOf<String>())
+        val disposed = mutableListOf<String>()
+        val renderer = mutableListOf<String>()
+        host.subscribe { event, _ ->
+            if (event is AgentEvent.AgentStart) renderer += "agent_start"
+            if (event is AgentEvent.AgentEnd) renderer += "agent_end"
+        }
+        host.reloadPlugins(listOf(plugin {
+            on("agent_start") { payload ->
+                seen += Json.parseToJsonElement(payload).jsonObject.string("type").orEmpty()
+                entered.complete(Unit)
+                try {
+                    blocked.await()
+                } catch (wait: InterruptedException) {
+                    interrupted.set(true)
+                    Thread.currentThread().interrupt()
+                }
+            }
+            on("agent_end") { seen += "agent_end" }
+            onDispose { disposed += "v1" }
+        }))
+        withTimeout(5000) {
+            val pending = async { host.prompt("hang") }
+            try {
+                entered.await()
+                host.reloadPlugins(listOf(plugin {
+                    on("agent_start") { seen += "v2" }
+                    onDispose { disposed += "v2" }
+                }))
+                assertTrue(host.stop(assertNotNull(host.attempts.value)))
+                val run = pending.await()
+                assertTrue(run.aborted)
+                assertTrue(interrupted.get())
+                assertTrue(seen.contains("agent_end"))
+                assertEquals(listOf("agent_start", "agent_end"), renderer)
+                assertEquals(listOf("v1"), disposed)
+                assertTrue(host.plugins.isNotEmpty())
+                host.close()
+                assertEquals(listOf("v1", "v2"), disposed)
+            } finally {
+                blocked.countDown()
+                pending.cancel()
+            }
+        }
+    }
+
+    @Test fun callerCancellationInterruptsBlockedObserverAndReleasesTheHost() = runBlocking {
+        val host = host()
+        val entered = CompletableDeferred<Unit>()
+        val blocked = CountDownLatch(1)
+        val exited = AtomicBoolean()
+        host.reloadPlugins(listOf(plugin {
+            on("agent_start") {
+                entered.complete(Unit)
+                try {
+                    blocked.await()
+                } finally {
+                    exited.set(true)
+                }
+            }
+        }))
+        withTimeout(5000) {
+            val pending = async { host.prompt("cancel") }
+            try {
+                entered.await()
+                pending.cancelAndJoin()
+                assertTrue(exited.get())
+                host.close()
+            } finally {
+                blocked.countDown()
+                pending.cancel()
+            }
+        }
+    }
 
     @Suppress("DEPRECATION")
     @Test fun pluginFailureKeepsCancellationAndFatalErrorsAndWrapsNonFatalErrors() {

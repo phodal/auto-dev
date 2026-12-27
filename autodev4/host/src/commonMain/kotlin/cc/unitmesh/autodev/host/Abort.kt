@@ -28,9 +28,8 @@ internal suspend fun <T> AbortSignal.awaitCallback(callback: suspend () -> T): T
 /** Offer cleanup events after stop without letting another suspended listener pin the run. */
 internal suspend fun AbortSignal.awaitObserver(callback: suspend () -> Unit) {
     if (aborted) {
-        coroutineScope {
-            launch(start = CoroutineStart.UNDISPATCHED) { callback() }.cancel()
-        }
+        // Give observers dispatched off the agent thread a bounded opportunity to see cleanup.
+        withTimeoutOrNull(100) { callback() }
         return
     }
     try {
