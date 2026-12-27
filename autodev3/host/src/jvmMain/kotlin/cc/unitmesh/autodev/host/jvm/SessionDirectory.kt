@@ -7,6 +7,7 @@ import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.session.assertValidSessionId
 import cc.unitmesh.autodev.host.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import java.io.InputStreamReader
@@ -43,12 +44,35 @@ private fun publish(path: Path, value: JsonObject) {
     }
 }
 
-private fun saveSelection(path: Path, session: String, bytes: Long, id: String?) {
+private data class JournalPrefix(val sha256: String, val repaired: Boolean)
+
+// Hash raw bytes, including the original separators. Pi only terminates a pending final line.
+private fun journalPrefix(log: Path, bytes: Long, size: Long): JournalPrefix {
+    val digest = MessageDigest.getInstance("SHA-256")
+    return Files.newInputStream(log, NOFOLLOW_LINKS).use { input ->
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        var remaining = bytes
+        var last = -1
+        while (remaining > 0) {
+            val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+            require(count > 0) { "Journal is shorter than the selected revision" }
+            digest.update(buffer, 0, count)
+            last = buffer[count - 1].toInt()
+            remaining -= count
+        }
+        val repaired = size - bytes == 1L && last != '\n'.code && input.read() == '\n'.code
+        check(Files.size(log) == size) { "Journal changed" }
+        JournalPrefix(digest.digest().toHexString(), repaired)
+    }
+}
+
+private fun saveSelection(path: Path, session: String, bytes: Long, sha256: String, id: String?) {
     val temp = Files.createTempFile(path.parent, ".branch-", ".partial")
     try {
         syncWrite(temp, buildJsonObject {
             put("sessionId", session)
             put("bytes", bytes)
+            put("sha256", sha256)
             put("leafId", JsonPrimitive(id))
         }.toString())
         Files.move(temp, path, ATOMIC_MOVE, REPLACE_EXISTING)
@@ -207,8 +231,14 @@ class SessionDirectory private constructor(
             require(selected.requiredText("sessionId") == binding.sessionId) { "Wrong session selection" }
             val savedSize = selected.getValue("bytes").jsonPrimitive.long
             require(savedSize in 1..logSize) { "Journal is shorter than the selected revision" }
-            // Every append durably records its own parent. Only a selection after the last append can win.
-            if (savedSize == logSize) {
+            // Legacy selections have no proof of the prefix, so keep their exact-size rule.
+            val repaired = if ("sha256" in selected) {
+                val prefix = journalPrefix(log, savedSize, logSize)
+                require(prefix.sha256 == selected.requiredText("sha256")) { "Selected journal revision changed" }
+                prefix.repaired
+            } else false
+            // Every real append durably records its own parent and supersedes the selection.
+            if (savedSize == logSize || repaired) {
                 if (selected["leafId"] == JsonNull) manager.resetLeaf()
                 else manager.branch(selected.requiredText("leafId"))
             }
@@ -218,7 +248,8 @@ class SessionDirectory private constructor(
             synchronized(channel) {
                 check(channel.isOpen && directory.toRealPath() == directory) { "Session closed or moved" }
                 check(Files.isRegularFile(log, NOFOLLOW_LINKS) && Files.size(log) == logSize) { "Journal changed" }
-                saveSelection(selection, binding.sessionId, logSize, leaf)
+                val prefix = journalPrefix(log, logSize, logSize)
+                saveSelection(selection, binding.sessionId, logSize, prefix.sha256, leaf)
             }
         }) { entry ->
             synchronized(channel) {
@@ -286,7 +317,7 @@ private class FileReceipts(
         synchronized(owner) { previous(operation) }
     }
 
-    override suspend fun claim(operation: Operation) = withContext(Dispatchers.IO) {
+    override suspend fun claim(operation: Operation) = withContext(NonCancellable + Dispatchers.IO) {
         synchronized(owner) {
             val state = previous(operation)
             if (state == Receipt.Missing) publish(file(operation, "intent"), intentFor(operation))
@@ -298,6 +329,20 @@ private class FileReceipts(
         synchronized(owner) {
             check(previous(operation) == Receipt.Unknown) { "No matching outstanding operation" }
             publish(file(operation, "result"), result.fields)
+        }
+    }
+
+    override suspend fun release(operation: Operation): Unit = withContext(NonCancellable + Dispatchers.IO) {
+        synchronized(owner) {
+            check(previous(operation) == Receipt.Unknown) { "No matching outstanding operation" }
+            val intent = file(operation, "intent")
+            val result = file(operation, "result")
+            check(Files.notExists(result, NOFOLLOW_LINKS)) { "No matching outstanding operation" }
+            check(Files.isRegularFile(intent, NOFOLLOW_LINKS)) { "No matching outstanding operation" }
+            Files.delete(intent)
+            check(Files.notExists(intent, NOFOLLOW_LINKS) && Files.notExists(result, NOFOLLOW_LINKS)) {
+                "Receipt intent was not released"
+            }
         }
     }
 }

@@ -26,9 +26,26 @@ val builtinContributions = mapOf(
     )
 )
 
-internal const val READ_DESCRIPTION = "Read a text file in the workspace. Output is truncated to the first 2000 lines or " +
+internal const val READ_DESCRIPTION = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). " +
+    "Images are sent as attachments. For text files, output is truncated to the first 2000 lines or " +
     "50KB, whichever is reached first. Use offset and limit to inspect a range. For a longer file, use the " +
     "next offset from the truncation notice until all required lines have been read."
+
+internal fun readOutputSchema() = buildJsonObject {
+    put("anyOf", JsonArray(listOf(
+        buildJsonObject { put("type", "string") },
+        buildJsonObject {
+            put("type", "object")
+            put("required", JsonArray(listOf("type", "data", "mimeType", "note").map { JsonPrimitive(it) }))
+            put("properties", buildJsonObject {
+                put("type", buildJsonObject { put("type", "string"); put("const", "image") })
+                put("data", buildJsonObject { put("type", "string") })
+                put("mimeType", buildJsonObject { put("type", "string") })
+                put("note", buildJsonObject { put("type", "string") })
+            })
+        }
+    )))
+}
 
 internal const val WRITE_DESCRIPTION = "Write text to a file. Creates the file and parent directories if missing. " +
     "If the file already exists the entire contents are replaced."

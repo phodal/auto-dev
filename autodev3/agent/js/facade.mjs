@@ -1,31 +1,16 @@
-// Adapt the suspending Kotlin event sink to a single-consumer AsyncIterable.
-function iterable(start) {
-  const queue = [];
-  const waiting = [];
-  let done = false;
-  let failure;
-  const result = start(value => {
-    const item = { done: false, value };
-    if (waiting.length) waiting.shift().resolve(item);
-    else queue.push(item);
-  });
-  function finish(error) {
-    done = true;
-    failure = error;
-    for (const waiter of waiting) error ? waiter.reject(error) : waiter.resolve({ done });
-    waiting.length = 0;
-  }
-  result.then(() => finish(), finish);
-  return {
-    result: () => result,
-    [Symbol.asyncIterator]() { return this; },
-    async next() {
-      if (queue.length) return queue.shift();
-      if (failure) throw failure;
-      if (done) return { done };
-      return new Promise((resolve, reject) => waiting.push({ resolve, reject }));
-    },
+// Each reader can close independently while sharing the Kotlin FIFO.
+function iterable(stream, start) {
+  stream[Symbol.asyncIterator] = async function* () {
+    while (true) {
+      const item = await stream.next();
+      if (item.done) return;
+      yield item.value;
+    }
   };
+  // Iteration alone is sufficient to observe a failure. Keep the original result promise intact.
+  stream.result().catch(() => {});
+  start(event => stream.push(event)).then(result => stream.end(result), error => stream.fail(error));
+  return stream;
 }
 
 // Keep the session and its agent on the same Kotlin runtime when linking ES libraries.
@@ -38,18 +23,28 @@ export function agentApi(core) {
     return runAgentLoop(null, context, config, emit, signal, streamFn);
   }
   function agentLoop(prompts, context, config, signal, streamFn) {
-    return iterable(emit => runAgentLoop(prompts, context, config, emit, signal, streamFn));
+    return iterable(core.jsAgentEvents(), emit => runAgentLoop(prompts, context, config, emit, signal, streamFn));
   }
   function agentLoopContinue(context, config, signal, streamFn) {
     core.jsCheckContinuation(context);
-    return iterable(emit => runAgentLoopContinue(context, config, emit, signal, streamFn));
+    return iterable(core.jsAgentEvents(), emit => runAgentLoopContinue(context, config, emit, signal, streamFn));
   }
   function streamProxy(model, context, options) {
-    return iterable(emit => core.jsRunProxy(model, context, options, emit));
+    return iterable(core.jsProxyEvents(), async emit => {
+      try {
+        await core.jsRunProxy(model, context, options, emit);
+      } catch {
+        emit({ type: "error", reason: "error", error: {
+          role: "assistant", content: [], api: model?.api, provider: model?.provider, model: model?.id,
+          timestamp: Date.now(), stopReason: "error", errorMessage: "Invalid proxy request",
+        } });
+      }
+    });
   }
 
   class Agent extends core.JsAgent {
     constructor(options = {}) {
+      options ??= {};
       super({
         ...options,
         streamFunction: options.streamFn ?? getDefaultStreamFn(),

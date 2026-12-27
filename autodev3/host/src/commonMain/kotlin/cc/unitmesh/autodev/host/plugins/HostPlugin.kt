@@ -1,12 +1,14 @@
 package cc.unitmesh.autodev.host.plugins
 
 import cc.unitmesh.autodev.agent.AgentTool
+import cc.unitmesh.autodev.agent.BeforeTool
 import cc.unitmesh.autodev.agent.EventSink
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.Registration
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.JsonObject
 
 /** Ports and their consumers share this token. A matching string alone cannot forge a typed service. */
 class ServiceKey<T : Any>(val name: String) {
@@ -14,8 +16,21 @@ class ServiceKey<T : Any>(val name: String) {
 }
 
 /** Host policy for trusted in-process code, fixed for the lifetime of one ExecutionHost. */
-class PluginGrant(val id: String, tools: Map<String, Effect> = emptyMap(), val observeEvents: Boolean = false) {
+class PluginGrant(
+    val id: String,
+    tools: Map<String, Effect> = emptyMap(),
+    val observeEvents: Boolean = false,
+    interceptTools: Set<String> = emptySet(),
+    commands: Set<String> = emptySet(),
+) {
     val tools = tools.toMap()
+    val interceptTools = interceptTools.toSet()
+    val commands = commands.toSet()
+
+    init {
+        require(this.interceptTools.none { it.isBlank() }) { "Invalid tool name" }
+        this.commands.forEach(::requirePluginCommandName)
+    }
 }
 
 /** Installation declares contributions synchronously. Capture resolved services in the tool callbacks. */
@@ -36,6 +51,9 @@ interface PluginScope {
     fun <T : Any> service(key: ServiceKey<T>): T
     fun <T : Any> provide(key: ServiceKey<T>, value: T)
     fun tool(tool: AgentTool, effect: Effect)
+    fun command(name: String, description: String, handler: suspend (PluginCommandCall) -> String)
+    fun beforeToolCall(handler: suspend (PluginToolCall) -> BeforeTool?)
+    fun afterToolCall(handler: suspend (PluginToolResult) -> JsonObject?)
     fun subscribe(listener: EventSink)
     fun onDispose(action: () -> Unit)
 }
@@ -47,13 +65,20 @@ class PluginHandle internal constructor(private val unload: suspend () -> Boolea
 
 internal class PluginSet {
     val token = Any()
+    val descriptors = mutableListOf<PluginDescriptor>()
     val tools = mutableListOf<Registration>()
-    val listeners = mutableListOf<EventSink>()
+    val commands = mutableListOf<PluginCommand>()
+    // Readers may retain a descriptor view while a new generation releases the handlers.
+    val commandDescriptors = mutableListOf<PluginCommandDescriptor>()
+    val listeners = mutableListOf<Subscription<EventSink>>()
+    val interceptors = PluginInterceptors()
     val cleanup = mutableListOf<() -> Unit>()
 
     fun dispose() {
+        interceptors.clear()
         listeners.clear()
         tools.clear()
+        commands.clear()
         for (action in cleanup.asReversed()) action()
         cleanup.clear()
     }
@@ -65,7 +90,9 @@ internal class PluginLoader(
     private val reserved: Set<String>,
     private val report: (String) -> Unit
 ) {
-    private val policy = grants.associate { it.id to PluginGrant(it.id, it.tools, it.observeEvents) }
+    private val policy = grants.associate {
+        it.id to PluginGrant(it.id, it.tools, it.observeEvents, it.interceptTools, it.commands)
+    }
 
     init { require(policy.size == grants.size) { "Duplicate plugin grant" } }
 
@@ -96,14 +123,39 @@ internal class PluginLoader(
         return ready.toList()
     }
 
-    fun prepare(plugins: List<HostPlugin>): PluginSet {
+    suspend fun prepare(sources: List<PluginSource>): PluginSet {
+        // Validate the entire plan before the first import or class initializer can run.
+        val planned = sources.toList()
+        val ids = mutableSetOf<String>()
+        val formats = supportedPluginFormats()
+        for (source in planned) {
+            require(source.id in policy) { "Plugin not granted: ${source.id}" }
+            require(ids.add(source.id)) { "Duplicate plugin: ${source.id}" }
+            require(source.format in formats) { "Unsupported plugin format: ${source.format}" }
+        }
         val staged = PluginSet()
         val services = mutableMapOf<ServiceKey<*>, Any>()
         val names = reserved.toMutableSet()
+        val commandNames = mutableSetOf<String>()
         try {
+            val plugins = planned.map { source ->
+                currentCoroutineContext().ensureActive()
+                val loaded = source.open(binding)
+                // Take ownership immediately. Even a bad identity or an invalid graph must release its sources.
+                staged.cleanup.add {
+                    try { loaded.release() } catch (failure: Throwable) {
+                        report("${source.id} release: ${failure.message}")
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                require(loaded.plugin.id == source.id) { "Plugin identity mismatch: ${source.id}" }
+                staged.descriptors.add(PluginDescriptor(source.id, loaded.plugin.version, source.format))
+                loaded.plugin
+            }
             for (plugin in ordered(plugins)) {
+                currentCoroutineContext().ensureActive()
                 val grant = policy.getValue(plugin.id)
-                val scope = object : PluginScope {
+                val scope = object : SubscriptionScope {
                     override val binding = this@PluginLoader.binding
                     var installing = true
 
@@ -127,23 +179,63 @@ internal class PluginLoader(
                         staged.tools.add(Registration(tool, effect, "${plugin.id}@${plugin.version}"))
                     }
 
-                    override fun subscribe(listener: EventSink) {
+                    override fun command(
+                        name: String, description: String, handler: suspend (PluginCommandCall) -> String
+                    ) {
+                        check(installing)
+                        requirePluginCommandName(name)
+                        require(name in grant.commands) { "Command not granted: ${plugin.id}/$name" }
+                        require(commandNames.add(name)) { "Duplicate command registration: $name" }
+                        val descriptor = PluginCommandDescriptor(name, description, plugin.id, plugin.version)
+                        staged.commandDescriptors.add(descriptor)
+                        staged.commands.add(PluginCommand(descriptor, handler))
+                    }
+
+                    override fun beforeToolCall(enabled: () -> Boolean, handler: suspend (PluginToolCall) -> BeforeTool?) {
+                        check(installing)
+                        require(grant.interceptTools.isNotEmpty()) { "Tool interception not granted: ${plugin.id}" }
+                        staged.interceptors.before.add(Subscription(enabled) { event ->
+                            if (event.toolName !in grant.interceptTools) null else try {
+                                handler(event)
+                            } catch (failure: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                report("${plugin.id} tool_call: ${failure.message}")
+                                throw failure
+                            }
+                        })
+                    }
+
+                    override fun afterToolCall(enabled: () -> Boolean, handler: suspend (PluginToolResult) -> JsonObject?) {
+                        check(installing)
+                        require(grant.interceptTools.isNotEmpty()) { "Tool interception not granted: ${plugin.id}" }
+                        staged.interceptors.after.add(Subscription(enabled) { event ->
+                            if (event.call.toolName !in grant.interceptTools) null else try {
+                                handler(event)?.checkedOverride()
+                            } catch (failure: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                report("${plugin.id} tool_result: ${failure.message}")
+                                null
+                            }
+                        })
+                    }
+
+                    override fun subscribe(enabled: () -> Boolean, listener: EventSink) {
                         check(installing)
                         require(grant.observeEvents) { "Event access not granted: ${plugin.id}" }
-                        staged.listeners.add { event ->
+                        staged.listeners.add(Subscription(enabled) { event ->
                             try {
                                 listener(event)
                             } catch (failure: Exception) {
                                 currentCoroutineContext().ensureActive()
                                 report("${plugin.id} listener: ${failure.message}")
                             }
-                        }
+                        })
                     }
 
                     override fun onDispose(action: () -> Unit) {
                         check(installing)
                         staged.cleanup.add {
-                            try { action() } catch (failure: Exception) {
+                            try { action() } catch (failure: Throwable) {
                                 report("${plugin.id} cleanup: ${failure.message}")
                             }
                         }
@@ -165,3 +257,19 @@ internal class PluginLoader(
         }
     }
 }
+
+/** Dynamic registrations can be revoked. Bundled callbacks remain live for the whole installation. */
+internal interface SubscriptionScope : PluginScope {
+    fun beforeToolCall(enabled: () -> Boolean, handler: suspend (PluginToolCall) -> BeforeTool?)
+    fun afterToolCall(enabled: () -> Boolean, handler: suspend (PluginToolResult) -> JsonObject?)
+    fun subscribe(enabled: () -> Boolean, listener: EventSink)
+
+    override fun beforeToolCall(handler: suspend (PluginToolCall) -> BeforeTool?) = beforeToolCall({ true }, handler)
+    override fun afterToolCall(handler: suspend (PluginToolResult) -> JsonObject?) = afterToolCall({ true }, handler)
+    override fun subscribe(listener: EventSink) = subscribe({ true }, listener)
+}
+
+internal class Subscription<T>(val enabled: () -> Boolean, val callback: T)
+
+internal fun <T> List<Subscription<T>>.liveSnapshot(): List<T> =
+    filter { it.enabled() }.map { it.callback }

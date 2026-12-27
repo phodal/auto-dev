@@ -3,8 +3,11 @@ package cc.unitmesh.autodev.agent
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.schema.validateToolArguments
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import kotlin.math.roundToLong
+import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
 
 private sealed interface Preparation {
@@ -39,7 +42,7 @@ private suspend fun prepare(
     val tool = tools.find { it.name == call.name }
         ?: return reject(hooks.missing(call) ?: "Tool ${call.name} not found")
     return try {
-        val raw = tool.prepareArguments(call.arguments)
+        val raw = tool.prepareArguments(call.fields["arguments"] ?: JsonNull)
         call.fields.string("argumentsError")?.takeIf { it.isNotEmpty() }?.let {
             return reject("Invalid arguments for tool \"${call.name}\": $it")
         }
@@ -59,8 +62,14 @@ private suspend fun prepare(
     }
 }
 
-private fun ToolOutcome.applyOverride(changes: JsonObject): ToolOutcome {
+/** Apply a presentation override without changing the call identity or its measured duration. */
+fun ToolOutcome.applyOverride(changes: JsonObject): ToolOutcome {
     val fields = result.fields.toMutableMap()
+    if (refused) {
+        // Extra diagnostic details are safe, but the model must see the host's original refusal.
+        changes["details"]?.let { fields["details"] = it }
+        return copy(result = ToolResult(JsonObject(fields)), isError = true)
+    }
     // A replacement presentation invalidates the previous machine-readable payload.
     if (changes["content"] != null && changes["content"] != JsonNull) fields.remove("structuredContent")
     for (key in listOf("content", "details", "usage", "terminate", "structuredContent")) {
@@ -70,26 +79,53 @@ private fun ToolOutcome.applyOverride(changes: JsonObject): ToolOutcome {
     return copy(result = ToolResult(JsonObject(fields)), isError = error)
 }
 
-private suspend fun execute(ready: Preparation.Ready, hooks: ToolHooks, update: ToolUpdate): ToolOutcome {
+/** Materialize in-place host edits before applying its explicit result override. */
+suspend fun ToolHooks.afterResult(input: ToolInput, outcome: ToolOutcome): ToolOutcome {
+    val changes = after(input, outcome)
+    val snapshot = snapshotResult(outcome.result)
+    val current = if (snapshot === outcome.result) outcome else outcome.copy(result = snapshot)
+    return changes?.let { current.applyOverride(it) } ?: current
+}
+
+private suspend fun execute(
+    ready: Preparation.Ready,
+    hooks: ToolHooks,
+    batchStarted: Deferred<Unit>? = null,
+    update: ToolUpdate
+): ToolOutcome {
     val (tool, input) = ready
     val call = input.call
+    currentCoroutineContext().ensureActive()
     if (input.signal.aborted) return failed(call, "Operation aborted")
-    val accepting = MutableStateFlow(true)
-    val started = TimeSource.Monotonic.markNow()
-    val result = try {
-        ToolOutcome(call, tool.execute(call.id, input.arguments, input.signal) {
-            if (accepting.value) update(it)
-        })
-    } catch (e: Exception) {
-        failed(call, e.userMessage())
-    } finally {
-        accepting.value = false
+    val measured = supervisorScope {
+        val pending = mutableListOf<Deferred<Unit>>()
+        val lock = Mutex()
+        var accepting = true
+        val started = TimeSource.Monotonic.markNow()
+        val result = try {
+            ToolOutcome(call, tool.execute(call.id, input.arguments, input.signal) { partial ->
+                lock.withLock {
+                    if (!accepting || !isActive) return@withLock
+                    // An inline throw belongs to execute(). A suspended delivery settles separately.
+                    val delivery = async(start = CoroutineStart.UNDISPATCHED) { update(partial) }
+                    if (delivery.isCompleted) delivery.await() else pending += delivery
+                }
+            })
+        } catch (e: Exception) {
+            failed(call, e.userMessage()).copy(refused = e is ToolExecutionRefused)
+        } finally {
+            lock.withLock { accepting = false }
+        }
+        val duration = started.elapsedNow().toDouble(DurationUnit.MILLISECONDS).roundToLong()
+        pending.awaitAll()
+        result.copy(durationMs = duration)
     }
-    val measured = result.copy(durationMs = started.elapsedNow().inWholeMilliseconds)
+    batchStarted?.await()
     return try {
-        hooks.after(input, measured)?.let { measured.applyOverride(it) } ?: measured
+        hooks.afterResult(input, measured)
     } catch (e: Exception) {
-        failed(call, e.userMessage()).copy(durationMs = measured.durationMs)
+        val message = e.userMessage()
+        if (measured.refused) measured else failed(call, message).copy(durationMs = measured.durationMs)
     }
 }
 
@@ -104,7 +140,7 @@ suspend fun runToolCall(
     update: ToolUpdate = {}
 ): ToolOutcome = when (val pending = prepare(context, tools, assistant, call, hooks, signal)) {
     is Preparation.Rejected -> pending.outcome
-    is Preparation.Ready -> execute(pending, hooks, update)
+    is Preparation.Ready -> execute(pending, hooks, update = update)
 }
 
 internal data class ToolBatch(val messages: List<Message>, val terminate: Boolean)
@@ -133,10 +169,12 @@ internal suspend fun executeBatch(
         }
         return prepare(context, context.tools, assistant, call, config.hooks, signal)
     }
-    suspend fun finish(pending: Preparation): ToolOutcome {
+    suspend fun finish(pending: Preparation, batchStarted: Deferred<Unit>? = null): ToolOutcome {
         val outcome = when (pending) {
             is Preparation.Rejected -> pending.outcome
-            is Preparation.Ready -> execute(pending, config.hooks) { emit(AgentEvent.ToolUpdate(pending.input.call, it)) }
+            is Preparation.Ready -> execute(pending, config.hooks, batchStarted) {
+                emit(AgentEvent.ToolUpdate(pending.input.call, it))
+            }
         }
         emit(AgentEvent.ToolEnd(outcome))
         return outcome
@@ -155,12 +193,16 @@ internal suspend fun executeBatch(
         // Prepare in source order before launching any operation, including approval hooks.
         val prepared = calls.map { call -> start(call).also { if (it is Preparation.Rejected) finish(it) } }
         val ordered = coroutineScope {
-            prepared.map {
+            // Pi invokes the entire Promise.all map before a fast tool's after hook can abort its peers.
+            val batchStarted = CompletableDeferred<Unit>()
+            val running = prepared.map {
                 when (it) {
                     is Preparation.Rejected -> CompletableDeferred(it.outcome)
-                    is Preparation.Ready -> async { finish(it) }
+                    is Preparation.Ready -> async(start = CoroutineStart.UNDISPATCHED) { finish(it, batchStarted) }
                 }
-            }.awaitAll()
+            }
+            batchStarted.complete(Unit)
+            running.awaitAll()
         }
         for (outcome in ordered) record(outcome)
         ordered

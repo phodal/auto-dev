@@ -82,9 +82,17 @@ private suspend fun waitForRetryTimer(ms: Double, signal: dynamic) {
 
 private fun jsDateDelay(value: String): Double = js("Date.parse(value) - Date.now()")
 
-private fun classifyRawFailure(failure: Throwable): ProviderRequestException? {
+@JsExport
+fun jsSafeRetryDiagnostic(failure: dynamic): String? = (failure as? RetryDelayExceeded)?.diagnostic
+
+private fun classifyRawFailure(failure: Throwable, codexErrorText: dynamic): ProviderRequestException? {
     if (failure !is RawProviderFailure) return null
     val value = failure.value
+    if (codexErrorText != null) {
+        val text = codexErrorText() as? String
+        if (text != null) return codexRetryFailure(value.status as Int, headersMap(value.headers), text)
+        return codexConnectionFailure(value?.name as? String, value?.message as? String ?: value as? String ?: "")
+    }
     if (!providerErrorShape(value)) return null
     return ProviderRequestException(
         js("String(value.message)").unsafeCast<String>(),
@@ -99,6 +107,7 @@ fun jsRetryProviderRequest(request: dynamic, options: dynamic = undefined): Prom
     CoroutineScope(Dispatchers.Default).promise(start = CoroutineStart.UNDISPATCHED) {
         val nativeSignal = options?.signal
         val exclusions = options?.noRetryStatuses
+        val codexErrorText = options?.codexErrorText
         val policy = ProviderRetryOptions(
             maxRetries = (options?.maxRetries as? Number) ?: 0,
             maxRetryDelayMs = (options?.maxRetryDelayMs as? Number) ?: 60_000,
@@ -119,7 +128,8 @@ fun jsRetryProviderRequest(request: dynamic, options: dynamic = undefined): Prom
                 ::jsDateDelay,
                 { js("Math.random()").unsafeCast<Double>() },
                 { waitForRetryTimer(it, nativeSignal) },
-                ::classifyRawFailure,
+                { classifyRawFailure(it, codexErrorText) },
+                codexSse = codexErrorText != null,
             ) {
                 val result = captureCall { request() }.await()
                 if (result.failed == true) throw RawProviderFailure(result.value)

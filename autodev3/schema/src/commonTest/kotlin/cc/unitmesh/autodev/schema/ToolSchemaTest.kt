@@ -177,4 +177,136 @@ class ToolSchemaTest {
         assertContains(message, "version: expected 2")
         assertContains(message, "limit: expected <= 5")
     }
+
+    @Test
+    fun resolvesNestedIdsAnchorsAndRejectsCrossDocumentPointers() {
+        val nested = """
+            {"${'$'}id":"https://example.com/root.json","type":"object",
+             "properties":{"inner":{"${'$'}id":"https://example.com/inner.json","type":"object",
+               "${'$'}defs":{"X":{"type":"integer"}},"properties":{"n":{"${'$'}ref":"#/${'$'}defs/X"}}}},
+             "${'$'}defs":{"Root":{"type":"integer"}}}
+        """
+        assertEquals(obj("""{"inner":{"n":3}}"""), validate(nested, """{"inner":{"n":"3"}}"""))
+        assertContains(
+            failure(
+                """{"${'$'}id":"https://example.com/root.json","${'$'}defs":{"X":{"type":"integer"}},
+                   "properties":{"inner":{"${'$'}id":"https://example.com/inner.json","type":"object",
+                   "properties":{"n":{"${'$'}ref":"#/${'$'}defs/X"}}}}}""",
+                """{"inner":{"n":"3"}}"""
+            ),
+            "inner.n: unresolved reference #/${'$'}defs/X"
+        )
+        assertEquals(
+            obj("""{"n":3}"""),
+            validate(
+                """{"properties":{"n":{"${'$'}ref":"#count"}},"${'$'}defs":{"n":{"${'$'}anchor":"count","type":"integer"}}}""",
+                """{"n":"3"}"""
+            )
+        )
+        assertEquals(
+            obj("""{"inner":{"n":8}}"""),
+            validate(
+                """{"${'$'}id":"https://example.com/root.json","type":"object",
+                   "properties":{"inner":{"${'$'}id":"https://example.com/inner.json","type":"object",
+                   "properties":{"n":{"${'$'}ref":"n.json"}}}},
+                   "${'$'}defs":{"n":{"${'$'}id":"https://example.com/n.json","type":"integer"}}}""",
+                """{"inner":{"n":"8"}}"""
+            )
+        )
+    }
+
+    @Test
+    fun checksUnevaluatedMembersAndDoesNotCoerceDraftSevenAdditionalItems() {
+        assertContains(
+            failure(
+                """{"properties":{"a":{"type":"array","prefixItems":[{"type":"string"}],"unevaluatedItems":false}}}""",
+                """{"a":["x",1]}"""
+            ),
+            "a.1: unexpected item"
+        )
+        assertContains(
+            failure(
+                """{"properties":{"a":{"type":"string"}},"unevaluatedProperties":{"type":"integer"}}""",
+                """{"a":"x","b":"3"}"""
+            ),
+            "b: expected integer, got string"
+        )
+        assertEquals(
+            obj("""{"a":"x","b":3}"""),
+            validate(
+                """{"properties":{"a":{"type":"string"}},"unevaluatedProperties":{"type":"integer"}}""",
+                """{"a":"x","b":3}"""
+            )
+        )
+        assertContains(
+            failure(
+                """{"properties":{"p":{"type":"array","items":[{"type":"number"}],"additionalItems":{"type":"string"}}}}""",
+                """{"p":["1",2]}"""
+            ),
+            "p.1: expected string, got integer"
+        )
+        // Optional null is dropped; defaults stay annotations and are not inserted.
+        assertEquals(obj("{}"), validate("""{"properties":{"n":{"type":"integer","default":5}}}""", """{"n":null}"""))
+        assertEquals(
+            obj("""{"s":"x"}"""),
+            validate("""{"properties":{"n":{"type":"integer","default":5},"s":{"type":"string"}}}""", """{"s":"x"}""")
+        )
+    }
+
+    @Test
+    fun appliesSiblingTypeAfterReferenceConversionAndDynamicAnchors() {
+        assertContains(
+            failure(
+                """{"properties":{"s":{"${'$'}ref":"#/${'$'}defs/S","type":"integer"}},"${'$'}defs":{"S":{"type":"string"}}}""",
+                """{"s":4}"""
+            ),
+            "s: expected string, got integer"
+        )
+        val dynamic = """
+            {"${'$'}id":"https://example.com/root.json","${'$'}dynamicAnchor":"node","type":"object",
+             "properties":{"count":{"${'$'}ref":"#/${'$'}defs/n"},"child":{"${'$'}dynamicRef":"#node"}},
+             "${'$'}defs":{"n":{"type":"integer"}}}
+        """
+        assertEquals(
+            obj("""{"count":2,"child":{"count":3}}"""),
+            validate(dynamic, """{"count":2,"child":{"count":3}}""")
+        )
+        assertContains(failure(dynamic, """{"count":"2","child":{"count":"3"}}"""), "child: does not match the dynamically referenced schema")
+    }
+
+    @Test
+    fun isolatesRelativeRefsAndBoundsUnevaluatedRefWalks() {
+        val relative = """
+            {"${'$'}id":"https://example.com/one/root.json","type":"object",
+             "properties":{"n":{"${'$'}ref":"item.json"}},
+             "${'$'}defs":{
+               "one":{"${'$'}id":"https://example.com/one/item.json",
+                      "allOf":[{"${'$'}id":"https://example.com/two/root.json","${'$'}ref":"item.json"}]},
+               "two":{"${'$'}id":"https://example.com/two/item.json","type":"integer","minimum":0}}}
+        """
+        assertEquals(obj("""{"n":3}"""), validate(relative, """{"n":"3"}"""))
+        assertContains(failure(relative, """{"n":-1}"""), "n: expected >= 0")
+
+        val closedRef = """
+            {"type":"object","${'$'}ref":"#/${'$'}defs/Closed","unevaluatedProperties":false,
+             "${'$'}defs":{"Closed":{"type":"object","properties":{"a":{"type":"string"}}}}}
+        """
+        assertEquals(obj("""{"a":"x"}"""), validate(closedRef, """{"a":"x"}"""))
+        assertContains(failure(closedRef, """{"a":"x","b":1}"""), "b: unknown field")
+
+        val cycleProps = """
+            {"type":"object","properties":{"node":{"type":"object","${'$'}ref":"#/${'$'}defs/B",
+             "unevaluatedProperties":{"type":"boolean"}}},
+             "${'$'}defs":{"A":{"${'$'}ref":"#/${'$'}defs/B","properties":{"a":{"type":"string"}}},
+                         "B":{"${'$'}ref":"#/${'$'}defs/A"}}}
+        """
+        assertContains(failure(cycleProps, """{"node":{"a":"x","b":true}}"""), "node:")
+
+        val cycleItems = """
+            {"type":"object","properties":{"list":{"type":"array","${'$'}ref":"#/${'$'}defs/B",
+             "prefixItems":[{"type":"string"}],"unevaluatedItems":{"type":"boolean"}}},
+             "${'$'}defs":{"A":{"${'$'}ref":"#/${'$'}defs/B"},"B":{"${'$'}ref":"#/${'$'}defs/A"}}}
+        """
+        assertContains(failure(cycleItems, """{"list":["x",true]}"""), "list:")
+    }
 }

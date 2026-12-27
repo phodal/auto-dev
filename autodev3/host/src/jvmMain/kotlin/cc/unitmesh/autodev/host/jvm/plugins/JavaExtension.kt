@@ -1,0 +1,130 @@
+package cc.unitmesh.autodev.host.jvm.plugins
+
+import cc.unitmesh.autodev.agent.AgentTool
+import cc.unitmesh.autodev.agent.BeforeTool
+import cc.unitmesh.autodev.agent.toJson
+import cc.unitmesh.autodev.ai.ToolDeclaration
+import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.ExecutionBinding
+import cc.unitmesh.autodev.host.plugins.HostPlugin
+import cc.unitmesh.autodev.host.plugins.PluginScope
+import kotlinx.serialization.json.*
+import java.util.concurrent.CompletionStage
+import java.util.concurrent.atomic.AtomicReference
+import java.util.function.Consumer
+
+/** ServiceLoader entry point for trusted JVM extensions. Declare contributions during activate only. */
+interface JavaExtension {
+    fun id(): String
+    fun version(): String
+    fun activate(api: JavaExtensionApi)
+}
+
+interface JavaExtensionApi {
+    val binding: ExecutionBinding
+
+    fun registerTool(name: String, description: String, parametersJson: String, effect: Effect, handler: JavaTool)
+
+    /**
+     * Register an operator-invoked command. The host never runs it from a model turn or prompt text.
+     * Declare the name during activate only. The grant must list the same command independently of tools.
+     */
+    fun registerCommand(name: String, description: String, handler: JavaCommand)
+
+    /** Observe a Pi agent event as JSON. Run the returned action to remove just this subscription. */
+    fun on(event: String, handler: Consumer<String>): Runnable
+
+    /** Return a JSON decision with optional input, block, reason and terminate fields. */
+    fun onToolCall(handler: JavaToolHook): Runnable
+
+    /** Return a JSON presentation patch. A null result preserves the previous value. */
+    fun onToolResult(handler: JavaToolHook): Runnable
+
+    fun onDispose(action: Runnable)
+}
+
+fun interface JavaToolHook {
+    fun apply(eventJson: String): CompletionStage<String?>
+}
+
+private suspend fun JavaToolHook.invokeHook(event: JsonObject): JsonObject? =
+    callJava { apply(event.toString()) }.awaitJava()?.let { Json.parseToJsonElement(it).jsonObject }
+
+fun JavaExtension.asHostPlugin(): HostPlugin {
+    val pluginId = callJava { id() }
+    val pluginVersion = callJava { version() }
+    return HostPlugin(pluginId, pluginVersion) {
+        val api = Activation(this)
+        try {
+            callJava { activate(api) }
+        } finally {
+            api.finish()
+        }
+    }
+}
+
+private class Activation(scope: PluginScope) : JavaExtensionApi {
+    override val binding = scope.binding
+    private val owner = Thread.currentThread()
+    private var installing: PluginScope? = scope
+
+    fun finish() {
+        installing = null
+    }
+
+    private fun scope(): PluginScope {
+        check(Thread.currentThread() === owner) { "Register on the activation thread" }
+        return checkNotNull(installing) { "Extension activation has finished" }
+    }
+
+    override fun registerTool(
+        name: String, description: String, parametersJson: String, effect: Effect, handler: JavaTool
+    ) {
+        val scope = scope()
+        val parameters = Json.parseToJsonElement(parametersJson)
+        require(parameters is JsonObject) { "Tool $name must define an object parameter schema" }
+        scope.tool(AgentTool(ToolDeclaration(name, description, parameters)) { id, args, signal, update ->
+            handler.invokeTool(id, args, signal, update)
+        }, effect)
+    }
+
+    override fun registerCommand(name: String, description: String, handler: JavaCommand) {
+        val scope = scope()
+        require(name.isNotBlank()) { "Command name must be a non-empty string" }
+        scope.command(name, description) { call -> handler.invokeJavaCommand(call) }
+    }
+
+    override fun on(event: String, handler: Consumer<String>): Runnable {
+        require(event != "tool_call" && event != "tool_result") { "Use a dedicated tool hook" }
+        val listener = AtomicReference<Consumer<String>?>(handler)
+        scope().subscribe { value ->
+            val current = listener.get() ?: return@subscribe
+            val payload = value.toJson()
+            if (payload.string("type") == event) callJava { current.accept(payload.toString()) }
+        }
+        return Runnable { listener.set(null) }
+    }
+
+    override fun onToolCall(handler: JavaToolHook): Runnable {
+        val current = AtomicReference<JavaToolHook?>(handler)
+        scope().beforeToolCall { event ->
+            val decision = current.get()?.invokeHook(event.toJson()) ?: return@beforeToolCall null
+            fun flag(name: String): Boolean {
+                val value = decision[name] ?: return false
+                require(value == JsonPrimitive(true) || value == JsonPrimitive(false)) { "Expected flag: $name" }
+                return value.jsonPrimitive.boolean
+            }
+            BeforeTool(flag("block"), decision.string("reason"), flag("terminate"), decision["input"]?.jsonObject)
+        }
+        return Runnable { current.set(null) }
+    }
+
+    override fun onToolResult(handler: JavaToolHook): Runnable {
+        val current = AtomicReference<JavaToolHook?>(handler)
+        scope().afterToolCall { event -> current.get()?.invokeHook(event.toJson()) }
+        return Runnable { current.set(null) }
+    }
+
+    override fun onDispose(action: Runnable) = scope().onDispose { callJava { action.run() } }
+}

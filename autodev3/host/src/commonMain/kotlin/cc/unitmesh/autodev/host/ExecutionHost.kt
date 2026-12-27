@@ -63,6 +63,7 @@ class ExecutionHost(
     }
 
     private val control = Mutex()
+    private val staging = Mutex()
     private var closed = false
     private var active: Active? = null
     private var replacement: Active? = null
@@ -71,6 +72,8 @@ class ExecutionHost(
     private val pluginError = MutableStateFlow<String?>(null)
     val lastPluginError = pluginError.asStateFlow()
     private val installed = MutableStateFlow(PluginSet())
+    val plugins: List<PluginDescriptor> get() = installed.value.descriptors.toList()
+    val commands: List<PluginCommandDescriptor> get() = installed.value.commandDescriptors.toList()
     private var pending: PluginSet? = null
     private val loader = PluginLoader(binding, pluginGrants, registrations.map { it.tool.name }.toSet()) {
         pluginError.value = it
@@ -89,7 +92,9 @@ class ExecutionHost(
     private val session = AgentSession(
         manager,
         LoopConfig(
-            model, stream, thinkingLevel, options = options, hooks = hooks,
+            model, stream, thinkingLevel, options = options,
+            hooks = if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
+                else hooks.withPlugins { installed.value.interceptors },
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null },
             finalizeMessage = { message -> attachNestedCalls(message) }
         ),
@@ -107,8 +112,11 @@ class ExecutionHost(
     ))
 
     init {
-        if (pluginGrants.isNotEmpty()) session.subscribe { event, _ ->
-            for (listener in installed.value.listeners) listener(event)
+        if (pluginGrants.isNotEmpty()) session.subscribe { event, signal ->
+            // Plugin observers wait on the attempt signal so stop can release a hung delivery.
+            // Host renderers stay on session.subscribe and still receive the same events.
+            // Copy live observers first so a mid-round unsubscribe applies on the next dispatch.
+            for (listener in installed.value.listeners.liveSnapshot()) signal.awaitObserver { listener(event) }
         }
     }
 
@@ -116,11 +124,20 @@ class ExecutionHost(
     fun effectOf(name: String): Effect? = registeredEffects.value[name]
 
     /** Stage the complete graph in isolation. An active attempt keeps its original tools and subscriptions. */
-    suspend fun reloadPlugins(plugins: List<HostPlugin>): PluginHandle {
+    suspend fun reloadPlugins(plugins: List<HostPlugin>): PluginHandle =
+        reloadSources(plugins.map(PluginSource::bundled))
+
+    // Serialize imports without holding the prompt lock. A slow older load cannot replace a newer one.
+    suspend fun reloadSources(sources: List<PluginSource>): PluginHandle {
+        val plan = sources.toList()
+        return staging.withLock { installSources(plan) }
+    }
+
+    private suspend fun installSources(sources: List<PluginSource>): PluginHandle {
         val caller = currentCoroutineContext()
         caller.ensureActive()
         control.withLock { check(!closed) { "Session is closed" } }
-        val candidate = loader.prepare(plugins)
+        val candidate = loader.prepare(sources)
         val token = candidate.token
         val previous = try {
             control.withLock {
@@ -204,6 +221,17 @@ class ExecutionHost(
 
     suspend fun compact(instructions: String? = null): CompactionResult? =
         own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }
+
+    /** Invoke a granted plugin command from the host. Prompt text and model output never dispatch commands. */
+    suspend fun invokeCommand(name: String, args: String = ""): String =
+        own(Active(binding.sessionId, acceptsMessages = false)) { run ->
+            requirePluginCommandName(name)
+            val command = installed.value.commands.firstOrNull { it.descriptor.name == name }
+            requireNotNull(command) { "Command not found: $name" }
+            run.signal.awaitCallback {
+                command.handler(PluginCommandCall(args, binding, run.attempt.id, run.signal))
+            }
+        }
 
     suspend fun stop(expected: Attempt): Boolean = control.withLock {
         val run = active ?: return@withLock false

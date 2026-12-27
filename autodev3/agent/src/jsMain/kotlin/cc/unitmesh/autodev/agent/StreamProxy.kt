@@ -1,198 +1,138 @@
+@file:OptIn(ExperimentalJsExport::class)
+
 package cc.unitmesh.autodev.agent
 
-import cc.unitmesh.autodev.ai.streamjson.JsToolCallArgumentsStream
-import kotlinx.coroutines.await
-import kotlin.js.Promise
+import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.provider.ChatHttpRequest
+import cc.unitmesh.autodev.ai.provider.ChatHttpTransport
+import cc.unitmesh.autodev.ai.provider.FetchChatHttpTransport
+import kotlinx.serialization.json.*
 import kotlin.js.json
-import kotlin.math.roundToInt
 
-private const val ABORTED = "Request aborted by user"
-private val proxyOptions = listOf(
-    "temperature", "samplingParams", "maxTokens", "reasoning", "cacheRetention", "sessionId",
-    "disableContinuation", "headers", "metadata", "transport", "thinkingBudgets", "maxRetryDelayMs",
+/** Use the event queue from the AI module linked into this agent's own JS runtime. */
+@JsExport
+fun jsProxyEvents(): JsEventStream = JsEventStream(
+    { event: dynamic -> event.type == "done" || event.type == "error" },
+    { event: dynamic -> if (event.type == "done") event.message else event.error },
+    timed = true, explicitEnd = true,
 )
 
-private suspend fun awaitProxy(promise: Promise<dynamic>): dynamic = promise.await()
-
-private suspend fun fetchProxy(model: dynamic, context: dynamic, options: dynamic): dynamic {
-    val forwarded = json()
-    for (key in proxyOptions) forwarded[key] = options[key]
-    val request = json(
-        "method" to "POST",
-        "headers" to json(
-            "Authorization" to "Bearer ${options.authToken}",
-            "Content-Type" to "application/json",
-        ),
-        "body" to JSON.stringify(json("model" to model, "context" to context, "options" to forwarded)),
-        "signal" to options.signal,
-    )
-    val response = awaitProxy(js("globalThis").fetch("${options.proxyUrl}/api/stream", request))
-    if (response.ok != true) {
-        val detail = try {
-            awaitProxy(response.json())?.error as? String
-        } catch (_: dynamic) {
-            null
-        }
-        val description = detail?.takeIf { it.isNotEmpty() } ?: "${response.status} ${response.statusText}"
-        error("Proxy error: $description")
-    }
-    return response.body.getReader()
-}
-
-private fun proxyMessage(model: dynamic): dynamic = json(
-    "role" to "assistant",
-    "stopReason" to "pending",
-    "content" to js("[]"),
-    "api" to model.api,
-    "provider" to model.provider,
-    "model" to model.id,
-    "usage" to json(
-        "input" to 0, "output" to 0, "cacheRead" to 0, "cacheWrite" to 0, "totalTokens" to 0,
-        "cost" to json("input" to 0, "output" to 0, "cacheRead" to 0, "cacheWrite" to 0, "total" to 0),
-    ),
-    "timestamp" to js("Date.now()"),
+@JsExport
+fun jsAgentEvents(): JsEventStream = JsEventStream(
+    { event: dynamic -> event.type == "agent_end" },
+    { event: dynamic -> event.messages },
+    explicitEnd = true,
 )
 
-private class ProxyEvents(val message: dynamic, private val emit: (dynamic) -> Unit) {
-    private val calls = mutableMapOf<Int, JsToolCallArgumentsStream>()
-    private val started: Double = js("performance.now()")
-    var complete = false
-        private set
+/** Project immutable snapshots without serializing growing strings again on every delta. */
+private class ProxyValues {
+    private val exported: dynamic = js("new WeakMap()")
+    private var live: dynamic = null
 
-    fun finish(reason: String, failed: Boolean, detail: dynamic) {
-        complete = true
-        message.stopReason = reason
-        val now: Double = js("performance.now()")
-        message.durationMs = (now - started).roundToInt().coerceAtLeast(0)
-        if (failed) {
-            message.errorMessage = detail
-            emit(json("type" to "error", "reason" to reason, "error" to message))
-        } else {
-            emit(json("type" to "done", "reason" to reason, "message" to message))
+    private fun native(value: JsonElement): dynamic {
+        if (value is JsonPrimitive) return if (value.isString) value.content else asJs(value)
+        if (exported.has(value) as Boolean) return exported.get(value)
+        val result: dynamic = if (value is JsonArray) Array<Any?>(value.size) { native(value[it]) }
+        else {
+            val block: dynamic = js("({})")
+            for ((name, element) in value.jsonObject) {
+                val field = native(element)
+                if (name == "__proto__") {
+                    js("Object.defineProperty(block, name, { value: field, enumerable: true, writable: true, configurable: true })")
+                } else block[name] = field
+            }
+            block
         }
+        exported.set(value, result)
+        return result
     }
 
-    fun line(line: String) {
-        if (!line.startsWith("data: ")) return
-        val data = line.substring(6).trim()
-        if (data.isEmpty()) return
-        val wire = JSON.parse<dynamic>(data)
-        val type = wire.type as String
-        when (type) {
-            "start" -> emit(json("type" to type, "partial" to message))
-            "done", "error" -> {
-                message.usage = wire.usage
-                if (wire.providerThinkingLevel !== undefined) message.providerThinkingLevel = wire.providerThinkingLevel
-                finish(wire.reason, type == "error", wire.errorMessage)
+    // Only this JS view is live. Retained Kotlin frames always refer to their original snapshots.
+    fun event(frame: AssistantFrame): dynamic {
+        val event = native(frame.fields)
+        val index = event.contentIndex as? Int
+        if (live == null) live = native(frame.partial.fields)
+        if (index != null) {
+            val next = native(frame.partial.content.jsonArray[index])
+            val block = live.content[index]
+            if (block == null || frame.type == "toolcall_delta") {
+                live.content[index] = next
+            } else if (frame.type == "text_end") {
+                block.textSignature = next.textSignature
+            } else if (frame.type == "thinking_end") {
+                block.thinkingSignature = next.thinkingSignature
+            } else {
+                // Preserve block identity without invoking prototype setters on provider metadata.
+                js("Object.defineProperties(block, Object.getOwnPropertyDescriptors(next))")
             }
-            "text_start", "text_delta", "text_end", "thinking_start", "thinking_delta", "thinking_end",
-            "toolcall_start", "toolcall_delta", "toolcall_end" -> contentEvent(type, wire)
-            else -> console.warn("Unhandled proxy event type: $type")
+            if (frame.type == "toolcall_end") event.toolCall = live.content[index]
         }
+        event.type = frame.type
+        event.partial = live
+        return event
     }
 
-    private fun contentEvent(type: String, wire: dynamic) {
-        val index = wire.contentIndex as Int
-        val blocks = message.content
-        val block = blocks[index]
-        val event = json("type" to type, "contentIndex" to index, "partial" to message)
-        when (type) {
-            "toolcall_start" -> {
-                blocks[index] = json(
-                    "type" to "toolCall", "id" to wire.id, "name" to wire.toolName, "arguments" to json(),
-                )
-                calls[index] = JsToolCallArgumentsStream()
-            }
-            "toolcall_delta" -> {
-                val parser = calls[index]
-                if (parser == null || block?.type != "toolCall") error("Received toolcall_delta for non-toolCall content")
-                val args = parser.append(wire.delta)
-                blocks[index] = js("Object").assign(json(), block, json("arguments" to args))
-                event["delta"] = wire.delta
-            }
-            "toolcall_end" -> {
-                if (block?.type != "toolCall") return
-                js("Object").assign(block, wire.toolCall)
-                calls.remove(index)
-                event["toolCall"] = block
-            }
-            else -> {
-                val kind = type.substringBefore('_')
-                when (type.substringAfter('_')) {
-                    "start" -> blocks[index] = json("type" to kind, kind to "")
-                    "delta" -> {
-                        check(block?.type == kind) { "Received $type for non-$kind content" }
-                        block[kind] = block[kind] + wire.delta
-                        event["delta"] = wire.delta
-                    }
-                    "end" -> {
-                        check(block?.type == kind) { "Received $type for non-$kind content" }
-                        block["${kind}Signature"] = wire.contentSignature
-                        event["content"] = block[kind]
-                    }
-                }
-            }
+    fun finish(result: Message): dynamic {
+        if (live == null) live = native(result.fields)
+        for ((name, value) in result.fields) if (name != "content") live[name] = native(value)
+        if (result.stopReason == StopReason.ERROR || result.stopReason == StopReason.ABORTED) {
+            if ("errorMessage" !in result.fields) live.errorMessage = undefined
         }
-        emit(event)
+        return live
     }
 }
 
+private val phrase = Regex("[A-Za-z]{1,24}(?:[ -][A-Za-z]{1,24}){0,7}")
+private val sensitive = Regex("bearer|password|secret|token|credential|api[ -]?key", RegexOption.IGNORE_CASE)
+
+/** Fetch exposes an untrusted reason phrase, which may even contain echoed credentials. */
+private fun safeStatus(raw: String, token: String): String? =
+    raw.takeIf { it.length <= 64 && phrase.matches(it) && !it.contains(token, true) && !sensitive.containsMatchIn(it) }
+
+/** Only bridge the native signal, serializable inputs and the final iterator event. */
 internal suspend fun runProxy(
-    model: dynamic,
-    context: dynamic,
-    options: dynamic,
-    emit: (dynamic) -> Unit,
+    model: dynamic, context: dynamic, options: dynamic, emit: (dynamic) -> Unit,
 ): dynamic {
-    val events = ProxyEvents(proxyMessage(model), emit)
-    val signal = options.signal
-    var reader: dynamic = null
-    var ended = false
-    fun cancelReader(reason: String) {
-        if (reader == null || ended) return
-        ended = true
-        reader.cancel(reason).catch { _: dynamic -> Unit }
-    }
-    val abort: () -> Unit = { cancelReader(ABORTED) }
-    signal?.addEventListener("abort", abort)
+    val native = options.signal
+    val signal = AbortSignal { native?.aborted == true }
+    val cancel: () -> Unit = { signal.abort() }
+    native?.addEventListener("abort", cancel)
     try {
-        reader = fetchProxy(model, context, options)
-        val decoder = js("new TextDecoder()")
-        val streaming = json("stream" to true)
-        val pending = StringBuilder()
-        while (!events.complete) {
-            if (signal?.aborted == true) error(ABORTED)
-            val chunk = awaitProxy(reader.read())
-            if (signal?.aborted == true) error(ABORTED)
-            if (chunk.done == true) {
-                ended = true
-                pending.append(decoder.decode() as String)
-                events.line(pending.toString())
-                if (!events.complete) error("Connection closed by proxy server before the response completed")
-                break
-            }
-            // Only search the new chunk. A single large event can span many reads.
-            val text = decoder.decode(chunk.value, streaming) as String
-            var start = 0
-            while (!events.complete) {
-                val end = text.indexOf('\n', start)
-                if (end < 0) {
-                    pending.appendRange(text, start, text.length)
-                    break
-                }
-                pending.appendRange(text, start, end)
-                events.line(pending.toString())
-                pending.clear()
-                start = end + 1
+        val request = try {
+            val values = JsValues { native }
+            val wire = json()
+            for (key in proxyOptionKeys) if (options[key] !== undefined) wire[key] = options[key]
+            ModelRequest(values.model(model), values.messages(context.messages), signal, options = asObject(wire))
+        } catch (_: dynamic) {
+            // A cyclic value or a throwing toJSON must still settle the iterator without exposing the prompt.
+            val selected = Model(model?.id ?: "unknown", model?.provider ?: "unknown", model?.api ?: "unknown")
+            val message = asJs(Message.assistant(selected, emptyList(), StopReason.ERROR, error = "Invalid proxy request").fields)
+            emit(json("type" to "error", "reason" to "error", "error" to message))
+            return message
+        }
+        val url = options.proxyUrl as? String ?: ""
+        val token = options.authToken as? String ?: ""
+        var fallback: String? = null
+        var statusText: String? = null
+        val fetch = FetchChatHttpTransport { status, reason ->
+            if (status !in 200..299) {
+                fallback = "Proxy error: $status"
+                statusText = safeStatus(reason, token)
             }
         }
-    } catch (failure: dynamic) {
-        val reason = if (signal?.aborted == true) "aborted" else "error"
-        if (!events.complete) events.finish(reason, true, failure?.message ?: js("String")(failure))
+        // The JS API appends the path literally, including a caller-supplied trailing slash.
+        val provider = ProxyStream(url, token, ChatHttpTransport { wire, receive ->
+            fetch.post(ChatHttpRequest("$url/api/stream", wire.headers, wire.body), receive)
+        })
+        val output = ProxyValues()
+        val result = provider.stream(request) { frame -> emit(output.event(frame)) }
+        val message = output.finish(result)
+        if (statusText != null && message.errorMessage == fallback) message.errorMessage = "$fallback $statusText"
+        val reason = message.stopReason
+        if (reason == "error" || reason == "aborted") emit(json("type" to "error", "reason" to reason, "error" to message))
+        else emit(json("type" to "done", "reason" to reason, "message" to message))
+        return message
     } finally {
-        signal?.removeEventListener("abort", abort)
-        // A terminal event can arrive before the server closes the response.
-        cancelReader("Proxy stream finished")
-        reader?.releaseLock()
+        native?.removeEventListener("abort", cancel)
     }
-    return events.message
 }

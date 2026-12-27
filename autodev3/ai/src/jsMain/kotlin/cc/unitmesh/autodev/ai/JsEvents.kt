@@ -26,45 +26,76 @@ class JsSseDecoder {
 
 /** JS consumers can wait for a final result without draining the async iterator first. */
 @JsExport
-open class JsEventStream(private val complete: dynamic, private val extract: dynamic, private val timed: Boolean = false) {
+open class JsEventStream(
+    private val complete: dynamic,
+    private val extract: dynamic,
+    private val timed: Boolean = false,
+    private val explicitEnd: Boolean = false,
+) {
     private val queue = ArrayDeque<dynamic>()
-    private val pending = ArrayDeque<(dynamic) -> Unit>()
+    private val pending = ArrayDeque<(dynamic, Boolean) -> Unit>()
     private var resolve: dynamic = null
-    private val result = Promise<dynamic> { accept, _ -> resolve = accept }
+    private var reject: dynamic = null
+    private val result = Promise<dynamic> { accept, fail ->
+        resolve = accept
+        reject = fail
+    }
     private var done = false
+    private var failed = false
+    private var failure: dynamic = null
     private val started = nowMs()
     private val tick: Double = js("performance.now()")
 
     fun push(event: dynamic) {
         if (done) return
         val last = complete(event) == true
-        val value = if (last) extract(event) else undefined
+        if (last) finish(extract(event))
         if (pending.isEmpty()) queue.addLast(event)
-        else pending.removeFirst()(item(event))
-        if (last) end(value)
+        else pending.removeFirst()(item(event), false)
+        // Some provider adapters only push a terminal frame. Agent producers also call end().
+        if (last && !explicitEnd) closeReaders()
     }
 
-    fun end(value: dynamic = undefined) {
-        if (done) return
-        done = true
+    private fun finish(value: dynamic) {
+        // An earlier end() may have closed iteration without settling the result promise.
         if (value !== undefined) {
-            if (timed && value.durationMs === undefined && value.timestamp >= started.toDouble()) {
+            if (!done && timed && value.durationMs === undefined && !(value.timestamp < started.toDouble())) {
                 val current: Double = js("performance.now()")
                 value.durationMs = (current - tick).roundToInt().coerceAtLeast(0)
             }
             resolve(value)
         }
-        while (pending.isNotEmpty()) pending.removeFirst()(item(undefined, true))
+        done = true
+    }
+
+    fun end(value: dynamic = undefined) {
+        finish(value)
+        closeReaders()
+    }
+
+    private fun closeReaders() {
+        while (pending.isNotEmpty()) pending.removeFirst()(item(undefined, true), false)
+    }
+
+    /** A failed host callback rejects both pending reads and result(), after any queued events. */
+    fun fail(error: dynamic) {
+        if (done) return closeReaders()
+        done = true
+        failed = true
+        failure = error
+        reject(error)
+        while (pending.isNotEmpty()) pending.removeFirst()(error, true)
     }
 
     fun result(): Promise<dynamic> = result
     private fun item(value: dynamic, finished: Boolean = false) = json("value" to value, "done" to finished)
 
-    fun next(): Promise<dynamic> = Promise { accept, _ ->
+    fun next(): Promise<dynamic> = Promise { accept, reject ->
         when {
             queue.isNotEmpty() -> accept(item(queue.removeFirst()))
+            failed -> reject(failure)
             done -> accept(item(undefined, true))
-            else -> pending.addLast(accept)
+            else -> pending.addLast { value, error -> if (error) reject(value) else accept(value) }
         }
     }
 }

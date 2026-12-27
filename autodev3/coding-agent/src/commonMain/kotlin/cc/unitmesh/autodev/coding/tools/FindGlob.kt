@@ -5,6 +5,9 @@ class FindGlob(pattern: String, root: String, windows: Boolean = false) {
     private fun String.slashes(windows: Boolean) = if (windows) replace('\\', '/') else this
 
     private val glob = pattern.slashes(windows).replaceFirst(Regex("^(?:\\./)+"), "")
+    init {
+        checkGlob(glob, windows)
+    }
     private val basename = '/' !in glob
     private val absolute = glob.startsWith('/') || (windows && glob.getOrNull(1) == ':' && glob.getOrNull(2) == '/')
     private val prefix = if (absolute) root.slashes(windows).trimEnd('/') + "/" else ""
@@ -47,6 +50,35 @@ private inline fun <T : Any> List<T?>.match(length: Int, accepts: (T, Int) -> Bo
     }
     while (token < size && this[token] == null) token++
     return token == size
+}
+
+// Reject the same parse failures fd reports, without spawning a shell or fd.
+private fun checkGlob(pattern: String, windows: Boolean) {
+    var i = 0
+    var braces = 0
+    fun fail(reason: String): Nothing = error("error parsing glob '$pattern': $reason")
+    while (i < pattern.length) {
+        when (pattern[i++]) {
+            '\\' -> if (!windows) {
+                if (i >= pattern.length) fail("dangling '\\'")
+                i++
+            }
+            '[' -> {
+                if (i < pattern.length && pattern[i] in "!^") i++
+                // A ']' immediately after '[' or '[!' is a literal, so '[]' is still unclosed.
+                if (i < pattern.length && pattern[i] == ']') i++
+                val end = pattern.indexOf(']', i)
+                if (end < 0) fail("unclosed character class; missing ']'")
+                i = end + 1
+            }
+            '{' -> braces++
+            '}' -> {
+                if (braces == 0) fail("unopened alternate group; missing '{'")
+                braces--
+            }
+        }
+    }
+    if (braces > 0) fail("unclosed alternate group; missing '}'")
 }
 
 private typealias CharacterTest = (Char) -> Boolean

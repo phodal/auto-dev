@@ -44,7 +44,9 @@ internal fun tool(
     mode: ExecutionMode = ExecutionMode.PARALLEL,
     prepare: (JsonObject) -> JsonObject = { it },
     execute: suspend OperationContext.(JsonObject, ToolUpdate) -> ToolResult
-) = AgentTool(ToolDeclaration(name, description, schema), mode, prepare) { id, args, signal, update ->
+) = AgentTool(ToolDeclaration(name, description, schema), mode, { raw ->
+    prepare(raw as? JsonObject ?: error("Expected object arguments for $name"))
+}) { id, args, signal, update ->
     val context = OperationContext(id, signal)
     context.checkActive()
     try {
@@ -76,6 +78,16 @@ internal fun textResult(
     if (error) put("isError", true)
 })
 
+private fun readImageResult(shown: String, mimeType: String, processed: ProcessedReadImage) = ToolResult(buildJsonObject {
+    val note = readImageNote(shown, mimeType, processed)
+    val content = buildJsonArray {
+        add(textBlock(note))
+        if (processed.ok) add(imageBlock(processed.data, processed.mimeType))
+    }
+    put("content", content)
+    put("structuredContent", if (processed.ok) imageStructured(processed.data, processed.mimeType, note) else JsonPrimitive(note))
+})
+
 fun createReadTool(files: FileOperations) = tool(
     "read", READ_DESCRIPTION, readParameters()
 ) { args, _ ->
@@ -83,8 +95,12 @@ fun createReadTool(files: FileOperations) = tool(
     val offset = args.integer("offset", 1).coerceAtLeast(1)
     val limit = args.integer("limit", Int.MAX_VALUE)
     require(limit >= 0) { "limit must be non-negative" }
-    val raw = files.read(path, this)
+    val bytes = files.readBytes(path, this)
     checkActive()
+    val mime = detectSupportedImageMimeType(sniffBytes(bytes))
+    if (mime != null) return@tool readImageResult(path, mime, processReadImage(bytes, mime))
+    require(0.toByte() !in bytes) { "Unsupported binary file" }
+    val raw = bytes.decodeToString(throwOnInvalidSequence = true)
     val starts = lineStarts(raw)
     val total = starts.lastIndex + if (raw.isEmpty() || raw.endsWith('\n')) 1 else 0
     require(offset <= total) { "Offset $offset is beyond end of file ($total lines total)" }

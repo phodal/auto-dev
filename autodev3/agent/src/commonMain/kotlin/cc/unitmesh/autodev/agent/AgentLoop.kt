@@ -4,6 +4,18 @@ import cc.unitmesh.autodev.ai.*
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+/** Some stream sources own resources until the consumer acknowledges the final message. */
+internal fun interface ScopedModelStream : ModelStream {
+    suspend fun consume(
+        request: ModelRequest,
+        emit: suspend (AssistantFrame) -> Unit,
+        finish: suspend (Message) -> Message,
+    ): Message
+
+    override suspend fun stream(request: ModelRequest, emit: suspend (AssistantFrame) -> Unit): Message =
+        consume(request, emit) { it }
+}
+
 /** A stateless run. The caller owns history and receives only messages added by this run. */
 suspend fun runAgentLoop(
     prompts: List<Message>,
@@ -104,7 +116,7 @@ private class Loop(
     private suspend fun request(initial: Boolean): Message {
         // A cancelled preflight never starts inference. Once admitted, queued turns go through
         // the stream with the same signal so the provider can settle outstanding input.
-        if (initial && signal.aborted) {
+        if (initial && signal.aborted && !config.forwardInitialAbort) {
             val stopped = Message.assistant(model, emptyList(), StopReason.ABORTED, error = "Request aborted")
             emit(AgentEvent.MessageStart(stopped))
             emit(AgentEvent.MessageEnd(stopped))
@@ -114,7 +126,7 @@ private class Loop(
         val messages = config.convertToLlm(transformed)
         val request = ModelRequest(model, messages, signal, level, config.sessionId, config.options)
         var started = false
-        val answer = config.stream.stream(request) { frame ->
+        suspend fun receive(frame: AssistantFrame) {
             when (frame.type) {
                 "start" -> {
                     started = true
@@ -126,10 +138,16 @@ private class Loop(
                     if (started) emit(AgentEvent.MessageUpdate(frame))
             }
         }
-        val message = Message(JsonObject(answer.fields + ("thinkingLevel" to JsonPrimitive(level))))
-        if (!started) emit(AgentEvent.MessageStart(message))
-        val final = config.finalizeMessage(message)
-        emit(AgentEvent.MessageEnd(final))
-        return final
+        suspend fun finish(answer: Message): Message {
+            val message = if (answer.fields.string("thinkingLevel") == level) answer
+                else Message(JsonObject(answer.fields + ("thinkingLevel" to JsonPrimitive(level))))
+            if (!started) emit(AgentEvent.MessageStart(message))
+            val final = config.finalizeMessage(message)
+            emit(AgentEvent.MessageEnd(final))
+            return final
+        }
+        val stream = config.stream
+        return if (stream is ScopedModelStream) stream.consume(request, ::receive, ::finish)
+            else finish(stream.stream(request, ::receive))
     }
 }

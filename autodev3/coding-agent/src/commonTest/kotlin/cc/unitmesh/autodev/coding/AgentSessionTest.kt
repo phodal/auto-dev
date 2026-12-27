@@ -62,6 +62,32 @@ class AgentSessionTest {
         assertEquals(3, restored.stats().userMessages)
     }
 
+    @Test fun sessionToolsAreDeclaredInTheFirstBranchAndSurviveReopen() = runTest {
+        val requests = mutableListOf<List<Message>>()
+        val config = LoopConfig(model, ModelStream { request, _ ->
+            requests.add(request.messages)
+            reply("done")
+        })
+        val read = tool("read")
+        val agent = Agent(config)
+        val initial = AgentSession(history, config, tools = listOf(read), systemPrompt = "instructions", existingAgent = agent)
+        assertEquals(0, history.entryCount)
+        initial.prompt("first")
+        initial.dispose()
+        val restored = AgentSession(history, config, tools = listOf(read))
+        restored.prompt("second")
+        restored.dispose()
+        assertEquals(2, requests.size)
+        for (request in requests) {
+            assertEquals("instructions", Transcript.systemPrompt(request))
+            assertEquals(setOf("read"), Transcript.tools(request).keys)
+            assertEquals(1, request.count { it.fields.containsKey("toolsAdded") })
+        }
+        val persisted = history.buildSessionProjection().context.messages.map(::Message)
+        assertEquals(setOf("read"), Transcript.tools(persisted).keys)
+        assertEquals(1, persisted.count { it.fields.containsKey("toolsAdded") })
+    }
+
     @Test fun failedJournalAppendNeverBecomesAToolCallOrAnInMemoryReply() = runTest {
         var called = 0
         var rejected = true

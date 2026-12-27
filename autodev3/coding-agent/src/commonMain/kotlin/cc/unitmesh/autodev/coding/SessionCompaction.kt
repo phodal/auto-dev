@@ -37,6 +37,8 @@ internal class SessionCompaction(
     private val manager: SessionManager,
     private val policy: () -> CompactionPolicy?,
     private val model: () -> Model,
+    private val lookupModel: ((String, String) -> Model?)?,
+    private val projectBranch: () -> SessionProjection,
     private val refresh: () -> Unit
 ) {
     private val listeners = MutableStateFlow<Set<suspend (CompactionEvent) -> Unit>>(emptySet())
@@ -99,6 +101,8 @@ internal class SessionCompaction(
     }
 
     suspend fun beforeRequest(signal: AbortSignal) {
+        // The next virtual request's window is only known once its route has been selected.
+        if (isVirtualModel(model())) return
         val settings = policy()?.settings ?: return
         val window = contextWindow?.takeIf { it > 0 } ?: return
         if (!settings.enabled || signal.aborted || manager.leafEntry?.type == "compaction") return
@@ -117,8 +121,14 @@ internal class SessionCompaction(
     ): Boolean {
         val config = policy() ?: return false
         if (!config.settings.enabled || (skipAborted && message.stopReason == StopReason.ABORTED)) return false
-        val model = model()
-        val window = contextWindow
+        val selected = model()
+        val routed = isVirtualModel(selected)
+        val model = if (!routed) selected else {
+            val provider = message.fields.string("provider") ?: return false
+            val id = message.fields.string("model") ?: return false
+            lookupModel?.invoke(provider, id)?.takeUnless { isVirtualModel(it) } ?: return false
+        }
+        val window = if (routed) model.fields.string("contextWindow")?.toIntOrNull() else contextWindow
         val branch = manager.getBranch()
         val checkpoint = branch.indexOfLast { it.type == "compaction" }
         val index = branch.indexOfLast { if (sourceId != null) it.entryId == sourceId else it.message == message.fields }
@@ -135,7 +145,7 @@ internal class SessionCompaction(
         }
         if (stale(message, index)) return false
         val sameModel = message.fields.string("provider") == model.provider && message.fields.string("model") == model.id
-        val projection = manager.buildSessionProjection()
+        val projection = if (routed) projectBranch() else manager.buildSessionProjection()
         val projected = index < 0 || projection.entries.any {
             it.sourceEntry.entryId == branch[index].entryId && it.messages.any { item -> item.string("role") == "assistant" }
         }

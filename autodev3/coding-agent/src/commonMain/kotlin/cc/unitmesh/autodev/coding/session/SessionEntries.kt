@@ -51,18 +51,50 @@ internal fun newHeader(cwd: String, id: String?, parentSession: String?) = build
     parentSession?.let { put("parentSession", it) }
 }
 
-internal fun parseSessionLine(line: String): JsonObject? = try {
-    if (line.isBlank()) null else Json.parseToJsonElement(line) as? JsonObject
-} catch (_: IllegalArgumentException) {
-    null
+// A bare CR is not a JSONL record boundary. Match the streaming file reader.
+fun parseSessionEntries(content: String): List<JsonObject> =
+    content.splitToSequence('\n').mapNotNull(::parseSessionLine).toList()
+
+private fun JsonObject.requiredString(key: String): String =
+    requireNotNull((get(key) as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content) {
+        "Missing or invalid session $key"
+    }
+
+private fun JsonElement.integerValue(): Int? {
+    if (this !is JsonPrimitive) return null
+    if (isString) return content.toIntOrNull()
+    val number = doubleOrNull ?: return null
+    return number.toInt().takeIf { it.toDouble() == number }
 }
 
-fun parseSessionEntries(content: String): List<JsonObject> =
-    content.lineSequence().mapNotNull(::parseSessionLine).toList()
+// Syntax errors are skipped per line. A parsed record with ambiguous identity
+// must not become a leaf or cause a migration to rewrite a disconnected tree.
+private fun validateStoredEntries(entries: List<JsonObject>): Int {
+    val headerIndex = entries.indexOfFirst { it.type == "session" }
+    if (headerIndex < 0) return 1
+    val header = entries[headerIndex]
+    header.requiredString("id")
+    val version = header["version"]?.let {
+        requireNotNull(it.integerValue()?.takeIf { n -> n >= 1 }) { "Invalid session version" }
+    } ?: 1
+    val seen = mutableSetOf<String>()
+    for ((index, entry) in entries.withIndex()) {
+        if (entry.requiredString("type") == "session") {
+            require(index == headerIndex) { "Duplicate session header" }
+        } else if (version >= 2) {
+            val id = entry.requiredString("id")
+            require(entry["parentId"] == JsonNull || entry.requiredString("parentId") in seen) {
+                "Unknown session parent"
+            }
+            require(seen.add(id)) { "Duplicate session entry id" }
+        }
+    }
+    return version
+}
 
 /** Upgrade a file snapshot, leaving the caller's JSON objects intact. */
 fun migrateSessionEntries(entries: List<JsonObject>): List<JsonObject> {
-    val version = entries.firstOrNull { it.type == "session" }?.text("version")?.toIntOrNull() ?: 1
+    val version = validateStoredEntries(entries)
     if (version >= CURRENT_SESSION_VERSION) return entries
 
     val used = mutableSetOf<String>()
@@ -79,7 +111,7 @@ fun migrateSessionEntries(entries: List<JsonObject>): List<JsonObject> {
             fields["parentId"] = JsonPrimitive(previous)
             previous = ids[index]
             if (entry.type == "compaction") {
-                val keep = entry.text("firstKeptEntryIndex")?.toIntOrNull()
+                val keep = entry["firstKeptEntryIndex"]?.integerValue()
                 if (keep != null) {
                     fields.remove("firstKeptEntryIndex")
                     ids.getOrNull(keep)?.let { fields["firstKeptEntryId"] = JsonPrimitive(it) }

@@ -23,7 +23,10 @@ fun jsContentText(content: dynamic, separator: String = "\n") =
 
 @JsExport fun normalizeContext(context: dynamic): dynamic {
     val header = Transcript.initial(context.systemPrompt as? String, declarations(context.tools))
-    return json("messages" to (listOfNotNull(header) + history(context.messages)).export())
+    // The host retains message identity. Prepending a system header never mutates the caller's array.
+    val messages = if (header == null) context.messages
+        else arrayOf<Any?>(output(header.fields)).asDynamic().concat(context.messages)
+    return json("messages" to messages)
 }
 
 @JsExport fun getCurrentTools(values: dynamic): dynamic =
@@ -40,6 +43,9 @@ fun jsContentText(content: dynamic, separator: String = "\n") =
 
 @JsExport fun collapseSystemMessages(context: dynamic): dynamic =
     json("messages" to Transcript.collapse(history(context.messages)).export())
+
+@JsExport fun resolveTranscript(context: dynamic, supportsMidConvoSystemMessages: dynamic = undefined): dynamic =
+    if (supportsMidConvoSystemMessages == true) context else collapseSystemMessages(context)
 
 @JsExport fun toToolDeclaration(tool: dynamic): dynamic = output(declaration(tool).toJson())
 

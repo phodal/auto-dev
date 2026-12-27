@@ -4,7 +4,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlin.math.ceil
+import kotlin.math.pow
 import kotlin.random.Random
 import kotlin.time.Instant
 
@@ -18,6 +21,19 @@ class ProviderRequestException(
 ) : Exception(message, cause)
 
 class ProviderRequestAbortedException : CancellationException("Request aborted")
+
+/** Only the status and timing are safe for delivery to the session journal. */
+internal class RetryDelayExceeded(
+    val limit: String,
+    val status: Int?,
+    cause: ProviderRequestException
+) : IllegalStateException("$limit. ${cause.message}", cause) {
+    val diagnostic: String get() = when (status) {
+        429 -> "$limit. HTTP 429 (rate limited)"
+        null -> limit
+        else -> "$limit. HTTP $status"
+    }
+}
 
 data class ProviderRetryOptions(
     val maxRetries: Number = 0,
@@ -66,26 +82,67 @@ private fun ProviderRequestException.retryable(): Boolean = when (header("x-shou
     }
 }
 
+private val codexQuota = Regex(
+    "GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|" +
+        "insufficient_quota|out of budget|quota exceeded|billing", RegexOption.IGNORE_CASE
+)
+private val codexTransient = Regex(
+    "rate.?limit|overloaded|service.?unavailable|upstream.?connect|connection.?refused", RegexOption.IGNORE_CASE
+)
+private val codexUsage = Regex("usage_limit_reached|usage_not_included|rate_limit_exceeded", RegexOption.IGNORE_CASE)
+
+internal fun codexConnectionFailure(name: String?, message: String): ProviderRequestException? {
+    if (name == "AbortError" || message == "Request was aborted" || "usage limit" in message) return null
+    return ProviderRequestException("Connection failed")
+}
+
+/** Codex SSE consults retry headers only for transient HTTP errors. Other failures go
+ * through its connection backoff unless the decoded error reports a usage limit.
+ * Never put the response text into an exception or diagnostic. */
+internal fun codexRetryFailure(
+    status: Int, headers: Map<String, String>, text: String,
+): ProviderRequestException? {
+    if (status == 429 && codexQuota.containsMatchIn(text)) return null
+    if (status == 429 || status == 500 || status in 502..504 || codexTransient.containsMatchIn(text)) {
+        return ProviderRequestException("HTTP $status", status, headers)
+    }
+    val error = try {
+        (Json.parseToJsonElement(text) as? JsonObject)?.get("error") as? JsonObject
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    val code = error?.string("code")?.ifEmpty { null } ?: error?.string("type").orEmpty()
+    if (codexUsage.containsMatchIn(code) || "usage limit" in (error?.string("message") ?: text)) return null
+    return ProviderRequestException("HTTP $status", status)
+}
+
 private fun retryDelay(
     error: ProviderRequestException,
     retryIndex: Int,
     maxDelayMs: Double,
     dateDelay: (String) -> Double,
     random: () -> Double,
+    codexSse: Boolean,
 ): Double {
-    val milliseconds = error.header("retry-after-ms")?.let(::parseFloatPrefix)
+    fun number(value: String): Double {
+        if (!codexSse) return parseFloatPrefix(value)
+        return value.trim().ifEmpty { "0" }.toDoubleOrNull() ?: Double.NaN
+    }
+    val milliseconds = error.header("retry-after-ms")?.let(::number)
     val serverDelay = milliseconds?.takeIf { it.isFinite() } ?: error.header("retry-after")
         ?.takeIf { it.isNotEmpty() }?.let {
-            val seconds = parseFloatPrefix(it)
+            val seconds = number(it)
             if (seconds.isNaN()) dateDelay(it) else seconds * 1000
         }?.takeIf { it.isFinite() }
     if (serverDelay == null) {
+        if (codexSse) return 1000.0 * 2.0.pow(retryIndex)
         return providerBackoff.delayMs(retryIndex + 1) * (1 - random() * 0.25)
     }
     if (maxDelayMs > 0 && serverDelay > maxDelayMs) {
         val seconds = ceil(serverDelay / 1000).toLong()
         val maxSeconds = ceil(maxDelayMs / 1000).toLong()
-        throw IllegalStateException("Server requested ${seconds}s retry delay (max: ${maxSeconds}s). ${error.message}")
+        val status = if (codexSse) null else error.status?.toInt()
+        throw RetryDelayExceeded("Server requested ${seconds}s retry delay (max: ${maxSeconds}s)", status, error)
     }
     return serverDelay.coerceAtLeast(0.0)
 }
@@ -104,6 +161,7 @@ internal suspend fun <T> retryProviderRequest(
     random: () -> Double,
     wait: suspend (Double) -> Unit,
     classify: (Throwable) -> ProviderRequestException? = { it as? ProviderRequestException },
+    codexSse: Boolean = false,
     request: suspend () -> T,
 ): T {
     val limit = options.maxRetries.toDouble()
@@ -127,16 +185,16 @@ internal suspend fun <T> retryProviderRequest(
             val initialError = classify(failure) ?: throw failure
             initialError.status?.let { options.onErrorResponse(ProviderErrorResponse(it, initialError.headers)) }
             if (remaining <= 0) throw failure
-            val error = classify(failure) ?: throw failure
+            val error = if (codexSse) initialError else classify(failure) ?: throw failure
             val status = error.status?.toDouble()
-            if (!error.retryable() || (status != null && options.noRetryStatuses.any {
+            if ((!codexSse && !error.retryable()) || (status != null && options.noRetryStatuses.any {
                     val excluded = it.toDouble()
                     excluded == status || (excluded.isNaN() && status.isNaN())
                 })
             ) throw failure
-            val delayMs = retryDelay(error, retryIndex, maxDelay, dateDelay, random)
+            val delayMs = retryDelay(error, retryIndex, maxDelay, dateDelay, random, codexSse)
             remaining--
-            if (retryIndex < 4) retryIndex++
+            if (codexSse || retryIndex < 4) retryIndex++
             if (signal.aborted) throw ProviderRequestAbortedException()
             wait(delayMs)
             if (signal.aborted) throw ProviderRequestAbortedException()

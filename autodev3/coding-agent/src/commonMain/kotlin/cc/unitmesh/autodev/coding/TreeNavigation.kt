@@ -26,7 +26,9 @@ data class NavigationOptions(
     val customInstructions: String? = null,
     val replaceInstructions: Boolean = false,
     val label: String? = null,
-    val tokenBudget: Int = 0
+    val tokenBudget: Int = 0,
+    // Resolve a virtual model only after a host has declined to supply or cancel the summary.
+    val resolveTokenBudget: (suspend () -> Int)? = null
 )
 
 data class TreePreparation(
@@ -80,7 +82,8 @@ internal suspend fun SessionManager.navigate(
             else -> {
                 val result = generateBranchSummary(
                     abandoned, requireNotNull(summarizer) { "No model available for summarization" },
-                    signal, options.tokenBudget, decision.customInstructions ?: options.customInstructions,
+                    signal, options.resolveTokenBudget?.invoke() ?: options.tokenBudget,
+                    decision.customInstructions ?: options.customInstructions,
                     decision.replaceInstructions ?: options.replaceInstructions
                 )
                 NavigationSummary(result.summary, result.details.toJson(), result.usage)
