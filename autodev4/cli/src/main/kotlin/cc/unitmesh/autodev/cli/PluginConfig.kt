@@ -104,7 +104,8 @@ internal suspend fun Arguments.openAgent(
     val bound = routing?.let { bindPluginRouting(it, stamped, options) }
     val local = LocalCodingAgent.open(
         workspace, home, bound?.model ?: stamped, sessionId = sessionId, effects = effects, modelOptions = options,
-        loadProjectResources = resources, authorizer = authorizer, createIfMissing = create,
+        loadProjectResources = resources, loadProjectContext = projectContext,
+        authorizer = authorizer, createIfMissing = create,
         retryPolicy = RetryPolicy(), pluginGrants = plugins?.grants.orEmpty(),
         modelTargets = bound?.targets.orEmpty(), thinkingLevel = bound?.thinkingLevel ?: "off",
         automaticCompaction = resolved.settings(),

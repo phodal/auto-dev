@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,17 +52,7 @@ test("the packaged CLI rejects incomplete configuration and unsafe credential en
   assert.equal((await run(["--session", "--allow-write"])).status, 2);
 });
 
-test("CLI and ACP only load an explicit model file and never fall back to process credentials", async t => {
-  const root = await mkdtemp(join(tmpdir(), "autodev3-model-env-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const project = join(root, "project");
-  await mkdir(project);
-  const config = join(project, ".env");
-  await writeFile(config, "AUTODEV3_MODEL=deepseek-flash\nAUTODEV3_BASE_URL=https://api.deepseek.com\nDEEPSEEK_API_KEY=\n");
-  const rejected = await run(["acp", "--workspace", project, "--env-file", config], { AUTODEV3_API_KEY: "ambient" });
-  assert.equal(rejected.status, 2);
-  assert.match(rejected.err, /DEEPSEEK_API_KEY/);
-  assert.doesNotMatch(rejected.err, /ambient/);
+async function captureModel(t) {
   const sent = [];
   const server = createServer(async (request, response) => {
     let body = "";
@@ -74,6 +64,51 @@ test("CLI and ACP only load an explicit model file and never fall back to proces
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
+  return { server, sent };
+}
+
+test("project context is opt-in and the model only sees files inside the authorized workspace", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev3-context-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const config = join(project, ".autodev3");
+  await mkdir(config, { recursive: true });
+  await writeFile(join(root, "AGENTS.md"), "outside-parent");
+  await writeFile(join(project, "CLAUDE.md"), "claude-fallback");
+  await writeFile(join(project, "AGENTS.md"), "workspace-default");
+  await writeFile(join(project, "AGENTS.override.md"), "workspace-override");
+  await writeFile(join(config, "APPEND_SYSTEM.md"), "append-local");
+  await symlink(join(root, "AGENTS.md"), join(config, "SYSTEM.md"));
+  const { server, sent } = await captureModel(t);
+  const env = { AUTODEV3_MODEL: "local", AUTODEV3_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1" };
+  const args = ["--workspace", project, "--state-dir", join(root, "sessions")];
+  const conflict = await run([...args, "--project-context", "--no-resources", "hello"], env);
+  assert.equal(conflict.status, 2);
+  assert.equal(sent.length, 0);
+  for (const flags of [[], ["--project-context"]]) {
+    const result = await run([...args, ...flags, "hello"], env);
+    assert.equal(result.status, 0, result.err);
+  }
+  assert.equal(sent.length, 2);
+  const [plain, trusted] = sent.map(({ body }) => JSON.stringify(body.messages));
+  assert.doesNotMatch(plain, /workspace-override|workspace-default|claude-fallback|outside-parent|append-local/);
+  assert.match(trusted, /workspace-override/);
+  assert.match(trusted, /append-local/);
+  assert.doesNotMatch(trusted, /workspace-default|claude-fallback|outside-parent/);
+});
+
+test("CLI and ACP only load an explicit model file and never fall back to process credentials", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev3-model-env-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  await mkdir(project);
+  const config = join(project, ".env");
+  await writeFile(config, "AUTODEV3_MODEL=deepseek-flash\nAUTODEV3_BASE_URL=https://api.deepseek.com\nDEEPSEEK_API_KEY=\n");
+  const rejected = await run(["acp", "--workspace", project, "--env-file", config], { AUTODEV3_API_KEY: "ambient" });
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.err, /DEEPSEEK_API_KEY/);
+  assert.doesNotMatch(rejected.err, /ambient/);
+  const { server, sent } = await captureModel(t);
   await writeFile(config, "AUTODEV3_MODEL=local\nAUTODEV3_BASE_URL=http://127.0.0.1:" + server.address().port +
     "/v1\nDEEPSEEK_API_KEY=fixture-secret\n");
   const flags = ["--workspace", project, "--state-dir", join(root, "sessions")];

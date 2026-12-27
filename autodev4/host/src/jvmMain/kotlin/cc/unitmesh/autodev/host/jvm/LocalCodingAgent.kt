@@ -9,6 +9,7 @@ import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
+import cc.unitmesh.autodev.coding.prompt.PromptContextFile
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
@@ -121,6 +122,7 @@ class LocalCodingAgent private constructor(
             modelTargets: List<HostModelTarget> = emptyList(),
             thinkingLevel: String = "off",
             automaticCompaction: CompactionSettings? = null,
+            loadProjectContext: Boolean = false,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -132,6 +134,7 @@ class LocalCodingAgent private constructor(
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
+            val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
             val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
             try {
                 val host = ExecutionHost(
@@ -149,7 +152,9 @@ class LocalCodingAgent private constructor(
                             toolGuidelines = state.tools.associate { it.name to builtinContributions[it.name]?.guidelines.orEmpty() },
                             skills = skills.skills,
                             model = state.model,
-                            customPrompt = systemPrompt
+                            customPrompt = systemPrompt ?: sources?.systemPrompt,
+                            appendSystemPrompt = sources?.appendSystemPrompt?.joinToString("\n\n").orEmpty(),
+                            contextFiles = sources?.agentsFiles.orEmpty().map { PromptContextFile(it.path, it.content) }
                         ))
                     }
                 )

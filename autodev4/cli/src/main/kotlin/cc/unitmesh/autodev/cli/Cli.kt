@@ -32,6 +32,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val commandArgs: String
     val commandMode get() = listCommands || command != null
     val resources get() = "--no-resources" !in flags
+    val projectContext get() = "--project-context" in flags
     val root: Path get() = Path.of(values["--workspace"] ?: ".")
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
         ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
@@ -61,17 +62,18 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
                 }
-                "--allow-write", "--allow-shell", "--json", "--no-resources", "--list-commands" ->
+                "--allow-write", "--allow-shell", "--json", "--no-resources", "--project-context", "--list-commands" ->
                     require(flags.add(key)) { label("invalidOption") }
                 else -> throw IllegalArgumentException(label("invalidOption"))
             }
         }
         val rest = args.drop(index)
+        require(!projectContext || resources) { label("conflictingContext") }
         plugins = values["--plugins"]?.let { readPlugins(Path.of(it), effects) }
         commandArgs = rest.joinToString(" ")
         if (commandMode) {
             require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
-            require("--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
+            require(!projectContext && "--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
                 "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values) {
                 label("offlineSession")
             }

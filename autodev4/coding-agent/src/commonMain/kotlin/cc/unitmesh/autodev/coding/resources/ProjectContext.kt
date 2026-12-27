@@ -90,7 +90,7 @@ class SlashProjectPaths(
 
 data class PromptSourceOptions(
     val cwd: String,
-    val agentDir: String,
+    val agentDir: String?,
     val projectTrusted: Boolean = false,
     val readProjectContext: Boolean = projectTrusted,
     val noContextFiles: Boolean = false,
@@ -111,14 +111,14 @@ class ProjectContext(
     private val configDirName: String = ".pi",
 ) {
     fun loadProjectContextFiles(
-        cwd: String, agentDir: String, followProjectLinks: Boolean = true,
+        cwd: String, agentDir: String?, followProjectLinks: Boolean = true,
     ): List<ProjectContextFile> {
         val resolvedCwd = paths.resolve(cwd)
-        val resolvedAgentDir = paths.resolve(agentDir)
+        val resolvedAgentDir = agentDir?.let(paths::resolve)
         val contextFiles = mutableListOf<ProjectContextFile>()
         val seenPathKeys = mutableSetOf<String>()
 
-        loadContextFileFromDir(resolvedAgentDir)?.let { global ->
+        resolvedAgentDir?.let { loadContextFileFromDir(it) }?.let { global ->
             contextFiles.add(global)
             seenPathKeys.add(resourcePathKey(global.path))
         }
@@ -149,10 +149,10 @@ class ProjectContext(
 
     fun loadPromptSources(options: PromptSourceOptions): PromptSources {
         val cwd = paths.resolve(options.cwd)
-        val agentDir = paths.resolve(options.agentDir)
+        val agentDir = options.agentDir?.let(paths::resolve)
         val loadedAgents = when {
             options.noContextFiles -> emptyList()
-            !options.readProjectContext -> listOfNotNull(loadContextFileFromDir(agentDir))
+            !options.readProjectContext -> listOfNotNull(agentDir?.let { loadContextFileFromDir(it) })
             else -> loadProjectContextFiles(cwd, agentDir, options.projectTrusted)
         }
         val agentsFiles = options.agentsFilesOverride?.invoke(loadedAgents) ?: loadedAgents
@@ -179,21 +179,21 @@ class ProjectContext(
         )
     }
 
-    private fun discoverSystemPromptFile(cwd: String, agentDir: String, projectTrusted: Boolean): String? {
+    private fun discoverSystemPromptFile(cwd: String, agentDir: String?, projectTrusted: Boolean): String? {
         if (projectTrusted) {
             val projectPath = paths.join(paths.join(cwd, configDirName), "SYSTEM.md")
             if (fs.exists(projectPath)) return projectPath
         }
-        val globalPath = paths.join(agentDir, "SYSTEM.md")
+        val globalPath = paths.join(agentDir ?: return null, "SYSTEM.md")
         return if (fs.exists(globalPath)) globalPath else null
     }
 
-    private fun discoverAppendSystemPromptFile(cwd: String, agentDir: String, projectTrusted: Boolean): String? {
+    private fun discoverAppendSystemPromptFile(cwd: String, agentDir: String?, projectTrusted: Boolean): String? {
         if (projectTrusted) {
             val projectPath = paths.join(paths.join(cwd, configDirName), "APPEND_SYSTEM.md")
             if (fs.exists(projectPath)) return projectPath
         }
-        val globalPath = paths.join(agentDir, "APPEND_SYSTEM.md")
+        val globalPath = paths.join(agentDir ?: return null, "APPEND_SYSTEM.md")
         return if (fs.exists(globalPath)) globalPath else null
     }
 
