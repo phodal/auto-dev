@@ -40,6 +40,7 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
     private val extra = options.additionalExtensionPaths ?: emptyArray<String>()
     private val resolver: dynamic
     private var active = ResourceGeneration()
+    private var previewed: ResourceGeneration? = null
     private var loading = false
     private var closed = false
     private var loaded = false
@@ -69,18 +70,18 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
     }
 
     fun loadProjectTrustExtensions(): Promise<dynamic> = startPromise {
-        replace(null, preview = true)
-        getExtensions()
+        previewTrust()
     }
 
     fun reload(request: dynamic = undefined): Promise<dynamic> = startPromise {
-        replace(request?.resolveProjectTrust, preview = false)
+        replace(request?.resolveProjectTrust)
         undefined
     }
 
     fun dispose(): Promise<dynamic> = startPromise {
         if (!closed) {
             closed = true
+            releasePreview()
             active.dispose()
         }
         undefined
@@ -90,30 +91,56 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
 
     private fun empty(key: String) = json(key to emptyArray<dynamic>(), "diagnostics" to emptyArray<dynamic>())
 
-    private suspend fun replace(decide: dynamic, preview: Boolean) {
+    private suspend fun releasePreview() {
+        val current = previewed ?: return
+        previewed = null
+        current.dispose()
+    }
+
+    /** Preview untrusted extensions without replacing the last usable generation. */
+    private suspend fun previewTrust(): dynamic {
+        ensureOpen()
+        check(!loading) { "A resource reload is already running" }
+        loading = true
+        val next = ResourceGeneration()
+        try {
+            // Match Pi: force untrusted settings and leave them untrusted after preview.
+            settings.setProjectTrusted(false)
+            collect(next, true, null)
+            ensureOpen()
+            val old = previewed
+            previewed = next
+            old?.dispose()
+            return next.result
+        } finally {
+            loading = false
+            if (previewed !== next) next.dispose()
+        }
+    }
+
+    private suspend fun replace(decide: dynamic) {
         ensureOpen()
         check(!loading) { "A resource reload is already running" }
         loading = true
         val next = ResourceGeneration()
         try {
             if (loaded) host.clearCache()
-            val before = if (preview || jsTypeOf(decide) == "function") {
+            val before = if (jsTypeOf(decide) == "function") {
                 settings.setProjectTrusted(false)
                 collect(next, true, null)
                 ensureOpen()
-                if (!preview) {
-                    val trusted = resolve(decide(json("extensionsResult" to next.result)))
-                    ensureOpen()
-                    settings.setProjectTrusted(trusted == true)
-                }
+                val trusted = resolve(decide(json("extensionsResult" to next.result)))
+                ensureOpen()
+                settings.setProjectTrusted(trusted == true)
                 next.result
             } else null
-            if (!preview) collect(next, false, before)
+            collect(next, false, before)
             ensureOpen()
             val old = active
             active = next
             loaded = true
             old.dispose()
+            releasePreview()
         } finally {
             loading = false
             if (active !== next) next.dispose()

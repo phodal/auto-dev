@@ -411,3 +411,118 @@ test("context files honor override, ancestor layering and symlink dedup", async 
     [join(linkedAgent, "AGENTS.md")],
   );
 });
+
+test("trust preview keeps the active generation and never runs project extensions", async t => {
+  const { root, cwd, agentDir } = await fixture(t);
+  const lifeKey = "__sdkTrustPreviewLife";
+  const projectKey = "__sdkTrustPreviewProject";
+  globalThis[lifeKey] = { loads: 0, disposed: [] };
+  globalThis[projectKey] = 0;
+  t.after(() => { delete globalThis[lifeKey]; delete globalThis[projectKey]; });
+
+  await mkdir(join(agentDir, "extensions"), { recursive: true });
+  await mkdir(join(agentDir, "prompts"), { recursive: true });
+  await mkdir(join(cwd, ".pi", "extensions"), { recursive: true });
+  await mkdir(join(cwd, ".pi", "prompts"), { recursive: true });
+  await writeFile(join(agentDir, "AGENTS.md"), "Global instructions");
+  await writeFile(join(cwd, "AGENTS.md"), "Project instructions");
+  await writeFile(join(agentDir, "SYSTEM.md"), "Global system prompt.");
+  await writeFile(join(cwd, ".pi", "SYSTEM.md"), "Project system prompt.");
+  await writeFile(join(agentDir, "prompts", "user.md"), "User prompt");
+  await writeFile(join(cwd, ".pi", "prompts", "project.md"), "Project prompt");
+  await writeSkill(join(agentDir, "skills"), "user-skill", "user");
+  await writeSkill(join(cwd, ".pi", "skills"), "project-skill", "project");
+  await writeFile(join(agentDir, "extensions", "user.js"), `
+    const state = (globalThis.${lifeKey} ??= { loads: 0, disposed: [] });
+    export default pi => {
+      const generation = ++state.loads;
+      pi.registerCommand("user-preview", { handler: async () => {} });
+      pi.onDispose(() => state.disposed.push(generation));
+    };
+  `);
+  await writeFile(join(cwd, ".pi", "extensions", "project.js"), `
+    globalThis.${projectKey} = (globalThis.${projectKey} ?? 0) + 1;
+    export default pi => pi.registerCommand("project-preview", { handler: async () => {} });
+  `);
+
+  const settingsManager = SettingsManager.inMemory({}, { projectTrusted: true });
+  let previewBoom = false;
+  const reloadSettings = settingsManager.reload.bind(settingsManager);
+  settingsManager.reload = async () => {
+    if (previewBoom) throw new Error("preview boom");
+    return reloadSettings();
+  };
+  const loader = await open(t, {
+    cwd, agentDir, settingsManager, projectTrusted: true, noThemes: true,
+  });
+  await loader.reload();
+  assert.equal(settingsManager.isProjectTrusted(), true);
+  assert.deepEqual(names(loader, "skills").sort(), ["project-skill", "user-skill"]);
+  assert.deepEqual(names(loader, "prompts").sort(), ["project", "user"]);
+  assert.equal(loader.getSystemPrompt(), "Project system prompt.");
+  assert.equal(fixtureAgents(loader, root).some(item => item.path === join(cwd, "AGENTS.md")), true);
+  assert.equal(loader.getExtensions().extensions.some(item => item.path.endsWith("project.js")), true);
+  assert.equal(globalThis[projectKey], 1);
+  const extraSkill = await writeSkill(join(root, "extra-skills"), "extended-skill", "extended");
+  loader.extendResources({
+    skillPaths: [{ path: extraSkill, metadata: { source: "cli", scope: "temporary", origin: "top-level" } }],
+  });
+  assert.equal(names(loader, "skills").includes("extended-skill"), true);
+
+  const preview = await loader.loadProjectTrustExtensions();
+  assert.equal(preview.extensions.some(item => item.path.endsWith("project.js")), false);
+  assert.equal(preview.extensions.some(item => item.path.endsWith("user.js")), true);
+  assert.equal(globalThis[projectKey], 1, "preview must not execute unauthorized project extensions");
+  assert.equal(settingsManager.isProjectTrusted(), false);
+  assert.deepEqual(names(loader, "skills").sort(), ["extended-skill", "project-skill", "user-skill"]);
+  assert.deepEqual(names(loader, "prompts").sort(), ["project", "user"]);
+  assert.equal(loader.getSystemPrompt(), "Project system prompt.");
+  assert.equal(fixtureAgents(loader, root).some(item => item.path === join(cwd, "AGENTS.md")), true);
+  assert.equal(loader.getExtensions().extensions.some(item => item.path.endsWith("project.js")), true);
+  loader.extendResources({
+    skillPaths: [{ path: extraSkill, metadata: { source: "cli", scope: "temporary", origin: "top-level" } }],
+  });
+  assert.deepEqual(globalThis[lifeKey].disposed, []);
+
+  const previewAgain = await loader.loadProjectTrustExtensions();
+  assert.equal(previewAgain.extensions.some(item => item.path.endsWith("project.js")), false);
+  assert.equal(globalThis[projectKey], 1);
+  assert.deepEqual(names(loader, "skills").sort(), ["extended-skill", "project-skill", "user-skill"]);
+  assert.equal(globalThis[lifeKey].disposed.includes(2), true);
+  assert.equal(globalThis[lifeKey].disposed.includes(1), false);
+
+  previewBoom = true;
+  await assert.rejects(loader.loadProjectTrustExtensions(), /preview boom/);
+  previewBoom = false;
+  assert.deepEqual(names(loader, "skills").sort(), ["extended-skill", "project-skill", "user-skill"]);
+  assert.equal(loader.getSystemPrompt(), "Project system prompt.");
+  loader.extendResources({
+    skillPaths: [{ path: extraSkill, metadata: { source: "cli", scope: "temporary", origin: "top-level" } }],
+  });
+  assert.equal(globalThis[lifeKey].disposed.includes(1), false);
+
+  let decided;
+  await loader.reload({
+    resolveProjectTrust: async ({ extensionsResult }) => {
+      decided = extensionsResult.extensions.map(item => item.path);
+      return true;
+    },
+  });
+  assert.equal(decided.some(path => path.endsWith("project.js")), false);
+  assert.equal(decided.some(path => path.endsWith("user.js")), true);
+  assert.equal(settingsManager.isProjectTrusted(), true);
+  assert.equal(loader.getExtensions().extensions.some(item => item.path.endsWith("project.js")), true);
+  assert.equal(globalThis[projectKey], 2);
+  assert.equal(loader.getSystemPrompt(), "Project system prompt.");
+  assert.equal(names(loader, "skills").includes("project-skill"), true);
+
+  await loader.reload({ resolveProjectTrust: async () => false });
+  assert.equal(settingsManager.isProjectTrusted(), false);
+  assert.equal(loader.getExtensions().extensions.some(item => item.path.endsWith("project.js")), false);
+  assert.equal(names(loader, "skills").includes("project-skill"), false);
+  assert.equal(loader.getSystemPrompt(), "Global system prompt.");
+  assert.equal(globalThis[projectKey], 2);
+
+  await loader.dispose();
+  assert.equal(globalThis[lifeKey].disposed.includes(1), true);
+});
