@@ -4,6 +4,8 @@ package cc.unitmesh.autodev.host
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.catalog.clampThinkingLevel
+import cc.unitmesh.autodev.ai.catalog.isModelType
 import cc.unitmesh.autodev.coding.AgentSession
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionEvent
@@ -11,6 +13,9 @@ import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
+import cc.unitmesh.autodev.coding.findLatestResponse
+import cc.unitmesh.autodev.coding.isVirtualModel
+import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
@@ -36,7 +41,7 @@ class ExecutionHost(
     val binding: ExecutionBinding,
     manager: SessionManager,
     model: Model,
-    stream: ModelStream,
+    stream: ModelStream?,
     registrations: List<Registration>,
     private val authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
@@ -48,7 +53,8 @@ class ExecutionHost(
     systemSections: ((AgentState) -> JsonObject)? = null,
     retryPolicy: RetryPolicy? = null,
     sessionHooks: SessionHooks? = null,
-    pluginGrants: List<PluginGrant> = emptyList()
+    pluginGrants: List<PluginGrant> = emptyList(),
+    modelTargets: List<HostModelTarget> = emptyList()
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -71,7 +77,12 @@ class ExecutionHost(
     val plugins: List<PluginDescriptor> get() = installed.value.descriptors.toList()
     val commands: List<PluginCommandDescriptor> get() = installed.value.commandDescriptors.toList()
     private var pending: PluginSet? = null
-    private val loader = PluginLoader(binding, pluginGrants, registrations.map { it.tool.name }.toSet()) {
+    private val approvedTargets = freezeModelTargets(model, modelTargets)
+    private val virtualKey = approvedTargets.takeIf { it.isNotEmpty() }?.let { ModelKey(model.provider, model.id) }
+    private val targetKeys = approvedTargets.map { ModelKey(it.model.provider, it.model.id) }
+    private val loader = PluginLoader(
+        binding, pluginGrants, registrations.map { it.tool.name }.toSet(), virtualKey
+    ) {
         pluginError.value = it
     }
     private val fixedTools = registrations.map { registration ->
@@ -84,10 +95,15 @@ class ExecutionHost(
         }
     }
 
+    private val routedStream = if (approvedTargets.isEmpty()) {
+        requireNotNull(stream) { "A physical model requires a stream" }
+    } else ModelStream { request, emit ->
+        dispatchVirtual(model, request, emit)
+    }
     private val session = AgentSession(
         manager,
         LoopConfig(
-            model, stream, thinkingLevel, options = options,
+            model, routedStream, thinkingLevel, options = options,
             hooks = if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
                 else hooks.withPlugins { installed.value.interceptors },
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
@@ -284,5 +300,80 @@ class ExecutionHost(
                 retired?.dispose()
             }
         }
+    }
+
+    // Resolve every virtual request against the pinned plugin snapshot. Never reuse the top-level stream.
+    private suspend fun dispatchVirtual(
+        selected: Model,
+        request: ModelRequest,
+        emit: suspend (AssistantFrame) -> Unit,
+    ): Message {
+        if (request.signal.aborted) return virtualStop(selected, aborted = true)
+        val key = virtualKey ?: return virtualStop(selected, aborted = false)
+        if (request.model.provider != selected.provider || request.model.id != selected.id || !isVirtualModel(request.model)) {
+            pluginError.value = "virtual model routing failed"
+            return virtualStop(selected, aborted = false)
+        }
+        val router = installed.value.routers[key] ?: run {
+            pluginError.value = "virtual model routing failed"
+            return virtualStop(selected, aborted = false)
+        }
+        val choice = try {
+            request.signal.awaitCallback {
+                router(PluginRouteCall(key, request.thinkingLevel, previousTarget(request.messages), targetKeys, request.signal))
+            }
+        } catch (_: Throwable) {
+            currentCoroutineContext().ensureActive()
+            if (request.signal.aborted) return virtualStop(selected, aborted = true)
+            pluginError.value = "virtual model routing failed"
+            return virtualStop(selected, aborted = false)
+        }
+        if (choice.model.type != "chat" || choice.thinkingLevel?.isBlank() == true) {
+            pluginError.value = "virtual model routing failed"
+            return virtualStop(selected, aborted = false)
+        }
+        val target = approvedTargets.firstOrNull {
+            it.model.provider == choice.model.provider && it.model.id == choice.model.id
+        } ?: run {
+            pluginError.value = "virtual model routing failed"
+            return virtualStop(selected, aborted = false)
+        }
+        val level = clampThinkingLevel(target.model, choice.thinkingLevel ?: request.thinkingLevel)
+        return target.stream.stream(request.copy(model = target.model, thinkingLevel = level, options = target.options), emit)
+    }
+
+    private fun previousTarget(messages: List<Message>): ModelKey? {
+        val latest = findLatestResponse(messages.map { it.fields }) ?: return null
+        if (isVirtualModel(latest)) return null
+        val provider = latest.string("provider") ?: return null
+        val id = latest.string("model") ?: return null
+        return ModelKey(provider, id)
+    }
+
+    private fun virtualStop(selected: Model, aborted: Boolean) = Message.assistant(
+        selected, emptyList(), if (aborted) StopReason.ABORTED else StopReason.ERROR,
+        error = if (aborted) "Request aborted" else "Virtual model routing failed",
+    )
+}
+
+private fun Model.hasIdentity() = !fields.string("provider").isNullOrBlank() && !fields.string("id").isNullOrBlank()
+
+private fun freezeModelTargets(model: Model, targets: List<HostModelTarget>): List<HostModelTarget> {
+    if (targets.isEmpty()) {
+        require(!isVirtualModel(model)) { "Virtual model requires approved targets" }
+        return emptyList()
+    }
+    require(isVirtualModel(model) && isModelType(model, "chat") && model.hasIdentity()) {
+        "Virtual routing requires a pi-virtual model"
+    }
+    val keys = mutableSetOf<Pair<String, String>>()
+    return targets.map { target ->
+        require(!isVirtualModel(target.model) && isModelType(target.model, "chat")) { "Physical chat target required" }
+        require(target.model.hasIdentity() && !target.model.fields.string("api").isNullOrBlank()) { "Physical chat target required" }
+        require(target.model.provider != model.provider || target.model.id != model.id) {
+            "Physical target conflicts with the virtual model"
+        }
+        require(keys.add(target.model.provider to target.model.id)) { "Duplicate model target" }
+        target
     }
 }

@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.host.plugins
 import cc.unitmesh.autodev.agent.AgentTool
 import cc.unitmesh.autodev.agent.BeforeTool
 import cc.unitmesh.autodev.agent.EventSink
+import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.Registration
@@ -22,14 +23,21 @@ class PluginGrant(
     val observeEvents: Boolean = false,
     interceptTools: Set<String> = emptySet(),
     commands: Set<String> = emptySet(),
+    virtualModels: Set<ModelKey> = emptySet(),
 ) {
     val tools = tools.toMap()
     val interceptTools = interceptTools.toSet()
     val commands = commands.toSet()
+    val virtualModels = virtualModels.toSet()
 
     init {
         require(this.interceptTools.none { it.isBlank() }) { "Invalid tool name" }
         this.commands.forEach(::requirePluginCommandName)
+        this.virtualModels.forEach { key ->
+            require(key.provider.isNotBlank() && key.id.isNotBlank() && key.type == "chat") {
+                "Invalid virtual model"
+            }
+        }
     }
 }
 
@@ -52,6 +60,7 @@ interface PluginScope {
     fun <T : Any> provide(key: ServiceKey<T>, value: T)
     fun tool(tool: AgentTool, effect: Effect)
     fun command(name: String, description: String, handler: suspend (PluginCommandCall) -> String)
+    fun virtualModel(key: ModelKey, route: suspend (PluginRouteCall) -> PluginRouteChoice)
     fun beforeToolCall(handler: suspend (PluginToolCall) -> BeforeTool?)
     fun afterToolCall(handler: suspend (PluginToolResult) -> JsonObject?)
     fun subscribe(listener: EventSink)
@@ -70,6 +79,7 @@ internal class PluginSet {
     val commands = mutableListOf<PluginCommand>()
     // Readers may retain a descriptor view while a new generation releases the handlers.
     val commandDescriptors = mutableListOf<PluginCommandDescriptor>()
+    val routers = mutableMapOf<ModelKey, suspend (PluginRouteCall) -> PluginRouteChoice>()
     val listeners = mutableListOf<Subscription<EventSink>>()
     val interceptors = PluginInterceptors()
     val cleanup = mutableListOf<() -> Unit>()
@@ -79,6 +89,7 @@ internal class PluginSet {
         listeners.clear()
         tools.clear()
         commands.clear()
+        routers.clear()
         for (action in cleanup.asReversed()) action()
         cleanup.clear()
     }
@@ -88,10 +99,11 @@ internal class PluginLoader(
     private val binding: ExecutionBinding,
     grants: List<PluginGrant>,
     private val reserved: Set<String>,
+    private val virtual: ModelKey?,
     private val report: (String) -> Unit
 ) {
     private val policy = grants.associate {
-        it.id to PluginGrant(it.id, it.tools, it.observeEvents, it.interceptTools, it.commands)
+        it.id to PluginGrant(it.id, it.tools, it.observeEvents, it.interceptTools, it.commands, it.virtualModels)
     }
 
     init { require(policy.size == grants.size) { "Duplicate plugin grant" } }
@@ -137,6 +149,7 @@ internal class PluginLoader(
         val services = mutableMapOf<ServiceKey<*>, Any>()
         val names = reserved.toMutableSet()
         val commandNames = mutableSetOf<String>()
+        val virtualNames = mutableSetOf<ModelKey>()
         try {
             val plugins = planned.map { source ->
                 currentCoroutineContext().ensureActive()
@@ -189,6 +202,23 @@ internal class PluginLoader(
                         val descriptor = PluginCommandDescriptor(name, description, plugin.id, plugin.version)
                         staged.commandDescriptors.add(descriptor)
                         staged.commands.add(PluginCommand(descriptor, handler))
+                    }
+
+                    override fun virtualModel(
+                        key: ModelKey, route: suspend (PluginRouteCall) -> PluginRouteChoice
+                    ) {
+                        check(installing)
+                        require(virtual != null) { "Virtual models are not enabled" }
+                        require(key in grant.virtualModels) {
+                            "Virtual model not granted: ${plugin.id}/${key.provider}/${key.id}"
+                        }
+                        require(key.provider == virtual.provider && key.id == virtual.id && key.type == "chat") {
+                            "Virtual model is not the host selection: ${key.provider}/${key.id}"
+                        }
+                        require(virtualNames.add(ModelKey(key.provider, key.id))) {
+                            "Duplicate virtual model registration: ${key.provider}/${key.id}"
+                        }
+                        staged.routers[ModelKey(key.provider, key.id)] = route
                     }
 
                     override fun beforeToolCall(enabled: () -> Boolean, handler: suspend (PluginToolCall) -> BeforeTool?) {

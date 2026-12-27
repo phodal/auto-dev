@@ -5,7 +5,9 @@ package cc.unitmesh.autodev.host
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.ModelStreams
+import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.serialization.json.*
 import kotlin.js.Promise
@@ -33,7 +35,43 @@ private fun grants(values: dynamic): List<PluginGrant> {
         }
         require(commands.none { it.isBlank() }) { "Invalid command name" }
         require(commands.distinct().size == commands.size) { "Duplicate command grant" }
-        PluginGrant(spec.id as String, tools, flag(spec.observeEvents, "observeEvents"), names.toSet(), commands = commands.toSet())
+        val listed = spec.virtualModels
+        require(listed == null || js("Array").isArray(listed) == true) { "Expected virtualModels array" }
+        val keys = if (listed == null) emptyList() else List(listed.length as Int) { part ->
+            val entry = listed[part]
+            val provider = entry?.provider as? String
+            val id = entry?.id as? String
+            require(!provider.isNullOrBlank() && !id.isNullOrBlank()) { "Invalid virtual model grant" }
+            ModelKey(provider, id)
+        }
+        require(keys.distinct().size == keys.size) { "Duplicate virtual model grant" }
+        PluginGrant(
+            spec.id as String, tools, flag(spec.observeEvents, "observeEvents"), names.toSet(),
+            commands = commands.toSet(), virtualModels = keys.toSet()
+        )
+    }
+}
+
+private fun modelTargets(bridge: JsValues, values: dynamic): List<HostModelTarget> {
+    if (values == null) return emptyList()
+    require(js("Array").isArray(values) === true) { "Expected modelTargets array" }
+    return List(values.length as Int) { index ->
+        val spec = values[index]
+        require(spec != null && jsTypeOf(spec) == "object") { "Expected a model target" }
+        require(spec.model != null) { "Expected a target model" }
+        require(jsTypeOf(spec.streamFn) == "function") { "Expected a target stream function" }
+        // Each physical target keeps its own stream, credentials and options.
+        val stream = bridge.modelStream(
+            json(
+                "getApiKey" to spec.getApiKey,
+                "identity" to json("client" to "autodev3", "attribution" to null)
+            ),
+            spec.streamFn
+        )
+        HostModelTarget(
+            bridge.model(spec.model), stream,
+            if (spec.modelOptions == null) JsonObject(emptyMap()) else asObject(spec.modelOptions)
+        )
     }
 }
 
@@ -73,12 +111,14 @@ class JsExtensionHost(options: dynamic) {
     private val model = bridge.model(options.model)
     private val runtime = ExecutionHost(
         binding, SessionManager.inMemory(binding.workspace, binding.sessionId), model,
-        if (options.streamFn == null) builtInStream(model, options.getApiKey)
+        if (isVirtualModel(model)) null
+        else if (options.streamFn == null) builtInStream(model, options.getApiKey)
         else bridge.modelStream(json("getApiKey" to options.getApiKey,
             "identity" to (options.identity ?: json("client" to "autodev3", "attribution" to null))), options.streamFn),
         registrations = emptyList(), authorizer = authorizer(options.authorize),
         options = if (options.modelOptions == null) JsonObject(emptyMap()) else asObject(options.modelOptions),
-        systemPrompt = options.systemPrompt as? String, pluginGrants = grants(options.pluginGrants)
+        systemPrompt = options.systemPrompt as? String, pluginGrants = grants(options.pluginGrants),
+        modelTargets = modelTargets(bridge, options.modelTargets)
     )
 
     val sessionId get() = binding.sessionId

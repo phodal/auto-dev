@@ -6,11 +6,13 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.SessionHooks
+import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
 import cc.unitmesh.autodev.host.*
+import cc.unitmesh.autodev.host.plugins.HostModelTarget
 import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.serialization.json.JsonObject
 import java.nio.file.Files
@@ -101,7 +103,7 @@ class LocalCodingAgent private constructor(
             workspace: Path,
             sessionHome: Path,
             model: Model,
-            stream: ModelStream = ModelStreams.builtIn().boundTo(model),
+            stream: ModelStream? = if (isVirtualModel(model)) null else ModelStreams.builtIn().boundTo(model),
             sessionId: String = Uuid.generateV7().toString(),
             principal: String = System.getProperty("user.name"),
             target: String = "local-jvm",
@@ -114,7 +116,8 @@ class LocalCodingAgent private constructor(
             retryPolicy: RetryPolicy? = null,
             sessionHooks: SessionHooks? = null,
             createIfMissing: Boolean = true,
-            pluginGrants: List<PluginGrant> = emptyList()
+            pluginGrants: List<PluginGrant> = emptyList(),
+            modelTargets: List<HostModelTarget> = emptyList()
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -131,7 +134,7 @@ class LocalCodingAgent private constructor(
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
                     directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
-                    sessionHooks = sessionHooks, pluginGrants = pluginGrants,
+                    sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
