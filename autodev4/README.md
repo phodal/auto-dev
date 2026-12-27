@@ -107,7 +107,9 @@ Older `mpp-*` entry points remain in the repository so existing products keep wo
 | `coding-agent` | AgentSession, session tree, compaction, project resources, built-in tools |
 | `durable` | Single-writer leases, fencing tokens, and atomic DurableStore commits |
 | `storage-sqlite` | JVM SQLite backend for DurableStore, receipts, and leases |
+| `storage-postgres` | JVM PostgreSQL backend for DurableStore, leases, memos, and documents |
 | `host` | Session ownership, execution location, authorization, receipts, plugin lifecycle |
+| `gateway` | Ktor session API and multiplayer `ConversationView.watch()` |
 | `cli` | JVM executable `autodev3`, including prompt mode and `acp` |
 
 Local workspace, Bash, search, and session directories currently live in `host` JVM sources. Node file and process tools live in `coding-agent` JS sources.

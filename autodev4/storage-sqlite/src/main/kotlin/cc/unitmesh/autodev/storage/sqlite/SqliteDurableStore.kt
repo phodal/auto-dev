@@ -176,6 +176,58 @@ class SqliteDurableStore private constructor(
                 )
                 """.trimIndent()
             )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tasks (
+                  session_id TEXT NOT NULL,
+                  task_id TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  owner_task_id TEXT,
+                  background INTEGER NOT NULL,
+                  replay TEXT NOT NULL,
+                  checkpoint_json TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  PRIMARY KEY (session_id, task_id),
+                  FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memos (
+                  session_id TEXT NOT NULL,
+                  task_id TEXT NOT NULL,
+                  name TEXT NOT NULL,
+                  value_json TEXT NOT NULL,
+                  PRIMARY KEY (session_id, task_id, name),
+                  FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                  session_id TEXT NOT NULL,
+                  kind TEXT NOT NULL,
+                  scope TEXT NOT NULL,
+                  doc_id TEXT NOT NULL,
+                  value_json TEXT NOT NULL,
+                  PRIMARY KEY (session_id, kind, scope, doc_id),
+                  FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
+                CREATE TABLE IF NOT EXISTS submissions (
+                  session_id TEXT NOT NULL,
+                  request_id TEXT NOT NULL,
+                  payload_json TEXT NOT NULL,
+                  PRIMARY KEY (session_id, request_id),
+                  FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+                )
+                """.trimIndent()
+            )
         }
     }
 
@@ -352,7 +404,79 @@ class SqliteDurableStore private constructor(
                 check(statement.executeUpdate() == 1) { "Stale fencing token" }
             }
         }
-        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty()) {
+        for (task in transaction.tasks) {
+            connection.prepareStatement(
+                """
+                INSERT INTO tasks(session_id, task_id, kind, owner_task_id, background, replay, checkpoint_json, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, task_id) DO UPDATE SET
+                  kind = excluded.kind, owner_task_id = excluded.owner_task_id, background = excluded.background,
+                  replay = excluded.replay, checkpoint_json = excluded.checkpoint_json, status = excluded.status
+                """.trimIndent()
+            ).use { statement ->
+                statement.setString(1, sessionId)
+                statement.setString(2, task.id)
+                statement.setString(3, task.kind.name)
+                statement.setString(4, task.ownerTaskId)
+                statement.setInt(5, if (task.background) 1 else 0)
+                statement.setString(6, task.replay.name)
+                statement.setString(7, task.checkpoint.toString())
+                statement.setString(8, task.status.name)
+                statement.executeUpdate()
+            }
+        }
+        for ((key, value) in transaction.memos) {
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO memos(session_id, task_id, name, value_json) VALUES (?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, sessionId)
+                statement.setString(2, key.taskId)
+                statement.setString(3, key.name)
+                statement.setString(4, value.toString())
+                statement.executeUpdate()
+            }
+        }
+        for ((ref, value) in transaction.documents) {
+            if (value == null) {
+                connection.prepareStatement(
+                    "DELETE FROM documents WHERE session_id = ? AND kind = ? AND scope = ? AND doc_id = ?"
+                ).use { statement ->
+                    statement.setString(1, sessionId)
+                    statement.setString(2, ref.kind)
+                    statement.setString(3, ref.scope)
+                    statement.setString(4, ref.id)
+                    statement.executeUpdate()
+                }
+            } else {
+                connection.prepareStatement(
+                    """
+                    INSERT INTO documents(session_id, kind, scope, doc_id, value_json) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id, kind, scope, doc_id) DO UPDATE SET value_json = excluded.value_json
+                    """.trimIndent()
+                ).use { statement ->
+                    statement.setString(1, sessionId)
+                    statement.setString(2, ref.kind)
+                    statement.setString(3, ref.scope)
+                    statement.setString(4, ref.id)
+                    statement.setString(5, value.toString())
+                    statement.executeUpdate()
+                }
+            }
+        }
+        for ((requestId, submission) in transaction.submissions) {
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO submissions(session_id, request_id, payload_json) VALUES (?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, sessionId)
+                statement.setString(2, requestId)
+                statement.setString(3, submission.toString())
+                statement.executeUpdate()
+            }
+        }
+        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty() ||
+            transaction.tasks.isNotEmpty() || transaction.memos.isNotEmpty() ||
+            transaction.documents.isNotEmpty() || transaction.submissions.isNotEmpty()
+        ) {
             connection.prepareStatement(
                 "UPDATE sessions SET seq = seq + 1 WHERE session_id = ? AND fencing_token = ?"
             ).use { statement ->
@@ -362,6 +486,90 @@ class SqliteDurableStore private constructor(
             }
         }
     }
+
+    override suspend fun unfinishedTasks(sessionId: String): List<TaskRecord> = exclusive {
+        connection.prepareStatement(
+            "SELECT * FROM tasks WHERE session_id = ? AND status IN ('REQUESTED', 'RUNNING')"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(rows.toTask())
+                }
+            }
+        }
+    }
+
+    override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = exclusive {
+        connection.prepareStatement(
+            "SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, requestId)
+            statement.executeQuery().use { rows ->
+                if (rows.next()) Json.parseToJsonElement(rows.getString(1)).jsonObject else null
+            }
+        }
+    }
+
+    override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = exclusive {
+        connection.prepareStatement(
+            "SELECT value_json FROM memos WHERE session_id = ? AND task_id = ? AND name = ?"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, key.taskId)
+            statement.setString(3, key.name)
+            statement.executeQuery().use { rows ->
+                if (rows.next()) Json.parseToJsonElement(rows.getString(1)).jsonObject else null
+            }
+        }
+    }
+
+    override suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject? = exclusive {
+        connection.prepareStatement(
+            "SELECT value_json FROM documents WHERE session_id = ? AND kind = ? AND scope = ? AND doc_id = ?"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, ref.kind)
+            statement.setString(3, ref.scope)
+            statement.setString(4, ref.id)
+            statement.executeQuery().use { rows ->
+                if (rows.next()) Json.parseToJsonElement(rows.getString(1)).jsonObject else null
+            }
+        }
+    }
+
+    override suspend fun listReceipts(sessionId: String): List<DurableReceipt> = exclusive {
+        connection.prepareStatement(
+            "SELECT attempt_id, call_id, signature, intent_json, result_json FROM receipts WHERE session_id = ?"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        add(
+                            DurableReceipt(
+                                rows.getString("attempt_id"), rows.getString("call_id"), rows.getString("signature"),
+                                Json.parseToJsonElement(rows.getString("intent_json")).jsonObject,
+                                rows.getString("result_json")?.let { Json.parseToJsonElement(it).jsonObject },
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun ResultSet.toTask() = TaskRecord(
+        id = getString("task_id"),
+        sessionId = getString("session_id"),
+        kind = TaskKind.valueOf(getString("kind")),
+        ownerTaskId = getString("owner_task_id"),
+        background = getInt("background") == 1,
+        replay = ReplayPolicy.valueOf(getString("replay")),
+        checkpoint = Json.parseToJsonElement(getString("checkpoint_json")).jsonObject,
+        status = TaskStatus.valueOf(getString("status")),
+    )
 
     private fun applyReceipt(sessionId: String, mutation: ReceiptMutation) {
         when (mutation) {

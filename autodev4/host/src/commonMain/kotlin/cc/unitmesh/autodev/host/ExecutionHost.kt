@@ -20,6 +20,10 @@ import cc.unitmesh.autodev.coding.findLatestResponse
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.TaskKind
+import cc.unitmesh.autodev.durable.TaskRecord
+import cc.unitmesh.autodev.durable.TaskStatus
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -31,6 +35,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.uuid.Uuid
 
 data class Attempt(val sessionId: String, val id: String)
@@ -45,7 +51,7 @@ class ExecutionHost(
     manager: SessionManager,
     model: Model,
     stream: ModelStream?,
-    registrations: List<Registration>,
+    private val registrations: List<Registration>,
     private val authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
     systemPrompt: String? = null,
@@ -59,6 +65,8 @@ class ExecutionHost(
     pluginGrants: List<PluginGrant> = emptyList(),
     modelTargets: List<HostModelTarget> = emptyList(),
     automaticCompaction: CompactionSettings? = null,
+    private val durable: DurableRuntime? = null,
+    private val executionEnv: ExecutionEnv? = null,
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -91,7 +99,9 @@ class ExecutionHost(
         pluginError.value = it
     }
     private val fixedTools = registrations.map { registration ->
-        registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
+        registration.bind(binding, authorizer, receipts) {
+            if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
+        }
     }
 
     init {
@@ -99,12 +109,57 @@ class ExecutionHost(
         require(binding.sessionId == manager.sessionId && binding.workspace == manager.cwd) {
             "Session does not belong to the bound execution target"
         }
+        require(executionEnv == null || executionEnv.target == binding.target) {
+            "Execution environment does not match the bound target"
+        }
     }
 
-    private val routedStream = if (approvedTargets.isEmpty()) {
+    private val innerStream = if (approvedTargets.isEmpty()) {
         requireNotNull(stream) { "A physical model requires a stream" }
     } else ModelStream { request, emit ->
         dispatchVirtual(model, request, emit)
+    }
+    private val routedStream = if (durable == null) innerStream else ModelStream { request, emit ->
+        val taskId = "model-${request.messages.size}-${request.sessionId ?: binding.sessionId}"
+        durable.store.commit(durable.lease) {
+            putTask(
+                TaskRecord(
+                    id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                    replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                        put("messages", request.messages.size)
+                    },
+                    status = TaskStatus.REQUESTED,
+                )
+            )
+        }
+        try {
+            innerStream.stream(request, emit).also {
+                durable.store.commit(durable.lease) {
+                    putTask(
+                        TaskRecord(
+                            id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                            replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                                put("done", true)
+                            },
+                            status = TaskStatus.COMPLETED,
+                        )
+                    )
+                }
+            }
+        } catch (failure: Throwable) {
+            durable.store.commit(durable.lease) {
+                putTask(
+                    TaskRecord(
+                        id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                        replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                            put("error", failure.message ?: "interrupted")
+                        },
+                        status = TaskStatus.INTERRUPTED,
+                    )
+                )
+            }
+            throw failure
+        }
     }
     private val session: AgentSession = AgentSession(
         manager,
@@ -181,7 +236,7 @@ class ExecutionHost(
         session.setTools(fixedTools + next.tools.map { registration ->
             registration.bind(binding, authorizer, receipts) {
                 check(installed.value.token === token) { "Plugin no longer active" }
-                checkNotNull(observed.value).id
+                if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
             }
         })
         return installed.value.also { installed.value = next }
@@ -213,8 +268,71 @@ class ExecutionHost(
         retired.dispose()
     }
 
-    suspend fun prompt(text: String): RunResult = execute(Active(binding.sessionId), text)
-    suspend fun resume(): RunResult = execute(Active(binding.sessionId), null)
+    suspend fun prompt(text: String, requestId: String? = null): RunResult {
+        if (requestId != null && durable != null) {
+            durable.store.findSubmission(binding.sessionId, requestId)?.let {
+                return RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+            }
+            durable.store.commit(durable.lease) {
+                recordSubmission(requestId, buildJsonObject {
+                    put("requestId", requestId)
+                    put("text", text)
+                })
+            }
+        }
+        return execute(Active(binding.sessionId), text)
+    }
+
+    suspend fun resume(): RunResult {
+        recoverInterruptedTurn()
+        return execute(Active(binding.sessionId), null)
+    }
+
+    private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
+
+    private suspend fun recoverInterruptedTurn() {
+        val runtime = durable ?: return
+        runtime.runner.resumeUnfinished(runtime.lease)
+        val history = sessionHistory()
+        val assistant = history.lastOrNull { it.role == "assistant" } ?: return
+        if (history.last().role != "assistant") return
+        val answered = history.dropWhile { it !== assistant }.drop(1)
+            .filter { it.role == "toolResult" }
+            .mapNotNull { it.fields.string("toolCallId") }
+            .toSet()
+        val receipts = runtime.store.listReceipts(binding.sessionId)
+        for (call in assistant.calls) {
+            if (call.id in answered) continue
+            val stored = receipts.lastOrNull { it.callId == call.id }
+            val registration = registrations.firstOrNull { it.tool.name == call.name }
+            val result = when {
+                stored?.result != null -> ToolResult(stored.result!!)
+                stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
+                registration?.effect == Effect.READ -> try {
+                    registration.tool.execute(call.id, call.arguments, AbortSignal()) { }
+                } catch (failure: Exception) {
+                    ToolResult.text(failure.message ?: "Read tool replay failed")
+                }
+                else -> ToolResult.text("Tool call was interrupted before a durable result was recorded.")
+            }
+            session.manager.appendMessage(
+                ToolOutcome(call, result, isError = stored?.result == null && registration?.effect != Effect.READ)
+                    .message().fields
+            )
+        }
+        runtime.store.commit(runtime.lease) {
+            putTask(
+                TaskRecord(
+                    id = "recover-${assistant.fields.string("timestamp") ?: "turn"}",
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.MODEL_REQUEST,
+                    replay = ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("recovered", true) },
+                    status = TaskStatus.COMPLETED,
+                )
+            )
+        }
+    }
 
     suspend fun navigateTree(entry: String, options: NavigationOptions = NavigationOptions()): NavigationResult =
         own(Active(binding.sessionId, acceptsMessages = false)) {
@@ -223,6 +341,43 @@ class ExecutionHost(
 
     suspend fun compact(instructions: String? = null): CompactionResult? =
         own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }
+
+    /** Background compaction records a durable task that ordinary abort does not cancel. */
+    suspend fun compactInBackground(instructions: String? = null): CompactionResult? {
+        val runtime = durable
+        if (runtime != null) {
+            runtime.store.commit(runtime.lease) {
+                putTask(
+                    TaskRecord(
+                        id = "compact-${binding.sessionId}",
+                        sessionId = binding.sessionId,
+                        kind = TaskKind.COMPACTION,
+                        background = true,
+                        replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("background", true) },
+                        status = TaskStatus.RUNNING,
+                    )
+                )
+            }
+        }
+        val result = compact(instructions)
+        if (runtime != null) {
+            runtime.store.commit(runtime.lease) {
+                putTask(
+                    TaskRecord(
+                        id = "compact-${binding.sessionId}",
+                        sessionId = binding.sessionId,
+                        kind = TaskKind.COMPACTION,
+                        background = true,
+                        replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("background", true) },
+                        status = TaskStatus.COMPLETED,
+                    )
+                )
+            }
+        }
+        return result
+    }
 
     /** Invoke a granted plugin command from the host. Prompt text and model output never dispatch commands. */
     suspend fun invokeCommand(name: String, args: String = ""): String =

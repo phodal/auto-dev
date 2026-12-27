@@ -40,7 +40,9 @@ flowchart TD
 | `coding-agent` | AgentSession、会话树、压缩、项目资源、内置工具、扩展 | 工作区和进程操作通过可替换端口执行。按父节点恢复分支，不从历史重新执行写入 |
 | `durable` | 单写者租约、fencing token 和原子提交接口 | 过期或被接管的 writer 不能提交。一次提交中的日志、分支选择和回执要么全部可见，要么全部不可见 |
 | `storage-sqlite` | JVM SQLite 实现的 DurableStore | 使用 WAL 与 `BEGIN IMMEDIATE`。驱动不进入 commonMain 或其他平台 |
+| `storage-postgres` | JVM PostgreSQL 实现的 DurableStore | 事务 SQL 与 fencing token。无数据库时只跑 schema/contract 测试 |
 | `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对。默认仍使用 `SessionDirectory` 文件后端 |
+| `gateway` | Ktor 会话 API 与 `ConversationView.watch()` | 多客户端只读已提交 seq。写入仍受单写者租约约束 |
 | `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
 
@@ -80,6 +82,10 @@ Pi 兼容的 JS SDK 允许应用传入 `resourceLoader` 和工厂，提供 `pi.r
 - **执行位置**。允许使用的工作区集合与一次运行实际绑定的目录分别建模。启动后固定主体、会话、执行目标、工具版本。设备离线时显式报告，不能静默切换到另一台机器。
 - **写入恢复**。操作 ID 与已授权的参数、主体和目标绑定。同键同参复用回执，异参冲突。网络中断或进程死亡留下未知结果时先 lookup，不能把“没收到回复”当作“没执行”。持久化只能保证有记录的边界，不能对任意 shell 承诺恰好一次。
 - **分开验收**。模型停止、工具成功、进程退出、文件交付和用户验收分别记录。一轮模型回复完成不构成远端任务交付证明。
+
+## Durable 演进
+
+Phase 1 抽出 `DurableStore` / `SessionLease`，SQLite 把日志、分支选择和回执放进同一事务。Phase 2 增加稳定操作键、模型请求意图、`requestId` 幂等、Hook memo、文档和崩溃后续跑：历史尾部是带未完成工具调用的 assistant 时，恢复流程补上已存回执或中断结果，而不是停在 `Cannot continue from message role: assistant`。Phase 3 增加 Postgres 后端和 Ktor gateway。Phase 4 用 `ExecutionEnvFactory` 按 `ExecutionBinding.target` 选择执行位置，后台压缩记为 background task，父任务取消会向下传递且默认不影响 background task。
 
 ## 演进与验收
 

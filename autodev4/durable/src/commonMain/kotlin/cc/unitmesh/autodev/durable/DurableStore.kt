@@ -84,6 +84,27 @@ class DurableTransaction constructor() {
     fun releaseReceipt(attemptId: String, callId: String, signature: String) {
         receipts += ReceiptMutation.Release(attemptId, callId, signature)
     }
+
+    fun putTask(task: TaskRecord) {
+        tasks += task
+    }
+
+    fun putMemo(key: MemoKey, value: JsonObject) {
+        memos += key to value
+    }
+
+    fun putDocument(ref: DocumentRef, value: JsonObject?) {
+        documents += ref to value
+    }
+
+    fun recordSubmission(requestId: String, submission: JsonObject) {
+        submissions += requestId to submission
+    }
+
+    val tasks = mutableListOf<TaskRecord>()
+    val memos = mutableListOf<Pair<MemoKey, JsonObject>>()
+    val documents = mutableListOf<Pair<DocumentRef, JsonObject?>>()
+    val submissions = mutableListOf<Pair<String, JsonObject>>()
 }
 
 sealed interface ReceiptMutation {
@@ -108,6 +129,11 @@ interface DurableStore : LeaseManager, AutoCloseable {
      */
     suspend fun claimReceipt(lease: SessionLease, receipt: DurableReceipt): DurableReceipt?
     suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T
+    suspend fun unfinishedTasks(sessionId: String): List<TaskRecord>
+    suspend fun findSubmission(sessionId: String, requestId: String): JsonObject?
+    suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject?
+    suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject?
+    suspend fun listReceipts(sessionId: String): List<DurableReceipt>
 }
 
 const val DEFAULT_LEASE_TTL_MILLIS: Long = 30_000

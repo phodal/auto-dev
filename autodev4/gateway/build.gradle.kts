@@ -1,0 +1,25 @@
+plugins {
+    kotlin("jvm")
+}
+
+dependencies {
+    api(project(":durable"))
+    implementation(project(":host"))
+    implementation(libs.ktor.server.core)
+    implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.content)
+    implementation(libs.ktor.serialization.json)
+    implementation(libs.ktor.server.sse)
+    implementation(libs.coroutines.core)
+    implementation(libs.serialization.json)
+    testImplementation(kotlin("test"))
+    testImplementation(libs.ktor.server.test)
+    testImplementation(libs.ktor.client.cio)
+    testImplementation(libs.coroutines.test)
+}
+
+kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}

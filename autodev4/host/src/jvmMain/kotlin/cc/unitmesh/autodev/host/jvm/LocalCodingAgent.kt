@@ -78,6 +78,7 @@ enum class SessionStorage { FILES, SQLITE }
 private class OpenedSession(
     val manager: cc.unitmesh.autodev.coding.session.SessionManager,
     val receipts: ReceiptStore,
+    val durable: DurableRuntime? = null,
     private val closeSession: () -> Unit,
 ) : AutoCloseable {
     override fun close() = closeSession()
@@ -86,6 +87,7 @@ private class OpenedSession(
 class LocalCodingAgent private constructor(
     val runtime: ExecutionHost,
     private val directory: OpenedSession,
+    private val durableRuntime: DurableRuntime? = null,
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
@@ -141,6 +143,7 @@ class LocalCodingAgent private constructor(
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
+            kotlinx.coroutines.runBlocking { LocalJvmExecutionEnvFactory.create(binding) }
             val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
@@ -155,11 +158,13 @@ class LocalCodingAgent private constructor(
                             }
                         }) { "Session already exists in the SQLite backend" }
                     SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
-                        OpenedSession(opened.manager, opened.receipts, opened::close)
+                        OpenedSession(opened.manager, opened.receipts, closeSession = opened::close)
                     }
                 }
                 SessionStorage.SQLITE -> openSqliteSession(sessionHome, binding, createIfMissing).let { (store, opened) ->
-                    OpenedSession(opened.manager, opened.receipts) {
+                    OpenedSession(
+                        opened.manager, opened.receipts, DurableRuntime(opened.store, opened.lease),
+                    ) {
                         try {
                             opened.close()
                         } finally {
@@ -174,6 +179,7 @@ class LocalCodingAgent private constructor(
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
                     compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
+                    durable = directory.durable, executionEnv = LocalJvmExecutionEnv(binding.target),
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
@@ -191,7 +197,8 @@ class LocalCodingAgent private constructor(
                     }
                 )
                 return LocalCodingAgent(
-                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics
+                    host, directory, directory.durable, resources, skills.skills, prompts.templates,
+                    skills.diagnostics + prompts.diagnostics
                 )
             } catch (e: Throwable) {
                 directory.close()

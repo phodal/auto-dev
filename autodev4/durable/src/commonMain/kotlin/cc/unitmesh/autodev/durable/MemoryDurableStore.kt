@@ -21,6 +21,10 @@ class MemoryDurableStore(
         val entries = mutableListOf<JsonObject>()
         val ids = mutableSetOf<String>()
         val receipts = mutableMapOf<Pair<String, String>, DurableReceipt>()
+        val tasks = mutableMapOf<String, TaskRecord>()
+        val memos = mutableMapOf<MemoKey, JsonObject>()
+        val documents = mutableMapOf<DocumentRef, JsonObject>()
+        val submissions = mutableMapOf<String, JsonObject>()
     }
 
     private inner class Lease(
@@ -147,9 +151,42 @@ class MemoryDurableStore(
         session.receipts.clear()
         session.receipts.putAll(nextReceipts)
         session.leafId = nextLeaf
-        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty()) {
+        for (task in transaction.tasks) session.tasks[task.id] = task
+        for ((key, value) in transaction.memos) if (key !in session.memos) session.memos[key] = value
+        for ((ref, value) in transaction.documents) {
+            if (value == null) session.documents.remove(ref) else session.documents[ref] = value
+        }
+        for ((requestId, submission) in transaction.submissions) {
+            if (requestId !in session.submissions) session.submissions[requestId] = submission
+        }
+        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty() ||
+            transaction.tasks.isNotEmpty() || transaction.memos.isNotEmpty() ||
+            transaction.documents.isNotEmpty() || transaction.submissions.isNotEmpty()
+        ) {
             session.seq += 1
         }
+    }
+
+    override suspend fun unfinishedTasks(sessionId: String): List<TaskRecord> = mutex.withLock {
+        sessions[sessionId]?.tasks?.values?.filter {
+            it.status == TaskStatus.REQUESTED || it.status == TaskStatus.RUNNING
+        }.orEmpty()
+    }
+
+    override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = mutex.withLock {
+        sessions[sessionId]?.submissions[requestId]
+    }
+
+    override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = mutex.withLock {
+        sessions[sessionId]?.memos[key]
+    }
+
+    override suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject? = mutex.withLock {
+        sessions[sessionId]?.documents[ref]
+    }
+
+    override suspend fun listReceipts(sessionId: String): List<DurableReceipt> = mutex.withLock {
+        sessions[sessionId]?.receipts?.values?.toList().orEmpty()
     }
 }
 

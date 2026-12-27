@@ -38,7 +38,7 @@ subprojects {
             }
         }
     }
-    if (name == "cli" || name == "storage-sqlite") return@subprojects
+    if (name == "cli" || name == "storage-sqlite" || name == "storage-postgres" || name == "gateway") return@subprojects
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "com.android.kotlin.multiplatform.library")
     extensions.configure<KotlinMultiplatformExtension> {
