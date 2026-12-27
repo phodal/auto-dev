@@ -5,7 +5,7 @@
 
 AutoDev 4.0 is a Kotlin Multiplatform coding agent you can run without an IDE. It rewrites the [Pi](https://github.com/earendil-works/pi) execution model as an independent build in this directory. The JVM CLI can complete a coding task on a machine with no JetBrains product installed. Editors connect as ACP clients over stdio: they send prompts, show progress, cancel work, and approve one operation at a time.
 
-The source tree, CLI binary, and environment variables still use the `autodev3` name.
+The CLI binary is named `autodev3` and its environment variables use the `AUTODEV3_` prefix.
 
 This build uses its own Gradle Wrapper (9.8.1). It does not import the older `mpp-core`, Koog, DevIns, UI, or test modules. Compatibility is checked against [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008). See [NOTICE.md](NOTICE.md) for the Pi license.
 
@@ -16,7 +16,7 @@ Deeper design notes: [ARCHITECTURE.md](ARCHITECTURE.md), [IDE-INDEPENDENCE.md](I
 You need JDK 17 or newer, an Android SDK (`compileSdk` 37), and `ANDROID_HOME` or `ANDROID_SDK_ROOT`. The Android SDK is required at configuration time even for the JVM CLI.
 
 ```sh
-cd autodev3
+cd autodev4
 export ANDROID_HOME=/path/to/Android/sdk
 ./gradlew :cli:installDist
 ```
@@ -111,7 +111,7 @@ Local workspace, Bash, search, and session directories currently live in `host` 
 
 ## Build and test
 
-Run these commands from `autodev3/`, using this directory's Wrapper. The repository-root Gradle project is the older Xiuper build.
+Run these commands from `autodev4/`, using this directory's Wrapper. The repository-root Gradle project is the older Xiuper build.
 
 | Component | Version or requirement |
 |---|---|
@@ -143,7 +143,7 @@ Android host tests:
 ./gradlew :host:compileAndroidMain :host:testAndroidHostTest
 ```
 
-Node client tests, still from `autodev3/` after the JS libraries and CLI distribution exist:
+Node client tests, still from `autodev4/` after the JS libraries and CLI distribution exist:
 
 ```sh
 ./gradlew jsNodeDevelopmentLibraryDistribution :cli:installDist
@@ -156,14 +156,14 @@ Pi conformance runs from the **repository root**. The script checks out the pinn
 
 ```sh
 # repository root
-node autodev3/conformance/run.mjs
+node autodev4/conformance/run.mjs
 # after the reference tree and JS libraries are already prepared:
-node autodev3/conformance/run.mjs --no-build
+node autodev4/conformance/run.mjs --no-build
 ```
 
 These suites use fixtures or local fakes. Passing them does not mean a live model, a physical device, or a JetBrains client has been accepted.
 
-Existing GitHub workflows still target the older `mpp-*` project. They do not build `autodev3` yet.
+Existing GitHub workflows still target the older `mpp-*` project. The `autodev4/` build runs independently.
 
 ## Acceptance
 

@@ -197,7 +197,7 @@ class JavaCommandTest {
     private fun exampleSource(): Path {
         val relative = Path.of("examples/plugins/java-command/CommandExtension.java")
         val starts = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
-        return starts.map { it.resolve(relative) }.plus(starts.map { it.resolve("autodev3").resolve(relative) })
+        return starts.map { it.resolve(relative) }.plus(starts.map { it.resolve("autodev4").resolve(relative) })
             .first { Files.isRegularFile(it) }
     }
 }

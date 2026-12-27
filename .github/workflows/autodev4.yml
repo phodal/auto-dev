@@ -1,15 +1,17 @@
-name: AutoDev 3
+name: AutoDev 4
 
 on:
   push:
-    branches: [ autodev3, autodev4 ]
+    branches: [ autodev4 ]
     paths:
-      - 'autodev3/**'
+      - 'autodev4/**'
       - '.github/workflows/autodev3.yml'
+      - '.github/workflows/autodev4.yml'
   pull_request:
     paths:
-      - 'autodev3/**'
+      - 'autodev4/**'
       - '.github/workflows/autodev3.yml'
+      - '.github/workflows/autodev4.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -21,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: autodev3
+        working-directory: autodev4
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,7 +31,7 @@ jobs:
       - name: Gradle Wrapper Validation
         uses: gradle/actions/wrapper-validation@v4
         with:
-          wrapper-path: autodev3/gradle/wrapper
+          wrapper-path: autodev4/gradle/wrapper
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -40,7 +42,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version-file: autodev3/.node-version
+          node-version-file: autodev4/.node-version
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -65,7 +67,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: autodev3
+        working-directory: autodev4
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -79,7 +81,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version-file: autodev3/.node-version
+          node-version-file: autodev4/.node-version
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

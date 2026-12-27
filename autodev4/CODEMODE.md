@@ -1,6 +1,6 @@
 # Code Mode Phase 1
 
-Code Mode lets a model run a short guest script that calls host tools. Phase 1 lands in the AutoDev 3 kernel and is read-only on the JVM CLI.
+Code Mode lets a model run a short guest script that calls host tools. Phase 1 lands in the AutoDev 4 kernel and is read-only on the JVM CLI.
 
 ## Design
 
@@ -18,7 +18,7 @@ Code Mode lets a model run a short guest script that calls host tools. Phase 1 l
 Code Mode is off by default.
 
 ```bash
-cd autodev3
+cd autodev4
 ./gradlew :codemode:installCodemodeSidecar :cli:installDist
 export AUTODEV3_MODEL=...
 export AUTODEV3_BASE_URL=...

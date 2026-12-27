@@ -74,7 +74,7 @@ export function build(offline = false) {
   const sdk = path.join(process.env.HOME, "Library/Android/sdk");
   const env = { ...process.env };
   if (!android && existsSync(sdk)) env.ANDROID_HOME = sdk;
-  command(path.join(root, "autodev3"), "./gradlew", [
+  command(path.join(root, "autodev4"), "./gradlew", [
     "--console=plain", "--max-workers=4", ...(offline ? ["--offline"] : []),
     "jsNodeDevelopmentLibraryDistribution",
   ], { env });
