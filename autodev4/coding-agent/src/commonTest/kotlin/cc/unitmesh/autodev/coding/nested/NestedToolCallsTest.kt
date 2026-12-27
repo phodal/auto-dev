@@ -10,6 +10,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlinx.serialization.json.*
 import kotlin.test.*
@@ -222,6 +223,49 @@ class NestedToolCallsTest {
         calls = runner(holder, throughParallel, nested, leaf("leafA"))
         assertEquals("holder", calls.execute("root", "holder").message().text)
         assertEquals(1, started)
+    }
+
+    @Test fun abortedWaitersFinishWithoutReleasingOrJoiningTheHolder() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val started = mutableListOf<String>()
+        val ended = mutableListOf<String>()
+        val leaf = AgentTool(ToolDeclaration("leaf", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            started.add(id)
+            entered.complete(Unit)
+            release.await()
+            ToolResult.text(id)
+        }
+        val calls = runner(leaf) { _, event ->
+            if (event is AgentEvent.ToolEnd) ended.add(event.outcome.call.id)
+        }
+        val holder = async { calls.execute("root", "leaf") }
+        entered.await()
+        val signal = AbortSignal()
+        var flagged = false
+        val waiting = async { calls.execute("root", "leaf", signal = signal) }
+        val external = async { calls.execute("root", "leaf", signal = AbortSignal { flagged }) }
+        yield()
+        val aborted = AbortSignal().apply { abort() }
+        val early = withTimeout(1_000) { calls.execute("root", "leaf", signal = aborted) }
+        signal.abort()
+        flagged = true
+        val results = withTimeout(1_000) { listOf(early, waiting.await(), external.await()) }
+        for (result in results) {
+            assertTrue(result.isError)
+            assertEquals("Operation aborted", result.message().text)
+        }
+        assertEquals(listOf("root/2", "root/3", "root/4"), ended.sorted())
+        assertFalse(holder.isCompleted)
+        val next = async { calls.execute("root", "leaf") }
+        yield()
+        assertEquals(listOf("root/1"), started)
+        release.complete(Unit)
+        assertEquals("root/1", holder.await().message().text)
+        assertEquals("root/5", next.await().message().text)
+        val snapshot = assertNotNull(calls.takeRecord("root")?.calls)
+        assertEquals(JsonPrimitive(true), snapshot["complete"])
+        assertEquals(listOf("ok", "error", "error", "error", "ok"), snapshot.objects("calls").map { it.string("status") })
     }
 
     @Test fun cancellingAWaitingExclusiveSiblingReleasesOnlyTheWaiter() = runTest {

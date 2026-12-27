@@ -4,11 +4,15 @@ import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.agent.runToolCall as runAgentToolCall
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.usage.combineUsage
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 interface NestedToolCallHost {
@@ -76,8 +80,7 @@ class NestedToolCallRunner(
         // Parallel branches share the nearest queue. A sequential parent holds its slot
         // while a fresh queue serializes its children without locking the parent twice.
         val exclusive = host.isSequential(name)
-        if (exclusive) scope.queue.lock()
-        val outcome = try {
+        suspend fun run(): ToolOutcome = try {
             val child = Scope(if (exclusive) Mutex() else scope.queue, scope.recorder)
             scopes.update { it + (id to child) }
             host.runToolCall(call, callerId, signal) { partial ->
@@ -86,8 +89,10 @@ class NestedToolCallRunner(
             }
         } finally {
             scopes.update { it - id }
-            if (exclusive) scope.queue.unlock()
         }
+        val outcome = if (exclusive) scope.queue.inTurn(signal, ::run)
+            ?: ToolOutcome(call, ToolResult.text("Operation aborted"), isError = true)
+        else run()
 
         val error = if (!outcome.isError) "" else outcome.result.fields.objects("content")
             .filter { it.string("type") == "text" }.joinToString("\n") { it.string("text").orEmpty() }
@@ -114,5 +119,31 @@ class NestedToolCallRunner(
 
     fun clear() {
         scopes.value = emptyMap()
+    }
+}
+
+private suspend fun Mutex.inTurn(signal: AbortSignal, run: suspend () -> ToolOutcome): ToolOutcome? {
+    if (signal.aborted) return null
+    val owner = Any()
+    try {
+        if (!tryLock(owner)) coroutineScope {
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { lock(owner) }
+            val watcher = launch {
+                // Native hosts may expose only a flag. Explicit abort() wakes us immediately.
+                while (waiter.isActive && !signal.aborted) {
+                    withTimeoutOrNull(50) { signal.awaitAbort() }
+                }
+                if (signal.aborted) waiter.cancel()
+            }
+            try {
+                waiter.join()
+            } finally {
+                watcher.cancel()
+            }
+        }
+        return if (holdsLock(owner) && !signal.aborted) run() else null
+    } finally {
+        // Cancellation can race with a successful lock and the return from coroutineScope.
+        if (holdsLock(owner)) unlock(owner)
     }
 }

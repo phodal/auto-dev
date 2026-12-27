@@ -51,6 +51,9 @@ private class JsNestedHost(private val host: dynamic) : NestedToolCallHost {
     // Signals and result details can contain non-JSON host objects.
     val originals = js("new WeakMap()")
 
+    // The queue can produce an aborted result before runToolCall reaches the host.
+    fun outcome(value: ToolOutcome): dynamic = originals.get(value) ?: values.outcome(value)
+
     override fun isSequential(name: String): Boolean {
         if (host.isSequential() == true) return true
         val tool = host.getTools().find { candidate: dynamic -> candidate.name == name }
@@ -81,7 +84,7 @@ private class JsNestedHost(private val host: dynamic) : NestedToolCallHost {
         when (event) {
             is AgentEvent.ToolUpdate -> raw.partialResult = originals.get(event.partial)
             is AgentEvent.ToolEnd -> {
-                val outcome = originals.get(event.outcome)
+                val outcome = outcome(event.outcome)
                 raw.result = outcome.result
                 if (outcome.durationMs != null) raw.durationMs = outcome.durationMs
             }
@@ -105,7 +108,7 @@ class JsNestedToolCallRunner(host: dynamic) {
             val outcome = runner.execute(callerId, name, arguments, signal) { partial ->
                 if (options.onUpdate != null) options.onUpdate(bridge.originals.get(partial))
             }
-            bridge.originals.get(outcome)
+            bridge.outcome(outcome)
         }
 
     fun takeRecord(toolCallId: String): dynamic {
