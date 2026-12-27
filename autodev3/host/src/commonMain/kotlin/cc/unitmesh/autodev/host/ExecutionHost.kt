@@ -12,8 +12,11 @@ import cc.unitmesh.autodev.coding.NavigationResult
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -35,7 +38,7 @@ class ExecutionHost(
     model: Model,
     stream: ModelStream,
     registrations: List<Registration>,
-    authorizer: Authorizer,
+    private val authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
     systemPrompt: String? = null,
     options: JsonObject = JsonObject(emptyMap()),
@@ -44,7 +47,8 @@ class ExecutionHost(
     hooks: ToolHooks = ToolHooks(),
     systemSections: ((AgentState) -> JsonObject)? = null,
     retryPolicy: RetryPolicy? = null,
-    sessionHooks: SessionHooks? = null
+    sessionHooks: SessionHooks? = null,
+    pluginGrants: List<PluginGrant> = emptyList()
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -60,6 +64,16 @@ class ExecutionHost(
     private var replacement: Active? = null
     private val observed = MutableStateFlow<Attempt?>(null)
     val attempts = observed.asStateFlow()
+    private val pluginError = MutableStateFlow<String?>(null)
+    val lastPluginError = pluginError.asStateFlow()
+    private val installed = MutableStateFlow(PluginSet())
+    private var pending: PluginSet? = null
+    private val loader = PluginLoader(binding, pluginGrants, registrations.map { it.tool.name }.toSet()) {
+        pluginError.value = it
+    }
+    private val fixedTools = registrations.map { registration ->
+        registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
+    }
 
     init {
         require(binding.sessionId == manager.sessionId && binding.workspace == manager.cwd) {
@@ -73,15 +87,60 @@ class ExecutionHost(
             model, stream, thinkingLevel, options = options, hooks = hooks,
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
         ),
-        tools = registrations.map { registration ->
-            registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
-        },
+        tools = fixedTools,
         systemPrompt = systemPrompt,
         compaction = compaction,
         hooks = sessionHooks,
         systemSections = systemSections,
         retryPolicy = retryPolicy
     )
+
+    init {
+        if (pluginGrants.isNotEmpty()) session.subscribe { event, _ ->
+            for (listener in installed.value.listeners) listener(event)
+        }
+    }
+
+    /** Stage the complete graph in isolation. An active attempt keeps its original tools and subscriptions. */
+    suspend fun reloadPlugins(plugins: List<HostPlugin>): PluginHandle {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        control.withLock { check(!closed) { "Session is closed" } }
+        val candidate = loader.prepare(plugins)
+        val token = candidate.token
+        val previous = try {
+            control.withLock {
+                caller.ensureActive()
+                check(!closed) { "Session is closed" }
+                schedule(candidate)
+            }
+        } catch (failure: Throwable) {
+            candidate.dispose()
+            throw failure
+        }
+        previous?.dispose()
+        return PluginHandle {
+            val retired = control.withLock {
+                if (closed || (pending ?: installed.value).token !== token) return@PluginHandle false
+                schedule(PluginSet())
+            }
+            retired?.dispose()
+            true
+        }
+    }
+
+    // Called under control. Staging a second candidate retires only the candidate it supersedes.
+    private fun schedule(next: PluginSet): PluginSet? {
+        if (active != null) return pending.also { pending = next }
+        val token = next.token
+        session.setTools(fixedTools + next.tools.map { registration ->
+            registration.bind(binding, authorizer, receipts) {
+                check(installed.value.token === token) { "Plugin no longer active" }
+                checkNotNull(observed.value).id
+            }
+        })
+        return installed.value.also { installed.value = next }
+    }
 
     val state: AgentState get() = session.state
     val states get() = session.states
@@ -94,13 +153,19 @@ class ExecutionHost(
 
     fun close() {
         check(control.tryLock()) { "Wait for the active operation before closing" }
-        try {
+        val retired = try {
             check(active == null && replacement == null) { "Stop the active attempt before closing" }
+            if (closed) return
+            val previous = installed.value
+            if (previous.tools.isNotEmpty()) session.setTools(fixedTools)
+            installed.value = PluginSet()
             closed = true
             session.dispose()
+            previous
         } finally {
             control.unlock()
         }
+        retired.dispose()
     }
 
     suspend fun prompt(text: String): RunResult = execute(Active(binding.sessionId), text)
@@ -173,7 +238,7 @@ class ExecutionHost(
             return block(run)
         } finally {
             withContext(NonCancellable) {
-                control.withLock {
+                val retired = control.withLock {
                     // Never deliver accepted input to a different attempt after a stop or explicit end.
                     if (run.acceptsMessages) {
                         run.steering = session.steeringMessages()
@@ -182,8 +247,13 @@ class ExecutionHost(
                     }
                     active = null
                     observed.value = null
-                    run.done.complete(Unit)
+                    try {
+                        pending?.let { pending = null; schedule(it) }
+                    } finally {
+                        run.done.complete(Unit)
+                    }
                 }
+                retired?.dispose()
             }
         }
     }

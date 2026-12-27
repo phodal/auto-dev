@@ -11,6 +11,7 @@ import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
 import cc.unitmesh.autodev.host.*
+import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.serialization.json.JsonObject
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -112,8 +113,12 @@ class LocalCodingAgent private constructor(
             loadProjectResources: Boolean = true,
             retryPolicy: RetryPolicy? = null,
             sessionHooks: SessionHooks? = null,
-            createIfMissing: Boolean = true
+            createIfMissing: Boolean = true,
+            pluginGrants: List<PluginGrant> = emptyList()
         ): LocalCodingAgent {
+            require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
+                "A plugin cannot expand the host's enabled effects"
+            }
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
@@ -126,7 +131,7 @@ class LocalCodingAgent private constructor(
                 val host = ExecutionHost(
                     binding, directory.manager, model, stream, localTools(root, effects), authorizer,
                     directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
-                    sessionHooks = sessionHooks,
+                    sessionHooks = sessionHooks, pluginGrants = pluginGrants,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
