@@ -171,9 +171,18 @@ private class RegistrationPlan(
         require(handler.constructor?.name != "AsyncFunction") { "Extension disposers must be synchronous" }
         disposers.add {
             val result = callJs { handler() }
-            if (result != null && jsTypeOf(result.then) == "function") {
-                js("Promise").resolve(result).catch { _: dynamic -> Unit }
-                error("Extension disposers must be synchronous")
+            if (result != null && callJs { jsTypeOf(result.then) } == "function") {
+                val pending = PendingReleaseFailure("Extension disposers must be synchronous")
+                // Assimilate exactly once. Both native promises and foreign thenables can reject later.
+                js("Promise").resolve(result).catch { failure: dynamic ->
+                    val detail = try {
+                        failure?.message as? String ?: js("String")(failure) as String
+                    } catch (_: dynamic) {
+                        "Extension disposer failed"
+                    }
+                    pending.onRejection?.invoke(detail)
+                }
+                throw pending
             }
         }
     }

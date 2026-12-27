@@ -9,6 +9,7 @@ import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.Registration
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonObject
 
 /** Ports and their consumers share this token. A matching string alone cannot forge a typed service. */
@@ -95,13 +96,31 @@ internal class PluginSet {
     }
 }
 
+/** A synchronous cleanup violation may gain a more specific diagnosis after release. */
+internal class PendingReleaseFailure(message: String) : IllegalStateException(message) {
+    var onRejection: ((String) -> Unit)? = null
+}
+
 internal class PluginLoader(
     private val binding: ExecutionBinding,
     grants: List<PluginGrant>,
     private val reserved: Set<String>,
     private val virtual: ModelKey?,
-    private val report: (String) -> Unit
+    private val lastError: MutableStateFlow<String?>
 ) {
+    private val delayedError = MutableStateFlow<PendingReleaseFailure?>(null)
+
+    private fun report(message: String, failure: Throwable? = null) {
+        val pending = failure as? PendingReleaseFailure
+        delayedError.value = pending
+        lastError.value = message
+        pending?.onRejection = { detail ->
+            if (delayedError.compareAndSet(pending, null)) {
+                lastError.compareAndSet(message, "$message: $detail")
+            }
+        }
+    }
+
     private val policy = grants.associate {
         it.id to PluginGrant(it.id, it.tools, it.observeEvents, it.interceptTools, it.commands, it.virtualModels)
     }
@@ -157,7 +176,7 @@ internal class PluginLoader(
                 // Take ownership immediately. Even a bad identity or an invalid graph must release its sources.
                 staged.cleanup.add {
                     try { loaded.release() } catch (failure: Throwable) {
-                        report("${source.id} release: ${failure.message}")
+                        report("${source.id} release: ${failure.message}", failure)
                     }
                 }
                 currentCoroutineContext().ensureActive()
