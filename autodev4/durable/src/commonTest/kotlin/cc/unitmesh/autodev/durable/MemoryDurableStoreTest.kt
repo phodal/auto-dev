@@ -140,4 +140,22 @@ class MemoryDurableStoreTest {
             assertNull(store.lookupReceipt("sess1", "attempt", "c1"))
         }
     }
+
+    @Test fun missingParentIdIsRejectedAndAtomicClaimReturnsPreviousState() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = store.acquire("sess1", "writer-a")
+            store.bind(lease, binding, header)
+            assertFails {
+                store.commit(lease) {
+                    appendEntry(buildJsonObject {
+                        put("type", "custom")
+                        put("id", "root")
+                        put("customType", "note")
+                    })
+                }
+            }
+            assertNull(store.claimReceipt(lease, receipt()))
+            assertEquals("sig", store.claimReceipt(lease, receipt())!!.signature)
+        }
+    }
 }

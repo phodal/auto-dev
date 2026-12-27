@@ -10,11 +10,14 @@ fun JsonObject.requiredText(key: String): String =
         "Missing or invalid $key"
     }
 
-fun JsonObject.optionalParentId(): String? = when (val parent = this["parentId"]) {
-    null, JsonNull -> null
-    is JsonPrimitive -> parent.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
-        ?: throw IllegalArgumentException("Invalid session parent")
-    else -> throw IllegalArgumentException("Invalid session parent")
+fun JsonObject.optionalParentId(): String? {
+    require("parentId" in this) { "Missing parentId" }
+    return when (val parent = this["parentId"]) {
+        JsonNull -> null
+        is JsonPrimitive -> parent.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Invalid session parent")
+        else -> throw IllegalArgumentException("Invalid session parent")
+    }
 }
 
 /** Validate one append-only journal entry against the IDs already stored for this session. */

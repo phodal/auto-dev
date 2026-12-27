@@ -5,6 +5,8 @@ import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.coding.applyDrafts
 import cc.unitmesh.autodev.durable.MemoryDurableStore
 import cc.unitmesh.autodev.host.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
@@ -90,6 +92,22 @@ class DurableSessionTest {
             assertEquals(2, second.manager.entryCount)
         }
         first.close()
+        store.close()
+    }
+
+    @Test fun concurrentClaimsReserveAnOperationOnlyOnce() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        DurableSession.open(store, binding, owner = "writer-a").use { session ->
+            val operation = Operation(
+                binding, OperationKey(binding.sessionId, "attempt", "c1"), "edit", "1", Effect.WRITE,
+                buildJsonObject { put("path", "note") },
+            )
+            val claimed = coroutineScope {
+                List(8) { async { session.receipts.claim(operation) } }.map { it.await() }
+            }
+            assertEquals(1, claimed.count { it == Receipt.Missing })
+            assertEquals(7, claimed.count { it == Receipt.Unknown })
+        }
         store.close()
     }
 }

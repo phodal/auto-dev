@@ -147,13 +147,24 @@ class LocalCodingAgent private constructor(
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
             val directory = when (storage) {
-                SessionStorage.FILES -> SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
-                    OpenedSession(opened.manager, opened.receipts, opened::close)
+                SessionStorage.FILES -> {
+                    require(!java.nio.file.Files.isRegularFile(sessionHome.resolve("autodev.sqlite")) ||
+                        kotlinx.coroutines.runBlocking {
+                            cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore.open(sessionHome.resolve("autodev.sqlite")).use {
+                                it.load(binding.sessionId) == null
+                            }
+                        }) { "Session already exists in the SQLite backend" }
+                    SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
+                        OpenedSession(opened.manager, opened.receipts, opened::close)
+                    }
                 }
                 SessionStorage.SQLITE -> openSqliteSession(sessionHome, binding, createIfMissing).let { (store, opened) ->
                     OpenedSession(opened.manager, opened.receipts) {
-                        opened.close()
-                        store.close()
+                        try {
+                            opened.close()
+                        } finally {
+                            store.close()
+                        }
                     }
                 }
             }

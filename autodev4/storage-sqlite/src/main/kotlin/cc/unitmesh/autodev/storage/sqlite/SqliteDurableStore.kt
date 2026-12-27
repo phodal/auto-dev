@@ -36,20 +36,22 @@ class SqliteDurableStore private constructor(
 
         override suspend fun renew(): Boolean = exclusive {
             if (released) return@exclusive false
-            val session = readSession(sessionId) ?: return@exclusive false
-            if (!session.holds(owner, token, nowMillis())) return@exclusive false
-            val expiry = nowMillis() + ttlMillis
-            connection.prepareStatement(
-                "UPDATE sessions SET lease_expires_at = ? WHERE session_id = ? AND fencing_token = ? AND lease_owner = ?"
-            ).use { statement ->
-                statement.setLong(1, expiry)
-                statement.setString(2, sessionId)
-                statement.setLong(3, token.value)
-                statement.setString(4, owner)
-                check(statement.executeUpdate() == 1) { "Stale fencing token" }
+            transaction {
+                val session = readSession(sessionId) ?: return@transaction false
+                if (!session.holds(owner, token, nowMillis())) return@transaction false
+                val expiry = nowMillis() + ttlMillis
+                connection.prepareStatement(
+                    "UPDATE sessions SET lease_expires_at = ? WHERE session_id = ? AND fencing_token = ? AND lease_owner = ?"
+                ).use { statement ->
+                    statement.setLong(1, expiry)
+                    statement.setString(2, sessionId)
+                    statement.setLong(3, token.value)
+                    statement.setString(4, owner)
+                    check(statement.executeUpdate() == 1) { "Stale fencing token" }
+                }
+                expiresAtMillis = expiry
+                true
             }
-            expiresAtMillis = expiry
-            true
         }
 
         override suspend fun release() = exclusive {
@@ -95,14 +97,33 @@ class SqliteDurableStore private constructor(
             path.parent?.let { Files.createDirectories(it) }
             Class.forName("org.sqlite.JDBC")
             val connection = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
-            connection.autoCommit = true
-            connection.createStatement().use { statement ->
-                statement.execute("PRAGMA journal_mode=WAL")
-                statement.execute("PRAGMA foreign_keys=ON")
-                statement.execute("PRAGMA busy_timeout=5000")
-                statement.execute("PRAGMA synchronous=NORMAL")
+            try {
+                connection.autoCommit = true
+                connection.createStatement().use { statement ->
+                    statement.execute("PRAGMA journal_mode=WAL")
+                    statement.execute("PRAGMA foreign_keys=ON")
+                    statement.execute("PRAGMA busy_timeout=5000")
+                    statement.execute("PRAGMA synchronous=FULL")
+                }
+                restrictPermissions(path)
+                return SqliteDurableStore(connection, nowMillis).also { it.migrate() }
+            } catch (failure: Throwable) {
+                try {
+                    connection.close()
+                } catch (_: Exception) {
+                }
+                throw failure
             }
-            return SqliteDurableStore(connection, nowMillis).also { it.migrate() }
+        }
+
+        private fun restrictPermissions(path: Path) {
+            if ("posix" !in path.fileSystem.supportedFileAttributeViews()) return
+            val ownerOnly = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
+            if (Files.exists(path)) Files.setPosixFilePermissions(path, ownerOnly)
+            for (sidecar in listOf("${path}wal", "${path}shm", "${path}-wal", "${path}-shm")) {
+                val extra = Path.of(sidecar)
+                if (Files.exists(extra)) Files.setPosixFilePermissions(extra, ownerOnly)
+            }
         }
     }
 
@@ -218,17 +239,45 @@ class SqliteDurableStore private constructor(
     }
 
     override suspend fun load(sessionId: String): DurableSnapshot? = exclusive {
-        val session = readSession(sessionId) ?: return@exclusive null
-        if (session.principal == null || session.header == null) return@exclusive null
-        DurableSnapshot(session.binding(), session.header, readEntries(sessionId), session.leafId, session.seq)
+        transaction {
+            val session = readSession(sessionId) ?: return@transaction null
+            if (session.principal == null || session.header == null) return@transaction null
+            DurableSnapshot(session.binding(), session.header, readEntries(sessionId), session.leafId, session.seq)
+        }
     }
 
     override suspend fun lookupReceipt(sessionId: String, attemptId: String, callId: String): DurableReceipt? =
         exclusive { readReceipt(sessionId, attemptId, callId) }
 
+    override suspend fun claimReceipt(lease: SessionLease, receipt: DurableReceipt): DurableReceipt? = exclusive {
+        transaction {
+            val session = writable(lease)
+            check(session.principal != null) { "Session is not bound" }
+            require(receipt.result == null) { "Unknown receipts cannot carry a result" }
+            val existing = readReceipt(lease.sessionId, receipt.attemptId, receipt.callId)
+            if (existing == null) {
+                connection.prepareStatement(
+                    """
+                    INSERT INTO receipts(session_id, attempt_id, call_id, signature, intent_json, result_json)
+                    VALUES (?, ?, ?, ?, ?, NULL)
+                    """.trimIndent()
+                ).use { statement ->
+                    statement.setString(1, lease.sessionId)
+                    statement.setString(2, receipt.attemptId)
+                    statement.setString(3, receipt.callId)
+                    statement.setString(4, receipt.signature)
+                    statement.setString(5, receipt.intent.toString())
+                    statement.executeUpdate()
+                }
+            }
+            existing
+        }
+    }
+
     override suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T = exclusive {
         transaction {
-            writable(lease)
+            val session = writable(lease)
+            check(session.principal != null) { "Session is not bound" }
             val transaction = DurableTransaction()
             val value = transaction.block()
             apply(lease, transaction)

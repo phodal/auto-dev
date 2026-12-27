@@ -29,8 +29,8 @@ class SessionHooks(
 
 /** Journal drafts must be validated together against this branch before the first entry is committed. */
 fun SessionManager.applyDrafts(drafts: List<JsonObject>): List<JsonObject> {
-    if (!supportsBatchCommit) return appendDrafts(drafts)
     val planned = planDrafts(drafts)
+    if (!supportsBatchCommit) return appendDrafts(drafts)
     commitJournal(planned, planned.lastOrNull()?.entryId ?: leafId)
     publishCommitted(planned)
     return planned

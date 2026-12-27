@@ -97,6 +97,16 @@ class MemoryDurableStore(
             sessions[sessionId]?.receipts[attemptId to callId]
         }
 
+    override suspend fun claimReceipt(lease: SessionLease, receipt: DurableReceipt): DurableReceipt? = mutex.withLock {
+        val session = writable(lease)
+        checkNotNull(session.binding) { "Session is not bound" }
+        require(receipt.result == null) { "Unknown receipts cannot carry a result" }
+        val key = receipt.attemptId to receipt.callId
+        val existing = session.receipts[key]
+        if (existing == null) session.receipts[key] = receipt.copy(result = null)
+        existing
+    }
+
     override suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T = mutex.withLock {
         val session = writable(lease)
         checkNotNull(session.binding) { "Session is not bound" }

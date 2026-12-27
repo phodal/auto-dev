@@ -102,6 +102,11 @@ interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun bind(lease: SessionLease, binding: DurableBinding, header: JsonObject)
     suspend fun load(sessionId: String): DurableSnapshot?
     suspend fun lookupReceipt(sessionId: String, attemptId: String, callId: String): DurableReceipt?
+    /**
+     * Atomically reserve a missing receipt and return the previous record.
+     * A null return means this caller created the Unknown reservation.
+     */
+    suspend fun claimReceipt(lease: SessionLease, receipt: DurableReceipt): DurableReceipt?
     suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T
 }
 

@@ -28,6 +28,27 @@ internal fun Operation.receiptSignature() = buildJsonObject {
     put("arguments", canonicalJson(arguments))
 }.let(::canonicalJson).toString()
 
+internal fun Operation.fileReceiptSignature(): String {
+    val key = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(JsonArray(listOf(key.session, key.attemptId, key.callId).map(::JsonPrimitive)).toString().encodeToByteArray())
+        .toHexString()
+    return java.security.MessageDigest.getInstance("SHA-256").digest(
+        buildJsonObject {
+            put("id", key)
+            put("principal", binding.principal)
+            put("target", binding.target)
+            put("workspace", binding.workspace)
+            put("tool", toolName)
+            put("version", version)
+            put("effect", effect.name)
+            put("arguments", canonicalJson(arguments))
+        }.toString().encodeToByteArray()
+    ).toHexString()
+}
+
+internal fun Operation.matchesReceipt(stored: DurableReceipt): Boolean =
+    stored.signature == receiptSignature() || stored.signature == fileReceiptSignature()
+
 internal fun Operation.intentRecord() = buildJsonObject {
     put("attempt", key.attemptId)
     put("call", key.callId)
@@ -127,7 +148,7 @@ internal class DurableReceiptStore(
     private fun previous(operation: Operation, stored: DurableReceipt?): Receipt {
         require(operation.binding == binding) { "Operation belongs to a different execution scope" }
         if (stored == null) return Receipt.Missing
-        if (stored.signature != operation.receiptSignature()) return Receipt.Conflict
+        if (!operation.matchesReceipt(stored)) return Receipt.Conflict
         val result = stored.result ?: return Receipt.Unknown
         return Receipt.Completed(ToolResult(result))
     }
@@ -137,31 +158,36 @@ internal class DurableReceiptStore(
     }
 
     override suspend fun claim(operation: Operation): Receipt = withContext(NonCancellable) {
-        val state = lookup(operation)
-        if (state == Receipt.Missing) {
-            store.commit(lease) {
-                putUnknownReceipt(
-                    DurableReceipt(
-                        operation.key.attemptId, operation.key.callId, operation.receiptSignature(),
-                        operation.intentRecord(),
-                    )
-                )
-            }
-        }
-        state
+        require(operation.binding == binding) { "Operation belongs to a different execution scope" }
+        previous(
+            operation,
+            store.claimReceipt(
+                lease,
+                DurableReceipt(
+                    operation.key.attemptId, operation.key.callId, operation.receiptSignature(),
+                    operation.intentRecord(),
+                ),
+            ),
+        )
     }
 
     override suspend fun complete(operation: Operation, result: ToolResult) = withContext(NonCancellable) {
+        val stored = checkNotNull(store.lookupReceipt(binding.sessionId, operation.key.attemptId, operation.key.callId)) {
+            "No matching outstanding operation"
+        }
         check(lookup(operation) == Receipt.Unknown) { "No matching outstanding operation" }
         store.commit(lease) {
-            completeReceipt(operation.key.attemptId, operation.key.callId, operation.receiptSignature(), result.fields)
+            completeReceipt(operation.key.attemptId, operation.key.callId, stored.signature, result.fields)
         }
     }
 
     override suspend fun release(operation: Operation) = withContext(NonCancellable) {
+        val stored = checkNotNull(store.lookupReceipt(binding.sessionId, operation.key.attemptId, operation.key.callId)) {
+            "No matching outstanding operation"
+        }
         check(lookup(operation) == Receipt.Unknown) { "No matching outstanding operation" }
         store.commit(lease) {
-            releaseReceipt(operation.key.attemptId, operation.key.callId, operation.receiptSignature())
+            releaseReceipt(operation.key.attemptId, operation.key.callId, stored.signature)
         }
     }
 }

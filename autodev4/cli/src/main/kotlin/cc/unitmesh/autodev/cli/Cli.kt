@@ -37,7 +37,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
         ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
     val session: String by lazy { values["--session"] ?: Uuid.generateV7().toString() }
-    val storage = when (values["--store"] ?: "files") {
+    val storage get() = when (values["--store"] ?: "files") {
         "files" -> cc.unitmesh.autodev.host.jvm.SessionStorage.FILES
         "sqlite" -> cc.unitmesh.autodev.host.jvm.SessionStorage.SQLITE
         else -> throw IllegalArgumentException(label("invalidOption"))

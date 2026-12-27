@@ -96,6 +96,16 @@ class SessionBoundaryTest {
         assertFails { failing.applyDrafts(listOf(marker("lost"))) }
         assertEquals(0, failing.entryCount)
         assertEquals(0, failing.getEntries().size)
+        val sequential = SessionManager.inMemory()
+        sequential.appendMessage(cc.unitmesh.autodev.ai.Message.user("question").fields)
+        assertFails {
+            sequential.applyDrafts(listOf(marker("partial"), buildJsonObject {
+                put("type", "context_edit")
+                put("targetId", "missing")
+                put("replacement", JsonNull)
+            }))
+        }
+        assertEquals(1, sequential.entryCount)
     }
 
     @Test fun abortKeepsSubmittedDraftsButSuppressesTheNextProviderCall() = runTest {
