@@ -76,6 +76,9 @@ export interface CreateModelRuntimeOptions {
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
   modelsStore?: ModelsStore;
+  /** Explicit disk access. An injected store takes precedence over this pair. */
+  modelsStorePath?: AbsoluteModelsJsonPath | null;
+  openModelsStore?: (path: AbsoluteModelsJsonPath) => ModelsStore;
   /** Host-owned providers retained underneath replaceable extension registrations. */
   builtinProviders?: readonly NativeRuntimeProvider[];
   apiProviders?: RuntimeApiProviders;
@@ -94,6 +97,9 @@ export interface CreateAgentSessionServicesOptions {
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
   modelsStore?: ModelsStore;
+  /** Explicit disk access. An injected store takes precedence over this pair. */
+  modelsStorePath?: AbsoluteModelsJsonPath | null;
+  openModelsStore?: (path: AbsoluteModelsJsonPath) => ModelsStore;
   apiProviders?: RuntimeApiProviders;
 }
 export interface AgentSessionServices {

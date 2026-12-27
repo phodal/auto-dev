@@ -17,6 +17,23 @@ private fun missing(options: dynamic, name: String): Boolean {
     return value == null || jsTypeOf(value) == "undefined"
 }
 
+// Injected modelsStore wins. Disk access happens only through an explicit opener.
+private fun modelsStoreFromOptions(options: dynamic): dynamic {
+    if (options == null || jsTypeOf(options) == "undefined") return undefined
+    if (!missing(options, "modelsStore")) return options.modelsStore
+    if (missing(options, "modelsStorePath")) return undefined
+    val opener = options.openModelsStore
+    require(jsTypeOf(opener) == "function") { "Disk model store is not supported" }
+    val path = options.modelsStorePath as? String
+    require(!path.isNullOrEmpty()) { "modelsStorePath must be a path" }
+    val opened = opener.call(options, path)
+    require(opened != null && jsTypeOf(opened.then) != "function" &&
+        jsTypeOf(opened.read) == "function" && jsTypeOf(opened.write) == "function" &&
+        jsTypeOf(opened.delete) == "function"
+    ) { "openModelsStore must return a models store" }
+    return opened
+}
+
 /** Live, read-only model queries are separate from the published session snapshot. */
 @JsExport
 class JsRuntimeModels internal constructor(private val runtime: JsModelRuntime) {
@@ -37,7 +54,7 @@ class JsModelRuntime(options: dynamic) {
     private val lifetime = js("new AbortController()")
     private val transport: dynamic = options?.streamFn
     private val apiProviders: dynamic = options?.apiProviders
-    private val publications = JsModelPublications(options?.modelsStore)
+    private val publications = JsModelPublications(modelsStoreFromOptions(options))
     private val providers = linkedMapOf<String, JsRuntimeProvider>()
     private val builtins = linkedMapOf<String, dynamic>()
     private val natives = linkedMapOf<String, dynamic>()
@@ -81,7 +98,6 @@ class JsModelRuntime(options: dynamic) {
         val opts = options ?: json()
         require(opts.allowModelNetwork != true) { "Network model discovery is not supported" }
         require(missing(opts, "authPath")) { "Disk credential storage is not supported" }
-        require(missing(opts, "modelsStorePath")) { "Disk model store is not supported" }
         require(missing(opts, "catalogBaseUrl")) { "Remote catalog lookup is not supported" }
         if (opts.builtinProviders != null) {
             require(js("Array").isArray(opts.builtinProviders) == true) { "Expected a list of built-in providers" }
