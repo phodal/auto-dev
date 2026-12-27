@@ -31,6 +31,7 @@ export class DefaultResourceLoader extends JsDefaultResourceLoader {
       ...host,
       createPackageManager: capabilities.createPackageManager,
       installPackage: capabilities.installPackage,
+      execCommand: capabilities.execCommand,
       loadFiles: (paths, root, settings) =>
         loadExtensionsCached(paths, root, { ...settings, sdkImport, typeboxUrl, importer }),
     });

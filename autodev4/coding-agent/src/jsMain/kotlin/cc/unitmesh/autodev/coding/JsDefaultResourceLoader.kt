@@ -48,7 +48,7 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
     init {
         val request = js("Object").assign(json(), options, json("builtinExtensions" to builtins.keys.toTypedArray()))
         resolver = if (jsTypeOf(host.createPackageManager) == "function") host.createPackageManager(request) else {
-            val local = JsLocalPackagePaths(request, host)
+            val local = JsLocalPackagePaths(request, host, installOnMissing = jsTypeOf(host.installPackage) == "function")
             json("resolve" to local::resolve, "resolveExtensionSources" to local::resolveExtensionSources)
         }
         if (jsTypeOf(resolver.setProgressCallback) == "function") resolver.setProgressCallback(options.onPackageProgress)
@@ -177,9 +177,10 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
                 else newFactories.add(js("Object").assign(json(), builtin, json("path" to path, "hidden" to true)))
             }
         }
+        val execCommand = options.execCommand ?: host.execCommand
         val result = resolve(host.loadFiles(files.toTypedArray(), cwd, json(
             "extensionFactories" to newFactories.toTypedArray(), "eventBus" to options.eventBus,
-            "runtime" to next.runtime.exported, "agentDir" to options.agentDir,
+            "runtime" to next.runtime.exported, "agentDir" to options.agentDir, "execCommand" to execCommand,
         )))
         next.loaders.add(result)
         ensureOpen()
@@ -198,7 +199,7 @@ class JsDefaultResourceLoader(private val options: dynamic, private val host: dy
         else if (inline.isNotEmpty()) {
             val loader = JsExtensionLoader(json(
                 "cwd" to cwd, "extensionFactories" to inline.toTypedArray(),
-                "eventBus" to options.eventBus, "runtime" to next.runtime.exported,
+                "eventBus" to options.eventBus, "runtime" to next.runtime.exported, "execCommand" to execCommand,
             ))
             next.loaders.add(loader)
             resolve(loader.reload())

@@ -201,3 +201,41 @@ test("borrowed runtime keeps host capability and reload expires the previous fac
   assert.equal((await next[0].exec("two", [])).stdout, "two");
   runtime.invalidate();
 });
+
+test("a pending resource reload revokes the previous command scope before discovery", async t => {
+  const gate = Promise.withResolvers();
+  const calls = [];
+  let previous, round = 0;
+  const loader = await load({
+    factories: [pi => { previous ??= pi; }],
+    resourceLoader: { async reload() { if (round++ > 0) await gate.promise; } },
+    execCommand: fakeExec(calls),
+  });
+  t.after(() => loader.dispose());
+  const running = previous.exec("hold", [], { timeout: 1500 });
+  const reload = loader.reload();
+  try {
+    assert.equal(calls[0].options.signal.aborted, true);
+    await assert.rejects(previous.exec("late", []), /disposed|stale|no longer active/);
+    assert.equal((await running).killed, true);
+  } finally {
+    gate.resolve();
+    await reload;
+  }
+});
+
+test("pi.exec preserves the original synchronous and asynchronous host errors", async t => {
+  for (const asyncFailure of [true, false]) {
+    let api;
+    const failure = Object.assign(new Error("denied by host"), { code: "EACCES" });
+    const loader = await load({
+      factories: [pi => { api = pi; }],
+      execCommand() {
+        if (asyncFailure) return Promise.reject(failure);
+        throw failure;
+      },
+    });
+    t.after(() => loader.dispose());
+    await assert.rejects(api.exec("denied", []), error => error === failure);
+  }
+});

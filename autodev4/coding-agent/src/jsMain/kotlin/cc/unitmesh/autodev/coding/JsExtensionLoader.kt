@@ -118,6 +118,22 @@ private fun capabilityOf(value: dynamic): dynamic {
     return if (jsTypeOf(nested) == "function") nested.bind(value) else null
 }
 
+/** Choose one source at activation. Losing it cannot fall back to a different runtime grant. */
+private fun frozenExec(options: dynamic, runtime: ExtensionRuntimeState): () -> dynamic {
+    val sources = listOf<() -> dynamic>(
+        { options?.execCommand }, { options?.exec }, { runtime.exported.execCommand }, { runtime.exported.exec }
+    )
+    for (read in sources) {
+        val grant = capabilityOf(read()) ?: continue
+        var revoked = false
+        return {
+            if (!revoked && capabilityOf(read()) == null) revoked = true
+            if (revoked) null else grant
+        }
+    }
+    return { null }
+}
+
 private fun loaderCwd(value: dynamic): String {
     val cwd = value as? String
     return if (cwd.isNullOrEmpty()) "." else cwd
@@ -353,7 +369,7 @@ internal class ExtensionLoad(
         if (lifetime?.aborted == true) error("Extension loader has been disposed")
     }
 
-    private fun runExec(command: dynamic, args: dynamic, execOptions: dynamic): Promise<dynamic> = startPromise {
+    private fun runExec(command: dynamic, args: dynamic, execOptions: dynamic): Promise<dynamic> = try {
         assertActive()
         val run = execOf()
         check(jsTypeOf(run) == "function") { "Extension exec is not authorized" }
@@ -365,7 +381,10 @@ internal class ExtensionLoad(
         val signal = combineSignals(execOptions?.signal, loadLife.signal, lifetime, runtime.execSignal())
         if (!missing(signal)) mapped.asDynamic().signal = signal
         val argv = if (missing(args)) jsList() else args
-        resolve(run(command, argv, workdir, mapped))
+        // Preserve host rejection types and attached diagnostics across the JS boundary.
+        js("Promise").resolve(run(command, argv, workdir, mapped))
+    } catch (failure: dynamic) {
+        js("Promise").reject(failure)
     }
 
     private fun applyRuntimeChange(change: () -> Unit) {
@@ -714,11 +733,9 @@ class JsExtensionLoader(private val options: dynamic) {
     private var closed = false
     private var loading = false
     private var execLifetime: dynamic = abortController()
+    private var execGrant: () -> dynamic = { null }
 
     private fun currentCwd(): String = loaderCwd(options.cwd ?: runtime.exported.cwd)
-
-    private fun currentExec(): dynamic =
-        capabilityOf(options.execCommand) ?: capabilityOf(options.exec) ?: runtime.execFn()
 
     fun getExtensions(): dynamic = json(
         "extensions" to extensions.map { it.export() }.toTypedArray(),
@@ -761,6 +778,7 @@ class JsExtensionLoader(private val options: dynamic) {
         val token = ++epoch
         try {
             if (borrowed) runtime.assertActive()
+            abortNow(execLifetime)
             if (options.resourceLoader?.reload != null) resolve(options.resourceLoader.reload())
             if (!alive(token)) return@startPromise undefined
             val paths = if (jsTypeOf(options.discoverPaths) == "function") {
@@ -773,9 +791,20 @@ class JsExtensionLoader(private val options: dynamic) {
             execLifetime = abortController()
             extensions = mutableListOf()
             errors = mutableListOf()
+            // Bind this generation only. Mutating options or runtime cannot widen a live grant.
+            execGrant = frozenExec(options, runtime)
             loadAll(token, paths)
             if (!alive(token)) retire()
             undefined
+        } catch (failure: dynamic) {
+            // Abort already killed the previous command scope. Retire so the snapshot cannot
+            // list a dead generation, and an owned runtime cannot keep running commands.
+            if (alive(token)) {
+                retire()
+                errors.clear()
+                execGrant = { null }
+            }
+            throw failure
         } finally {
             loading = false
         }
@@ -835,7 +864,7 @@ class JsExtensionLoader(private val options: dynamic) {
                         if (jsTypeOf(cleanup) == "function") resolve(api.onDispose(cleanup))
                     }
                 },
-                borrowed, currentCwd(), { currentExec() }, execLifetime.signal,
+                borrowed, currentCwd(), execGrant, execLifetime.signal,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
@@ -856,7 +885,7 @@ class JsExtensionLoader(private val options: dynamic) {
             val extension = initializeExtension(
                 path, path, runtime, options.eventBus, if (named) input else null,
                 { api -> resolve(factory(api)) },
-                borrowed, currentCwd(), { currentExec() }, execLifetime.signal,
+                borrowed, currentCwd(), execGrant, execLifetime.signal,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
@@ -883,8 +912,9 @@ fun jsLoadExtensionFromFactory(
     }
     val path = extensionPath.ifEmpty { "<inline>" }
     val cwd = loaderCwd(options?.cwd ?: runtime.cwd)
+    val grant = frozenExec(options, state)
     initializeExtension(
         path, path, state, eventBus, null, { api -> resolve(factory(api)) },
-        false, cwd, { capabilityOf(options?.execCommand) ?: capabilityOf(options?.exec) ?: state.execFn() },
+        false, cwd, grant,
     )!!.export()
 }

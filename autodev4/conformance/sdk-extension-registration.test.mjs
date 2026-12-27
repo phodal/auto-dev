@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { declaredApiKeys } from "./extension-api-keys.mjs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,13 +16,6 @@ if (typeof JsExtensionLoader !== "function" || typeof jsLoadExtensionFromFactory
 }
 
 const workspace = fileURLToPath(new URL("../../build/", import.meta.url));
-const declaredApiKeys = [
-  "appendEntry", "appendUsage", "events", "getActiveTools", "getAllTools", "getCommands", "getFlag",
-  "getMcpServers", "getPendingNamespaces", "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
-  "registerFlag", "registerMarkdownTransformer", "registerMcpServer", "registerMessageRenderer", "registerPendingNamespace", "registerProvider", "registerShortcut",
-  "registerTool", "registerToolRenderer", "registerVirtualModel", "sendMessage", "sendUserMessage", "setActiveTools", "setFlag",
-  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterMcpServer", "unregisterProvider", "unregisterVirtualModel",
-];
 
 async function fixture(t) {
   await mkdir(workspace, { recursive: true });
