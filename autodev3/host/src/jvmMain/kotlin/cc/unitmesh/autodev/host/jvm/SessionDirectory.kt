@@ -1,7 +1,7 @@
 package cc.unitmesh.autodev.host.jvm
 
 import cc.unitmesh.autodev.agent.ToolResult
-import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.coding.session.CURRENT_SESSION_VERSION
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.session.assertValidSessionId
@@ -9,21 +9,24 @@ import cc.unitmesh.autodev.host.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
+import java.io.InputStreamReader
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.*
-import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import kotlin.time.Instant
 
-private fun syncWrite(path: Path, text: String) {
-    FileChannel.open(path, CREATE, WRITE, APPEND, NOFOLLOW_LINKS).use { channel ->
-        val bytes = ByteBuffer.wrap(text.encodeToByteArray())
+private fun syncWrite(path: Path, text: String, expectedSize: Long = 0L): Long {
+    FileChannel.open(path, WRITE, APPEND, NOFOLLOW_LINKS).use { channel ->
+        check(channel.size() == expectedSize) { "Session file changed since last write" }
+        val bytes = ByteBuffer.wrap(text.encodeToByteArray(throwOnInvalidSequence = true))
         while (bytes.hasRemaining()) channel.write(bytes)
         channel.force(true)
+        return expectedSize + bytes.position()
     }
 }
 
@@ -31,14 +34,104 @@ private fun publish(path: Path, value: JsonObject) {
     val temp = Files.createTempFile(path.parent, ".record-", ".partial")
     try {
         syncWrite(temp, value.toString())
-        Files.move(temp, path, ATOMIC_MOVE)
+        // Publish once. ATOMIC_MOVE may replace an existing intent or result.
+        Files.createLink(path, temp)
     } finally {
         Files.deleteIfExists(temp)
     }
 }
 
-private fun load(path: Path): JsonObject = Files.newInputStream(path, NOFOLLOW_LINKS).use {
-    Json.parseToJsonElement(it.readBytes().decodeToString(throwOnInvalidSequence = true)).jsonObject
+private fun reader(path: Path): InputStreamReader {
+    require(Files.isRegularFile(path, NOFOLLOW_LINKS)) { "Invalid session file: ${path.fileName}" }
+    return InputStreamReader(Files.newInputStream(path, NOFOLLOW_LINKS), Charsets.UTF_8.newDecoder())
+}
+
+// The JSON tree reader can retain arbitrary unquoted tokens as primitives.
+private val literal = Regex("""true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+
+private fun validLiterals(value: JsonElement): Boolean = when (value) {
+    is JsonPrimitive -> value.isString || literal.matches(value.content)
+    is JsonArray -> value.all(::validLiterals)
+    is JsonObject -> value.values.all(::validLiterals)
+}
+
+private fun parseRecord(text: String) = Json.parseToJsonElement(text).jsonObject.also {
+    require(validLiterals(it)) { "Invalid JSON literal in session file" }
+}
+
+private fun load(path: Path) = reader(path).use { parseRecord(it.readText()) }
+
+private fun JsonObject.requiredText(key: String): String =
+    requireNotNull((get(key) as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content) {
+        "Missing or invalid $key"
+    }
+
+private fun validateMessage(fields: JsonObject) {
+    val role = fields.requiredText("role")
+    val content = fields["content"]
+    // Host-only messages (e.g. bashExecution) can carry their own payload instead.
+    if (content == null && !Message(fields).isModelMessage && role != "custom") return
+    if (content is JsonPrimitive && content.isString) return
+    require(content is JsonArray) { "Invalid message content" }
+    for (block in content) {
+        require(block is JsonObject) { "Invalid message block" }
+        when (block.requiredText("type")) {
+            "text" -> require((block["text"] as? JsonPrimitive)?.isString == true) { "Invalid text block" }
+            "toolCall" -> {
+                block.requiredText("id")
+                block.requiredText("name")
+                require(block["arguments"] is JsonObject) { "Invalid tool arguments" }
+            }
+        }
+    }
+}
+
+private fun JsonObject.validateEntry(sessionId: String, known: (String) -> Boolean): String {
+    val id = requiredText("id")
+    require(id != sessionId && !known(id)) { "Duplicate session entry id" }
+    // Only parentId is a tree edge. A compaction may retain itself, for example.
+    require(this["parentId"] == JsonNull || known(requiredText("parentId"))) { "Invalid session parent" }
+    when (requiredText("type")) {
+        "session" -> throw IllegalArgumentException("Unexpected session header")
+        "message" -> validateMessage(requireNotNull(this["message"] as? JsonObject) { "Invalid message" })
+    }
+    return id
+}
+
+private fun readSession(path: Path, binding: ExecutionBinding) = reader(path).useLines { lines ->
+    val ids = mutableSetOf<String>()
+    val records = mutableListOf<JsonObject>()
+    for (line in lines) {
+        if (line.isEmpty()) continue
+        val record = parseRecord(line)
+        if (records.isEmpty()) {
+            require(record.requiredText("type") == "session" && record.requiredText("id") == binding.sessionId &&
+                record.requiredText("cwd") == binding.workspace && record["version"] == JsonPrimitive(CURRENT_SESSION_VERSION) &&
+                Instant.parseOrNull(record.requiredText("timestamp")) != null) { "Invalid or incompatible session header" }
+        } else {
+            ids.add(record.validateEntry(binding.sessionId, ids::contains))
+        }
+        records.add(record)
+    }
+    require(records.isNotEmpty()) { "Missing session header" }
+    records
+}
+
+private fun sessionPath(home: Path, binding: ExecutionBinding): Path {
+    val workspace = Path.of(binding.workspace).toRealPath()
+    val requested = home.toAbsolutePath().normalize()
+    require(!requested.startsWith(workspace)) { "Session storage must be outside the execution workspace" }
+    // Resolve existing aliases first (including /var on macOS). Never create missing descendants under the workspace.
+    var ancestor = requested
+    while (Files.notExists(ancestor, NOFOLLOW_LINKS)) ancestor = requireNotNull(ancestor.parent)
+    val real = ancestor.toRealPath()
+    require(!real.startsWith(workspace) && Files.isDirectory(real, NOFOLLOW_LINKS)) {
+        "Invalid session storage path"
+    }
+    val storage = real.resolve(ancestor.relativize(requested))
+    Files.createDirectories(storage)
+    require(storage.toRealPath() == storage) { "Session storage changed during creation" }
+    return storage.resolve(binding.sessionId)
 }
 
 /**
@@ -46,31 +139,26 @@ private fun load(path: Path): JsonObject = Files.newInputStream(path, NOFOLLOW_L
  * Hold an exclusive OS lock for the lifetime of its tree and receipt store.
  */
 class SessionDirectory private constructor(
-    val binding: ExecutionBinding, private val directory: Path, private val channel: FileChannel
+    val binding: ExecutionBinding, private val directory: Path, private val channel: FileChannel, created: Boolean
 ) : AutoCloseable {
     companion object {
         fun open(home: Path, binding: ExecutionBinding): SessionDirectory {
             assertValidSessionId(binding.sessionId)
-            val workspace = Path.of(binding.workspace).toRealPath()
-            require(!home.toAbsolutePath().normalize().startsWith(workspace)) {
-                "Session storage must be outside the execution workspace"
-            }
-            val storage = Files.createDirectories(home).toRealPath()
-            require(!storage.startsWith(workspace)) { "Session storage must be outside the execution workspace" }
-            val dir = storage.resolve(binding.sessionId)
+            val dir = sessionPath(home, binding)
             val created = Files.notExists(dir, NOFOLLOW_LINKS)
-            if (created) Files.createDirectory(dir)
-            require(Files.isDirectory(dir, NOFOLLOW_LINKS) && (created ||
-                Files.isRegularFile(dir.resolve("binding.json"), NOFOLLOW_LINKS))) { "Invalid session directory" }
-            if (created && "posix" in dir.fileSystem.supportedFileAttributeViews()) {
-                Files.setPosixFilePermissions(dir, setOf(
-                    PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE
-                ))
+            if (created) {
+                if ("posix" in dir.fileSystem.supportedFileAttributeViews()) {
+                    Files.createDirectory(dir, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+                } else Files.createDirectory(dir)
+            } else {
+                require(Files.isDirectory(dir, NOFOLLOW_LINKS) && !Files.isSameFile(dir, Path.of(binding.workspace)) &&
+                    Files.isRegularFile(dir.resolve("binding.json"), NOFOLLOW_LINKS) &&
+                    Files.isRegularFile(dir.resolve("session.jsonl"), NOFOLLOW_LINKS)) { "Invalid session directory" }
             }
             val lock = FileChannel.open(dir.resolve(".writer"), CREATE, WRITE, NOFOLLOW_LINKS)
             try {
                 checkNotNull(lock.tryLock()) { "Session already has an active writer" }
-                return SessionDirectory(binding, dir, lock)
+                return SessionDirectory(binding, dir.toRealPath(), lock, created)
             } catch (e: Throwable) {
                 lock.close()
                 throw e
@@ -90,34 +178,24 @@ class SessionDirectory private constructor(
             put("target", binding.target)
             put("workspace", binding.workspace)
         }
-        if (Files.notExists(scope, NOFOLLOW_LINKS)) {
-            check(Files.notExists(log, NOFOLLOW_LINKS)) { "Existing session has no binding" }
-            publish(scope, expected)
-        }
-        require(load(scope) == expected) { "Session belongs to a different principal or execution target" }
-        val records = if (Files.exists(log, NOFOLLOW_LINKS)) {
-            Files.newInputStream(log, NOFOLLOW_LINKS).bufferedReader().useLines { lines ->
-                lines.filter { it.isNotBlank() }.map { Json.parseToJsonElement(it).jsonObject }.toList()
-            }.also {
-                val header = it.firstOrNull()
-                require(header?.string("type") == "session" && header.string("id") == binding.sessionId &&
-                    header.string("cwd") == binding.workspace && header.string("version") == CURRENT_SESSION_VERSION.toString()) {
-                    "Invalid or incompatible session header"
-                }
-                require(it.map { entry -> entry.string("id") }.toSet().size == it.size) { "Duplicate session entry id" }
-            }
-        } else emptyList()
+        if (created) publish(scope, expected)
+        else require(load(scope) == expected) { "Session belongs to a different principal or execution target" }
+        val records = if (created) emptyList() else readSession(log, binding)
         manager = SessionManager.inMemory(binding.workspace, binding.sessionId, records)
-        if (records.isEmpty()) publish(log, manager.header)
+        if (created) publish(log, manager.header)
+        var logSize = Files.size(log)
         // Prefix records with a newline. Even a valid final record without a trailing newline remains readable.
         manager.attachJournal { entry ->
-            check(channel.isOpen) { "Session is closed" }
-            syncWrite(log, "\n$entry")
+            synchronized(channel) {
+                check(channel.isOpen && directory.toRealPath() == directory) { "Session closed or moved" }
+                entry.validateEntry(binding.sessionId) { manager.getEntry(it) != null }
+                logSize = syncWrite(log, "\n$entry", logSize)
+            }
         }
-        receipts = FileReceipts(directory, channel)
+        receipts = FileReceipts(directory, channel, binding)
     }
 
-    override fun close() = channel.close()
+    override fun close() = synchronized(channel) { channel.close() }
 }
 
 private fun fingerprint(text: String): String =
@@ -143,41 +221,46 @@ private fun Operation.signature() = fingerprint(buildJsonObject {
 }.toString())
 
 /** Write intent and completion separately. A crash in between is observable after restart. */
-private class FileReceipts(private val root: Path, private val owner: FileChannel) : ReceiptStore {
+private class FileReceipts(
+    private val root: Path, private val owner: FileChannel, private val binding: ExecutionBinding
+) : ReceiptStore {
     private fun file(operation: Operation, kind: String) = root.resolve("${operation.key.id()}.$kind.json")
 
+    private fun intentFor(operation: Operation) = buildJsonObject {
+        put("attempt", operation.key.attemptId)
+        put("call", operation.key.callId)
+        put("tool", operation.toolName)
+        put("signature", operation.signature())
+    }
+
     private fun previous(operation: Operation): Receipt {
-        check(owner.isOpen) { "Session is closed" }
+        check(owner.isOpen && root.toRealPath() == root) { "Session closed or moved" }
+        require(operation.binding == binding) { "Operation belongs to a different execution scope" }
         val intent = file(operation, "intent")
         val result = file(operation, "result")
         if (Files.notExists(intent, NOFOLLOW_LINKS)) {
             check(Files.notExists(result, NOFOLLOW_LINKS)) { "Receipt is missing its intent" }
             return Receipt.Missing
         }
-        if (load(intent).string("signature") != operation.signature()) return Receipt.Conflict
+        if (load(intent) != intentFor(operation)) return Receipt.Conflict
         if (Files.notExists(result, NOFOLLOW_LINKS)) return Receipt.Unknown
         return Receipt.Completed(ToolResult(load(result)))
     }
 
     override suspend fun lookup(operation: Operation) = withContext(Dispatchers.IO) {
-        synchronized(this@FileReceipts) { previous(operation) }
+        synchronized(owner) { previous(operation) }
     }
 
     override suspend fun claim(operation: Operation) = withContext(Dispatchers.IO) {
-        synchronized(this@FileReceipts) {
+        synchronized(owner) {
             val state = previous(operation)
-            if (state == Receipt.Missing) publish(file(operation, "intent"), buildJsonObject {
-                put("attempt", operation.key.attemptId)
-                put("call", operation.key.callId)
-                put("tool", operation.toolName)
-                put("signature", operation.signature())
-            })
+            if (state == Receipt.Missing) publish(file(operation, "intent"), intentFor(operation))
             state
         }
     }
 
     override suspend fun complete(operation: Operation, result: ToolResult): Unit = withContext(Dispatchers.IO) {
-        synchronized(this@FileReceipts) {
+        synchronized(owner) {
             check(previous(operation) == Receipt.Unknown) { "No matching outstanding operation" }
             publish(file(operation, "result"), result.fields)
         }
