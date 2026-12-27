@@ -478,6 +478,8 @@ export interface NestedResourceLoader {
   getSystemPrompt?: () => string | undefined; getAppendSystemPrompt?: () => string[];
 }
 export interface ExtensionLoaderOptions {
+  /** Borrow an active runtime. Its owner keeps the flag map and decides when to invalidate it. */
+  runtime?: ExtensionRuntime;
   eventBus?: EventBus;
   cwd?: string; paths?: readonly string[]; factories?: readonly InlineExtension[];
   extensionFactories?: readonly InlineExtension[]; importer?: ExtensionImporter;

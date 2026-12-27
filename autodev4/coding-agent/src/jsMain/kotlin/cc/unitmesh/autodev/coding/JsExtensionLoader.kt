@@ -250,6 +250,7 @@ internal class ExtensionRuntimeState {
 }
 
 internal class LoadedExtension(val path: String, val resolvedPath: String) {
+    var releaseFromSharedRuntime: (() -> Unit)? = null
     val sourceInfo = sourceInfo(path, resolvedPath)
     val handlers: dynamic = jsMap()
     val tools: dynamic = jsMap()
@@ -283,16 +284,19 @@ internal class ExtensionLoad(
     private val extension: LoadedExtension,
     private val runtime: ExtensionRuntimeState,
     private val eventBus: dynamic = null,
+    private val borrowed: Boolean = false,
 ) {
     private val pendingFlags: dynamic = jsMap()
     private val pendingFlagWrites: dynamic = jsSet()
     private val pendingChanges = mutableListOf<() -> Unit>()
-    private val loadingUnsubscribers = mutableListOf<() -> Unit>()
+    private val subscriptions = mutableListOf<() -> Unit>()
+    private val pendingRegistrations = mutableListOf<Pair<String, dynamic>>()
     private val cleanupUntrack = mutableListOf<() -> Unit>()
     private var state = "loading"
     private val shared = runtime.exported
 
     private fun assertActive() {
+        if (state == "disposed") error("Extension has been disposed")
         if (state == "failed") {
             error("Extension \"${extension.path}\" failed to load and its API is no longer active.")
         }
@@ -301,6 +305,16 @@ internal class ExtensionLoad(
 
     private fun applyRuntimeChange(change: () -> Unit) {
         if (state == "loading") pendingChanges.add(change) else change()
+    }
+
+    // Before runner binding, a caller-owned runtime can collect several loaders' registrations.
+    // Track the object, not its name. Another loader can register the same provider later.
+    private fun register(queue: String, change: () -> Unit) = applyRuntimeChange {
+        val start = if (borrowed) shared[queue].length as Int else 0
+        change()
+        if (borrowed && (shared[queue].length as Int) > start) {
+            pendingRegistrations.add(queue to shared[queue][start])
+        }
     }
 
     private fun report(event: String, failure: dynamic) {
@@ -331,14 +345,19 @@ internal class ExtensionLoad(
 
     private fun release() {
         // A throwing event-bus unsubscribe must not skip onDispose or hide the factory error.
-        for (unsubscribe in loadingUnsubscribers.toList()) {
+        for (unsubscribe in subscriptions.toList()) {
             try {
                 unsubscribe()
             } catch (failure: dynamic) {
                 report("dispose", failure)
             }
         }
-        loadingUnsubscribers.clear()
+        subscriptions.clear()
+        for ((queue, registration) in pendingRegistrations) {
+            val index = shared[queue].indexOf(registration) as Int
+            if (index >= 0) shared[queue].splice(index, 1)
+        }
+        pendingRegistrations.clear()
         for (cleanup in extension.disposers.asReversed().toList()) cleanup()
         extension.disposers.clear()
         for (untrack in cleanupUntrack) untrack()
@@ -444,8 +463,8 @@ internal class ExtensionLoad(
             assertActive()
             if (providerOrName is String) {
                 require(config != null) { "Provider config is required when registering by name" }
-                applyRuntimeChange { shared.registerProvider(providerOrName, config, extension.path) }
-            } else applyRuntimeChange { shared.registerNativeProvider(providerOrName, extension.path) }
+                register("pendingProviderRegistrations") { shared.registerProvider(providerOrName, config, extension.path) }
+            } else register("pendingNativeProviderRegistrations") { shared.registerNativeProvider(providerOrName, extension.path) }
         },
         "unregisterProvider" to { name: String ->
             assertActive()
@@ -460,7 +479,7 @@ internal class ExtensionLoad(
                 definition.route(publicRouteRequest(request), shared.createContext())
             }
             val bound = js("Object").assign(json(), definition, json("route" to route))
-            applyRuntimeChange { shared.registerVirtualModel(bound, extension.path) }
+            register("pendingVirtualModelRegistrations") { shared.registerVirtualModel(bound, extension.path) }
         },
         "unregisterVirtualModel" to { provider: String, id: String ->
             assertActive()
@@ -504,7 +523,7 @@ internal class ExtensionLoad(
                     val stop = eventBus.on(channel, reporting)
                     runtime.track { stop() }
                 } else runtime.subscribe(channel, reporting)
-                if (state == "loading") loadingUnsubscribers.add(unsubscribe)
+                if (state == "loading" || borrowed) subscriptions.add(unsubscribe)
                 unsubscribe
             }
         )
@@ -563,7 +582,12 @@ internal class ExtensionLoad(
         pendingChanges.clear()
         pendingFlags.clear()
         pendingFlagWrites.clear()
-        loadingUnsubscribers.clear()
+        if (!borrowed) subscriptions.clear()
+        else extension.releaseFromSharedRuntime = {
+            state = "disposed"
+            extension.releaseFromSharedRuntime = null
+            release()
+        }
     }
 
     fun discard() {
@@ -581,12 +605,14 @@ private suspend fun initializeExtension(
     eventBus: dynamic,
     named: dynamic,
     activate: suspend (dynamic) -> Unit,
+    borrowed: Boolean = false,
     alive: () -> Boolean = { true },
 ): LoadedExtension? {
     val extension = LoadedExtension(path, resolved)
     if (named != null && named.hidden == true) extension.hidden = true
     if (named != null && named.replaceable == true) extension.replaceable = true
-    val load = ExtensionLoad(extension, runtime, eventBus)
+    runtime.assertActive()
+    val load = ExtensionLoad(extension, runtime, eventBus, borrowed)
     try {
         activate(load.api)
         if (!alive()) {
@@ -607,7 +633,8 @@ private suspend fun initializeExtension(
  */
 @JsExport
 class JsExtensionLoader(private val options: dynamic) {
-    private var runtime = ExtensionRuntimeState()
+    private val borrowed = options.runtime != null
+    private var runtime = if (borrowed) runtimeOf(options.runtime) else ExtensionRuntimeState()
     private var extensions = mutableListOf<LoadedExtension>()
     private var errors = mutableListOf<dynamic>()
     private var epoch = 0
@@ -654,11 +681,12 @@ class JsExtensionLoader(private val options: dynamic) {
         loading = true
         val token = ++epoch
         try {
+            if (borrowed) runtime.assertActive()
             if (options.resourceLoader?.reload != null) resolve(options.resourceLoader.reload())
             if (!alive(token)) return@startPromise undefined
             retire()
             if (!alive(token)) return@startPromise undefined
-            runtime = ExtensionRuntimeState()
+            if (borrowed) runtime.assertActive() else runtime = ExtensionRuntimeState()
             extensions = mutableListOf()
             errors = mutableListOf()
             loadAll(token)
@@ -679,8 +707,12 @@ class JsExtensionLoader(private val options: dynamic) {
     private fun alive(token: Int) = !closed && epoch == token
 
     private fun retire() {
-        runtime.releaseLeases = true
-        runtime.invalidate()
+        if (borrowed) {
+            for (entry in extensions.asReversed().toList()) entry.releaseFromSharedRuntime?.invoke()
+        } else {
+            runtime.releaseLeases = true
+            runtime.invalidate()
+        }
         extensions.clear()
     }
 
@@ -718,6 +750,7 @@ class JsExtensionLoader(private val options: dynamic) {
                         if (jsTypeOf(cleanup) == "function") resolve(api.onDispose(cleanup))
                     }
                 },
+                borrowed,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
@@ -738,6 +771,7 @@ class JsExtensionLoader(private val options: dynamic) {
             val extension = initializeExtension(
                 path, path, runtime, options.eventBus, if (named) input else null,
                 { api -> resolve(factory(api)) },
+                borrowed,
             ) { alive(token) }
             if (extension != null && alive(token)) extensions.add(extension)
         } catch (failure: dynamic) {
