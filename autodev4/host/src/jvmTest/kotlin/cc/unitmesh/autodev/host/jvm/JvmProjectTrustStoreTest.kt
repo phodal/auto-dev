@@ -2,12 +2,20 @@ package cc.unitmesh.autodev.host.jvm
 
 import cc.unitmesh.autodev.coding.resources.decodeProjectTrustStore
 import cc.unitmesh.autodev.coding.resources.encodeProjectTrustStore
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -214,4 +222,192 @@ class JvmProjectTrustStoreTest {
         Files.createDirectories(tempDir.resolve("src").resolve(".agents").resolve("skills"))
         assertTrue(store.hasTrustRequiringProjectResources(nested))
     }
+
+    @Test
+    fun aStaleEmptyDirectoryLockIsReclaimed() = fixture { _, agentDir, cwd ->
+        val lock = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        val store = JvmProjectTrustStore(agentDir)
+        store.set(cwd, false)
+        assertEquals(false, store.get(cwd))
+        assertFalse(Files.exists(lock))
+    }
+
+    @Test
+    fun aRecentlyTouchedForeignLockIsNotTreatedAsStale() = fixture { _, agentDir, cwd ->
+        val store = JvmProjectTrustStore(agentDir)
+        val lock = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 2_000))
+        val writer = thread { store.set(cwd, true) }
+        try {
+            writer.join(100)
+            assertTrue(writer.isAlive)
+            assertTrue(Files.isDirectory(lock, NOFOLLOW_LINKS))
+            assertFalse(Files.exists(agentDir.resolve("trust.json")))
+        } finally {
+            Files.deleteIfExists(lock)
+            writer.join()
+        }
+        assertEquals(true, store.get(cwd))
+    }
+
+    @Test
+    fun aRefreshingForeignLockIsNotReclaimed() = fixture { _, agentDir, cwd ->
+        val store = JvmProjectTrustStore(agentDir)
+        val lock = Files.createDirectory(agentDir.resolve("trust.json.lock"))
+        val running = AtomicBoolean(true)
+        val refresher = thread {
+            while (running.get()) {
+                if (Files.isDirectory(lock, NOFOLLOW_LINKS)) {
+                    Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis()))
+                }
+                Thread.sleep(30)
+            }
+        }
+        val writer = thread { store.set(cwd, true) }
+        try {
+            writer.join(150)
+            assertTrue(writer.isAlive)
+            assertTrue(Files.isDirectory(lock, NOFOLLOW_LINKS))
+            assertFalse(Files.exists(agentDir.resolve("trust.json")))
+        } finally {
+            running.set(false)
+            refresher.join()
+            Files.deleteIfExists(lock)
+            writer.join()
+        }
+        assertEquals(true, store.get(cwd))
+    }
+
+    @Test
+    fun regularFileSymlinkAndNonEmptyLockPathsAreLeftUntouched() = fixture { root, agentDir, cwd ->
+        val store = JvmProjectTrustStore(agentDir)
+        val lock = agentDir.resolve("trust.json.lock")
+
+        Files.writeString(lock, "foreign-file")
+        assertFails { store.set(cwd, true) }
+        assertEquals("foreign-file", Files.readString(lock))
+        Files.delete(lock)
+
+        Files.createDirectory(lock)
+        Files.writeString(lock.resolve("owner"), "node")
+        Files.setLastModifiedTime(lock, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        assertFails { store.set(cwd, false) }
+        assertEquals("node", Files.readString(lock.resolve("owner")))
+        Files.delete(lock.resolve("owner"))
+        Files.delete(lock)
+
+        if (!windows) {
+            val target = Files.createDirectory(root.resolve("lock-target"))
+            Files.createSymbolicLink(lock, target)
+            assertFails { store.set(cwd, true) }
+            assertTrue(Files.isSymbolicLink(lock))
+            assertTrue(Files.isDirectory(target, NOFOLLOW_LINKS))
+            Files.delete(lock)
+        }
+        assertFalse(Files.exists(agentDir.resolve("trust.json")))
+    }
+
+    @Test
+    fun heldLockKeepsMtimeFreshAndRefusesCommitAfterReplacement() = fixture { _, agentDir, _ ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        val tick = CountDownLatch(1)
+        val lock = JvmTrustDirectoryLock(lockPath, staleMs = 5000, updateMs = 50, beforeSetTimes = { tick.countDown() })
+        var replacementKey: Any? = null
+        var markedMtime = 0L
+        assertFailsWith<IllegalStateException> {
+            lock.withLock { held ->
+                val acquired = Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis()
+                assertTrue(tick.await(3, TimeUnit.SECONDS))
+                held.ensureHeld()
+                val refreshed = Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS)
+                assertTrue(refreshed.toMillis() > acquired)
+                Files.delete(lockPath)
+                Files.createDirectory(lockPath)
+                Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 60_000))
+                markedMtime = Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis()
+                replacementKey = lockKey(lockPath)
+                held.prepareCommit()
+            }
+        }
+        assertTrue(Files.isDirectory(lockPath, NOFOLLOW_LINKS))
+        assertEquals(replacementKey, lockKey(lockPath))
+        assertEquals(markedMtime, Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis())
+        Files.delete(lockPath)
+    }
+
+    @Test
+    fun prepareCommitDoesNotRefreshALockWhoseMtimeIsNoLongerOurs() = fixture { _, agentDir, _ ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        val lock = JvmTrustDirectoryLock(lockPath, staleMs = 1_000, updateMs = 400, waitMs = 400, retryMs = 10)
+        var markedMtime = 0L
+        assertFailsWith<IllegalStateException> {
+            lock.withLock { held ->
+                Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 3_000))
+                markedMtime = Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis()
+                held.prepareCommit()
+            }
+        }
+        assertEquals(markedMtime, Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis())
+        Files.deleteIfExists(lockPath)
+    }
+
+    @Test
+    fun refreshRejectsAReplacementInsertedBeforeSetTimes() = fixture { _, agentDir, _ ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        var replacementKey: Any? = null
+        var markedMtime = 0L
+        val lock = JvmTrustDirectoryLock(lockPath, beforeSetTimes = {
+            Files.delete(lockPath)
+            Files.createDirectory(lockPath)
+            Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 60_000))
+            markedMtime = Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis()
+            replacementKey = lockKey(lockPath)
+        })
+        assertFailsWith<IllegalStateException> {
+            lock.withLock { held -> held.prepareCommit() }
+        }
+        assertEquals(replacementKey, lockKey(lockPath))
+        assertEquals(markedMtime, Files.getLastModifiedTime(lockPath, NOFOLLOW_LINKS).toMillis())
+        Files.delete(lockPath)
+    }
+
+    @Test
+    fun reclaimRetriesWhenTheStaleDirectoryDisappearsDuringInspection() = fixture { _, agentDir, _ ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        Files.createDirectory(lockPath)
+        Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+        val lock = JvmTrustDirectoryLock(lockPath, duringReclaim = { Files.delete(lockPath) })
+        lock.withLock { held -> held.ensureHeld() }
+        assertFalse(Files.exists(lockPath))
+    }
+
+    @Test
+    fun concurrentStaleLockReclaimRetriesInsteadOfFailingOnAMissingDirectory() = fixture { tempDir, agentDir, _ ->
+        val lockPath = agentDir.resolve("trust.json.lock")
+        repeat(8) { round ->
+            Files.createDirectory(lockPath)
+            Files.setLastModifiedTime(lockPath, FileTime.fromMillis(System.currentTimeMillis() - 11_000))
+            val store = JvmProjectTrustStore(agentDir)
+            val errors = ConcurrentLinkedQueue<Throwable>()
+            val workers = (0 until 2).map { index ->
+                thread {
+                    try {
+                        val dir = Files.createDirectories(tempDir.resolve("stale-$round-$index"))
+                        store.set(dir, index == 0)
+                    } catch (error: Throwable) {
+                        errors.add(error)
+                    }
+                }
+            }
+            workers.forEach { it.join() }
+            assertTrue(errors.isEmpty(), errors.joinToString { it.toString() })
+            assertEquals(true, store.get(tempDir.resolve("stale-$round-0")))
+            assertEquals(false, store.get(tempDir.resolve("stale-$round-1")))
+            Files.deleteIfExists(lockPath)
+        }
+    }
+
+    private fun lockKey(lockPath: Path): Any? =
+        Files.readAttributes(lockPath, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
 }
