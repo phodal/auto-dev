@@ -1,9 +1,14 @@
 package cc.unitmesh.autodev.host.jvm
 
+import cc.unitmesh.autodev.agent.AgentTool
 import cc.unitmesh.autodev.agent.ToolResult
 import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.ToolDeclaration
+import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.coding.applyDrafts
+import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.DurableStore
 import cc.unitmesh.autodev.durable.DurableTransaction
 import cc.unitmesh.autodev.durable.SessionLease
@@ -12,7 +17,11 @@ import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -126,6 +135,26 @@ class SqliteSessionTest {
         }
     }
 
+    @Test fun killedProcessReplaysReadAndDoesNotRepeatWrite() = fixture { home, binding ->
+        crashDuringTool(home, binding, "READ")
+        var reads = 0
+        resumeCrashedSession(home, binding, "lookup", Effect.READ) { reads++; ToolResult.text("found") }.also { (readsAfter, entries, text) ->
+            assertEquals(1, reads)
+            assertEquals(1, readsAfter)
+            assertEquals("recovered", text)
+            assertTrue(entries.contains("found"))
+        }
+
+        val writeBinding = binding.copy(sessionId = "124")
+        crashDuringTool(home, writeBinding, "WRITE")
+        var writes = 0
+        resumeCrashedSession(home, writeBinding, "change", Effect.WRITE) { writes++; ToolResult.text("wrote") }.also { (_, entries, text) ->
+            assertEquals(0, writes)
+            assertEquals("recovered", text)
+            assertTrue(entries.contains("interrupted") || entries.contains("unknown"))
+        }
+    }
+
     @Test fun sqliteHostPromptSurvivesRestart() = fixture { home, binding ->
         val workspace = java.nio.file.Path.of(binding.workspace)
         val model = Model("fixture", "local", "test")
@@ -185,6 +214,63 @@ class SqliteSessionTest {
             assertEquals(2, snapshot.entries.size)
             assertEquals((snapshot.entries.first()["id"] as kotlinx.serialization.json.JsonPrimitive).content, snapshot.leafId)
         }
+    }
+}
+
+private fun crashDuringTool(home: Path, binding: ExecutionBinding, effect: String) {
+    val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+    val process = ProcessBuilder(
+        java, "-cp", System.getProperty("java.class.path"),
+        ToolCrashWriter::class.java.name, home.toString(), binding.workspace, binding.sessionId, effect,
+    ).redirectErrorStream(true).start()
+    try {
+        val output = process.inputStream.bufferedReader().readText()
+        assertTrue(process.waitFor(20, TimeUnit.SECONDS), output)
+        assertTrue(output.contains("CRASHED $effect"), output)
+    } finally {
+        process.destroyForcibly()
+    }
+}
+
+private fun resumeCrashedSession(
+    home: Path,
+    binding: ExecutionBinding,
+    toolName: String,
+    effect: Effect,
+    execute: () -> ToolResult,
+): Triple<Int, String, String> {
+    val deadline = System.currentTimeMillis() + 8_000
+    var opened: Pair<SqliteDurableStore, DurableSession>? = null
+    var last: Exception? = null
+    while (opened == null && System.currentTimeMillis() < deadline) {
+        try {
+            opened = openSqliteSession(home, binding, createIfMissing = false, ttlMillis = 2_000)
+        } catch (failure: Exception) {
+            last = failure
+            Thread.sleep(200)
+        }
+    }
+    val (store, session) = opened ?: throw last ?: IllegalStateException("session lease did not expire")
+    var calls = 0
+    val model = Model("fixture", "local", "test")
+    val tool = AgentTool(
+        ToolDeclaration(toolName, toolName, Json.parseToJsonElement(
+            """{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}"""
+        ) as kotlinx.serialization.json.JsonObject)
+    ) { _, _, _, _ -> calls++; execute() }
+    val host = ExecutionHost(
+        binding, session.manager, model,
+        ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("recovered"))) },
+        listOf(Registration(tool, effect, "1")), Authorizer { Permission.Allow },
+        durable = DurableRuntime(store, session.lease),
+    )
+    try {
+        val run = runBlocking { host.resume() }
+        return Triple(calls, session.manager.getEntries().toString(), run.messages.last().text)
+    } finally {
+        host.close()
+        session.close()
+        store.close()
     }
 }
 
