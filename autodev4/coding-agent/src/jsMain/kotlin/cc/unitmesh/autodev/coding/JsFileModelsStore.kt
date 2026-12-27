@@ -43,11 +43,20 @@ private fun parseModels(content: dynamic): dynamic {
     return js("Object").assign(data, parsed)
 }
 
-private fun sharedModelsReadState(host: dynamic, modelsPath: String): ModelsFileReadState {
-    var byPath = modelsReadStatesByHost.get(host)
-    if (credMissing(byPath)) {
-        byPath = js("new Map()")
-        modelsReadStatesByHost.set(host, byPath)
+private fun sharedModelsReadState(host: dynamic, modelsPath: String, injected: dynamic): ModelsFileReadState {
+    var bucket = modelsReadStatesByHost.get(host)
+    if (credMissing(bucket)) {
+        bucket = js("({ files: new Map(), backends: new WeakMap() })")
+        modelsReadStatesByHost.set(host, bucket)
+    }
+    // A path key has meaning only within the storage backend that supplied it.
+    var byPath = bucket.files
+    if (credPresent(injected)) {
+        byPath = bucket.backends.get(injected)
+        if (credMissing(byPath)) {
+            byPath = js("new Map()")
+            bucket.backends.set(injected, byPath)
+        }
     }
     var state = byPath.get(modelsPath)
     if (credMissing(state)) {
@@ -150,7 +159,7 @@ class JsFileModelsStore(
         val owner = if (credPresent(host)) host else storage
         require(jsTypeOf(owner) == "object") { "Models store host is required" }
         val path = checkedModelsPath(modelsPath, host)
-        readState = sharedModelsReadState(owner, path)
+        readState = sharedModelsReadState(owner, path, injected)
     }
 
     fun read(providerId: String, options: dynamic = undefined): Promise<dynamic> = startPromise {
