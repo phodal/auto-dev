@@ -27,7 +27,9 @@ typealias ToolUpdate = suspend (ToolResult) -> Unit
 class AgentTool(
     val declaration: ToolDeclaration,
     val executionMode: ExecutionMode = ExecutionMode.PARALLEL,
-    val prepareArguments: (JsonObject) -> JsonObject = { it },
+    val prepareArguments: (JsonElement) -> JsonObject = {
+        it as? JsonObject ?: error("Expected object arguments for ${declaration.name}")
+    },
     val execute: suspend (id: String, arguments: JsonObject, signal: AbortSignal, update: ToolUpdate) -> ToolResult
 ) {
     val name: String get() = declaration.name
@@ -48,11 +50,15 @@ data class BeforeTool(
     val arguments: JsonObject? = null
 )
 
+/** A host may decline execution or be unable to establish its outcome. Never present that as success. */
+class ToolExecutionRefused(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 data class ToolOutcome(
     val call: ToolCall,
     val result: ToolResult,
     val isError: Boolean = result.isError,
-    val durationMs: Long? = null
+    val durationMs: Long? = null,
+    internal val refused: Boolean = false
 ) {
     fun message() = Message(buildJsonObject {
         put("role", "toolResult")
@@ -70,7 +76,9 @@ data class ToolOutcome(
 data class ToolHooks(
     val before: suspend (ToolInput) -> BeforeTool? = { null },
     val after: suspend (ToolInput, ToolOutcome) -> JsonObject? = { _, _ -> null },
-    val missing: (ToolCall) -> String? = { null }
+    val missing: (ToolCall) -> String? = { null },
+    // Foreign-language hooks may edit the returned object in place before returning overrides.
+    internal val snapshotResult: (ToolResult) -> ToolResult = { it },
 )
 
 data class Turn(
@@ -102,6 +110,8 @@ data class LoopConfig(
     val finishTurn: suspend (Turn, AbortSignal) -> TurnAction? = { _, _ -> null },
     val steering: suspend () -> List<Message> = { emptyList() },
     val followUp: suspend () -> List<Message> = { emptyList() },
+    // An injected Pi stream can settle a pre-cancelled request from an already buffered response.
+    internal val forwardInitialAbort: Boolean = false,
     val finalizeMessage: suspend (Message) -> Message = { it }
 ) {
     override fun toString() = "LoopConfig(model=$model, thinkingLevel=$thinkingLevel, toolExecution=$toolExecution)"
