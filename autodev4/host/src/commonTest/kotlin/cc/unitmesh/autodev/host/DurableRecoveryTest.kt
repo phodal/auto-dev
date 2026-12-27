@@ -254,13 +254,28 @@ class DurableRecoveryTest {
         store.close()
     }
 
+    @Test fun closeWaitsForInFlightBackgroundCompaction() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire(binding.sessionId, "writer")
+        val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
+        store.bind(lease, DurableBinding(binding), manager.header)
+        val host = ExecutionHost(
+            binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("done"))) },
+            emptyList(), allow, durable = DurableRuntime(store, lease),
+        )
+        host.prompt("hello")
+        host.compactInBackground()
+        host.close()
+        store.close()
+    }
+
     @Test fun nextPromptWaitsForBackgroundCompactionOnlyWhenContextDoesNotFit() = runTest {
         val store = MemoryDurableStore { 1_000 }
         val lease = store.acquire(binding.sessionId, "writer")
         val manager = SessionManager.inMemory(binding.workspace, binding.sessionId)
         store.bind(lease, DurableBinding(binding), manager.header)
-        val compacting = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val releaseCompact = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var compacting = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var releaseCompact = kotlinx.coroutines.CompletableDeferred<Unit>()
         var hang = false
         val host = ExecutionHost(
             binding, manager, model, ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("done"))) },
@@ -281,13 +296,19 @@ class DurableRecoveryTest {
         )
         host.prompt("hello")
         hang = true
-        val background = async { host.compactInBackground() }
+        assertEquals(null, host.compactInBackground())
+        compacting.await()
+        val fitting = host.prompt("ok")
+        assertEquals("done", fitting.messages.last().text)
+        compacting = kotlinx.coroutines.CompletableDeferred()
+        releaseCompact = kotlinx.coroutines.CompletableDeferred()
+        hang = true
+        assertEquals(null, host.compactInBackground())
         compacting.await()
         val next = async { host.prompt("again ".repeat(80)) }
         delay(50)
         assertFalse(next.isCompleted)
         releaseCompact.complete(Unit)
-        background.await()
         host.awaitBackgroundCompaction()
         assertEquals("done", next.await().messages.last().text)
         host.close()

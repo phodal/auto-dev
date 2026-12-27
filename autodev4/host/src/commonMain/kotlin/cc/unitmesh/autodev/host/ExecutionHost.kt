@@ -283,7 +283,19 @@ class ExecutionHost(
     fun subscribeCompaction(listener: suspend (CompactionEvent) -> Unit) = session.subscribeCompaction(listener)
 
     fun close() {
-        backgroundCompactJob?.cancel()
+        val compactJob = backgroundCompactJob
+        backgroundCompactJob = null
+        if (compactJob != null) {
+            if (control.tryLock()) {
+                try {
+                    active?.signal?.abort()
+                } finally {
+                    control.unlock()
+                }
+            }
+            compactJob.cancel()
+            joinJobBlocking(compactJob)
+        }
         backgroundJobs.cancel()
         check(control.tryLock()) { "Wait for the active operation before closing" }
         val retired = try {
