@@ -75,7 +75,7 @@ class JsExtensionDiscovery(private val host: dynamic) {
         }.toTypedArray()
     }
 
-    private fun discoverInDir(dir: String): List<String> {
+    internal fun discoverInDir(dir: String): List<String> {
         if (!exists(dir) || !isDirectory(dir)) return emptyList()
         val discovered = mutableListOf<String>()
         val names = try {
@@ -98,29 +98,18 @@ class JsExtensionDiscovery(private val host: dynamic) {
         return discovered
     }
 
-    private fun resolveEntries(dir: String): List<String>? {
+    internal fun resolveEntries(dir: String): List<String>? {
         val packageJson = join(dir, "package.json")
         if (exists(packageJson) && isFile(packageJson)) {
             val declared = readManifestExtensions(packageJson)
             if (!declared.isNullOrEmpty()) {
-                val entries = mutableListOf<String>()
-                for (item in declared) {
-                    val resolved = resolve(dir, item)
-                    if (!within(dir, resolved)) continue
-                    if (!exists(resolved)) continue
-                    val real = realpath(resolved)
-                    if (!within(realpath(dir), real) && real != resolved) continue
-                    entries.add(resolved)
-                }
+                val entries = boundedManifestEntries(dir, declared)
                 if (entries.isNotEmpty()) return entries
             }
         }
-        val indexTs = join(dir, "index.ts")
-        val indexJs = join(dir, "index.js")
-        val indexMjs = join(dir, "index.mjs")
-        if (exists(indexTs) && isFile(indexTs)) return listOf(indexTs)
-        if (exists(indexJs) && isFile(indexJs)) return listOf(indexJs)
-        if (exists(indexMjs) && isFile(indexMjs)) return listOf(indexMjs)
+        boundedIndex(dir, "index.ts")?.let { return listOf(it) }
+        boundedIndex(dir, "index.js")?.let { return listOf(it) }
+        boundedIndex(dir, "index.mjs")?.let { return listOf(it) }
         return null
     }
 
@@ -148,46 +137,46 @@ class JsExtensionDiscovery(private val host: dynamic) {
     private fun isExtensionFile(name: String): Boolean =
         name.endsWith(".ts") || name.endsWith(".js") || name.endsWith(".mjs")
 
-    private fun listed(dir: String): List<String> =
+    internal fun listed(dir: String): List<String> =
         fs.readdirSync(dir).unsafeCast<Array<String>>().toList().sorted()
 
-    private fun exists(value: String): Boolean = fs.existsSync(value) as Boolean
+    internal fun exists(value: String): Boolean = fs.existsSync(value) as Boolean
 
-    private fun isFile(value: String): Boolean = try {
+    internal fun isFile(value: String): Boolean = try {
         fs.statSync(value).isFile() as Boolean
     } catch (_: dynamic) {
         false
     }
 
-    private fun isDirectory(value: String): Boolean = try {
+    internal fun isDirectory(value: String): Boolean = try {
         fs.statSync(value).isDirectory() as Boolean
     } catch (_: dynamic) {
         false
     }
 
-    private fun isSymbolicLink(value: String): Boolean = try {
+    internal fun isSymbolicLink(value: String): Boolean = try {
         fs.lstatSync(value).isSymbolicLink() as Boolean
     } catch (_: dynamic) {
         false
     }
 
-    private fun read(value: String): String = fs.readFileSync(value, "utf8") as String
+    internal fun read(value: String): String = fs.readFileSync(value, "utf8") as String
 
-    private fun realpath(value: String): String = try {
+    internal fun realpath(value: String): String = try {
         fs.realpathSync(value) as String
     } catch (_: dynamic) {
         value
     }
 
-    private fun join(base: String, first: String, second: String): String =
+    internal fun join(base: String, first: String, second: String): String =
         path.join(base, first, second) as String
 
-    private fun join(base: String, name: String): String = path.join(base, name) as String
+    internal fun join(base: String, name: String): String = path.join(base, name) as String
 
-    private fun resolve(base: String, value: String): String =
+    internal fun resolve(base: String, value: String): String =
         if (base.isEmpty()) path.resolve(value) as String else path.resolve(base, value) as String
 
-    private fun within(parent: String, child: String): Boolean {
+    internal fun within(parent: String, child: String): Boolean {
         val root = comparison(resolve("", parent))
         val target = comparison(resolve("", child))
         if (target == root) return true
@@ -196,7 +185,128 @@ class JsExtensionDiscovery(private val host: dynamic) {
         return target.startsWith(prefix)
     }
 
-    private fun comparison(value: String): String = if (windows) value.lowercase() else value
+    // Bound by canonical paths so a symlink root stays usable while escapes leave the tree.
+    internal fun insideRoot(root: String, candidate: String): Boolean =
+        within(realpath(resolve("", root)), realpath(resolve("", candidate)))
 
-    private fun pathKey(value: String): String = comparison(realpath(resolve("", value)))
+    internal fun comparison(value: String): String = if (windows) value.lowercase() else value
+
+    internal fun pathKey(value: String): String = comparison(realpath(resolve("", value)))
+
+    internal fun dirname(value: String): String = path.dirname(value) as String
+
+    internal fun relative(from: String, to: String): String = path.relative(from, to) as String
+
+    internal fun separator(): String = path.sep as String
+
+    internal fun basename(value: String): String = path.basename(value) as String
+
+    /**
+     * Pi package-manager auto discovery: skip dot names and node_modules, keep
+     * top-level .ts/.js, and take index or manifest entries from one subdirectory level.
+     */
+    internal fun discoveredExtensions(dir: String, ignored: (String, Boolean) -> Boolean): List<String> {
+        if (!exists(dir) || !isDirectory(dir)) return emptyList()
+        val rootEntries = packageExtensionEntries(dir)
+        if (rootEntries != null) return rootEntries
+        val discovered = mutableListOf<String>()
+        val names = try {
+            listed(dir)
+        } catch (_: dynamic) {
+            return emptyList()
+        }
+        for (name in names) {
+            if (name.startsWith(".") || name == "node_modules") continue
+            val entry = join(dir, name)
+            val link = isSymbolicLink(entry)
+            val directory = isDirectory(entry) || (link && isDirectory(entry))
+            val file = isFile(entry)
+            val rel = name
+            if (ignored(if (directory) "$rel/" else rel, directory)) continue
+            if (file && (name.endsWith(".ts") || name.endsWith(".js"))) {
+                discovered.add(entry)
+            } else if (directory) {
+                val entries = packageExtensionEntries(entry)
+                if (entries != null) discovered.addAll(entries)
+            }
+        }
+        return discovered
+    }
+
+    internal fun packageExtensionEntries(dir: String): List<String>? {
+        val packageJson = join(dir, "package.json")
+        if (exists(packageJson) && isFile(packageJson)) {
+            val declared = readManifestField(packageJson, "extensions")
+            if (!declared.isNullOrEmpty()) {
+                val entries = boundedManifestEntries(dir, declared)
+                if (entries.isNotEmpty()) return entries
+            }
+        }
+        boundedIndex(dir, "index.ts")?.let { return listOf(it) }
+        boundedIndex(dir, "index.js")?.let { return listOf(it) }
+        return null
+    }
+
+    private fun boundedManifestEntries(dir: String, declared: List<String>): List<String> {
+        val entries = mutableListOf<String>()
+        for (item in declared) {
+            val resolved = resolve(dir, item)
+            if (!exists(resolved) || !insideRoot(dir, resolved)) continue
+            entries.add(resolved)
+        }
+        return entries
+    }
+
+    private fun boundedIndex(dir: String, name: String): String? {
+        val path = join(dir, name)
+        return if (exists(path) && isFile(path) && insideRoot(dir, path)) path else null
+    }
+
+    internal fun readManifestField(packageJsonPath: String, field: String): List<String>? {
+        val parsed = try {
+            JSON.parse<dynamic>(stripBom(read(packageJsonPath)))
+        } catch (_: dynamic) {
+            return null
+        }
+        if (parsed == null || jsTypeOf(parsed) != "object" || isArray(parsed)) return null
+        val pi = parsed.pi
+        if (pi == null || jsTypeOf(pi) != "object" || isArray(pi)) return null
+        val entries = pi[field]
+        if (entries == null || !isArray(entries)) return null
+        val declared = mutableListOf<String>()
+        val length = entries.length as Int
+        for (index in 0 until length) {
+            val item = entries[index]
+            if (item !is String) return null
+            declared.add(item)
+        }
+        return declared
+    }
+
+    internal fun manifestChangelog(packageJsonPath: String): String? {
+        val parsed = try {
+            JSON.parse<dynamic>(stripBom(read(packageJsonPath)))
+        } catch (_: dynamic) {
+            return null
+        }
+        if (parsed == null || jsTypeOf(parsed) != "object" || isArray(parsed)) return null
+        val pi = parsed.pi
+        if (pi == null || jsTypeOf(pi) != "object" || isArray(pi)) return null
+        return pi.changelogPath as? String
+    }
+
+    internal fun hasManifestResources(packageJsonPath: String): Boolean {
+        if (!exists(packageJsonPath) || !isFile(packageJsonPath)) return false
+        val parsed = try {
+            JSON.parse<dynamic>(stripBom(read(packageJsonPath)))
+        } catch (_: dynamic) {
+            return false
+        }
+        if (parsed == null || jsTypeOf(parsed) != "object" || isArray(parsed)) return false
+        val pi = parsed.pi
+        if (pi == null || jsTypeOf(pi) != "object" || isArray(pi)) return false
+        return listOf("extensions", "skills", "prompts", "themes").any { field ->
+            readManifestField(packageJsonPath, field) != null
+        }
+    }
 }

@@ -33,3 +33,7 @@ export declare function loadExtensions(
   cwd: string,
   options?: TrustedExtensionLoadOptions,
 ): Promise<TrustedLoadExtensionsResult>;
+
+/** Cache factories within one workspace and import policy. Runtime state is never cached. */
+export declare const loadExtensionsCached: typeof loadExtensions;
+export declare function clearExtensionCache(): void;
