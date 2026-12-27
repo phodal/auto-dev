@@ -144,7 +144,7 @@ private fun jsonArray(value: dynamic, stack: dynamic): JsonArray {
     return JsonArray(List(length) { index -> jsonProperty(value, index.toString(), stack) ?: JsonNull })
 }
 
-private fun toLength(raw: dynamic): Int {
+internal fun toLength(raw: dynamic): Int {
     val number = toNumber(raw).unsafeCast<Double>()
     // ToLength: NaN and non-positive values become 0; fractions truncate toward zero.
     if (!(number > 0.0)) return 0

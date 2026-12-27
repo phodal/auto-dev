@@ -83,6 +83,7 @@ data class ToolHooks(
     val missing: (ToolCall) -> String? = { null },
     // Foreign-language hooks may edit the returned object in place before returning overrides.
     internal val snapshotResult: (ToolResult) -> ToolResult = { it },
+    internal val argumentDiagnostic: ((JsonElement) -> String)? = null,
     // Session-specific capabilities live only inside the actual tool body.
     val aroundExecution: suspend (ToolInput, suspend () -> ToolResult) -> ToolResult = { _, run -> run() },
 )

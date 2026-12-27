@@ -14,15 +14,21 @@ private fun snapshot(schema: dynamic): JsonObject {
     return result
 }
 
+/** Match JSON.stringify for non-finite values, omitted fields and byte arrays in errors only. */
+fun jsArgumentDiagnostic(arguments: JsonElement): String = try {
+    js("String")(js("JSON").stringify(jsonToValue(arguments), null, 2)) as String
+} catch (failure: dynamic) {
+    throw IllegalArgumentException(failure?.message as? String ?: "Invalid tool arguments")
+}
+
 @JsExport
 fun jsValidateToolArguments(tool: dynamic, call: dynamic): dynamic {
     val name = call.name as String
     val error = call.argumentsError as? String
     require(error.isNullOrEmpty()) { "Invalid arguments for tool \"$name\": $error" }
     val schema = snapshot(tool.parameters)
-    val input = valueToJson(call.arguments).jsonObject
-    val refs = SchemaIndex(schema)
-    val converted = validateWithPattern(name, schema, input, refs) { pattern, text ->
+    val input = valueToJson(js("structuredClone")(call.arguments))
+    val converted = validateWithPattern(name, schema, input, ::jsArgumentDiagnostic) { pattern, text ->
         sharedJsRegex(pattern).test(text) as Boolean
     }
     return jsonToValue(converted)

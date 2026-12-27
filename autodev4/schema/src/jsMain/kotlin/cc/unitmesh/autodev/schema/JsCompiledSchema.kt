@@ -146,7 +146,7 @@ private fun formatOption(options: dynamic): ((String, String) -> Boolean)? {
 private fun jsMatches(patterns: JsHeldPatterns, pattern: String, input: String): Boolean =
     patterns.matches(pattern, input)
 
-internal fun schemaToJson(
+fun schemaToJson(
     value: dynamic,
     pointer: String = "#",
     stack: MutableList<dynamic> = mutableListOf(),
@@ -216,7 +216,7 @@ private fun childPointer(parent: String, key: String): String {
     return if (parent == "#") "#/$escaped" else "$parent/$escaped"
 }
 
-internal fun valueToJson(value: dynamic, stack: MutableList<dynamic> = mutableListOf()): JsonElement {
+fun valueToJson(value: dynamic, stack: MutableList<dynamic> = mutableListOf()): JsonElement {
     if (value === undefined) return JsonUnquotedLiteral("undefined")
     if (value === null) return JsonNull
     if (isBytes(value)) return bytesToJson(value)
@@ -275,7 +275,7 @@ private fun numberLiteral(number: Double): JsonElement = when {
     else -> JsonPrimitive(number)
 }
 
-internal fun jsonToValue(element: JsonElement): dynamic = when (element) {
+fun jsonToValue(element: JsonElement): dynamic = when (element) {
     JsonNull -> null
     is JsonArray -> {
         val out = js("[]")

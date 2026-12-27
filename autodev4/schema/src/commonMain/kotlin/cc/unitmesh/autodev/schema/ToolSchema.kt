@@ -16,21 +16,25 @@ private fun snapshotArguments(value: JsonElement): JsonElement = when (value) {
 }
 
 /** Prepare a separate tool argument object, leaving the transcript unchanged. */
-fun validateToolArguments(name: String, schema: JsonObject, arguments: JsonElement): JsonObject =
-    validateWithPattern(name, schema, arguments) { regex, input -> Regex(regex).containsMatchIn(input) }
+fun validateToolArguments(
+    name: String, schema: JsonObject, arguments: JsonElement, diagnostic: ((JsonElement) -> String)? = null,
+): JsonObject = validateWithPattern(name, schema, arguments, diagnostic) { regex, input ->
+    Regex(regex).containsMatchIn(input)
+}
 
 internal fun validateWithPattern(
     name: String, schema: JsonObject, arguments: JsonElement,
-    index: SchemaIndex = SchemaIndex(schema), matches: (String, String) -> Boolean,
+    diagnostic: ((JsonElement) -> String)? = null, matches: (String, String) -> Boolean,
 ): JsonObject {
-    val validator = ToolSchema(index, matches)
+    val validator = ToolSchema(SchemaIndex(schema), matches)
     val result = validator.convert(schema, snapshotArguments(arguments))
     val errors = validator.errors(schema, result)
     if (errors.isEmpty() && result is JsonObject) return result
     val details = errors.ifEmpty { listOf("root: expected object, got ${result.kind()}") }
+    val received = diagnostic?.invoke(arguments) ?: pretty.encodeToString(JsonElement.serializer(), arguments)
     throw IllegalArgumentException(
         "Validation failed for tool \"$name\":\n  - " + details.joinToString("\n  - ") +
-            "\n\nReceived arguments:\n" + pretty.encodeToString(JsonElement.serializer(), arguments)
+            "\n\nReceived arguments:\n$received"
     )
 }
 

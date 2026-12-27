@@ -2,12 +2,13 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.valueToJson
 import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import kotlin.js.json
 import kotlinx.serialization.json.*
 
-/** Supply execution context per invocation. Nested calls share the session's validation, hooks and signal. */
+/** Supply execution context per invocation. Nested calls share session validation and hooks. */
 internal class JsSessionToolRunner(
     private val session: JsAgentSession,
     private val tools: JsSessionTools,
@@ -100,13 +101,20 @@ internal class JsSessionToolRunner(
                 val executeTool = { name: String, arguments: dynamic, options: dynamic ->
                     startPromise {
                         active()
-                        val current = agent.core.signal
-                        check(current != null) { "The parent tool call is no longer active" }
-                        val input = Json.parseToJsonElement(JSON.stringify(arguments ?: json()))
-                        val result = nested.execute(id, name, input, current) { partial ->
-                            if (options?.onUpdate != null) resolve(options.onUpdate(asJs(partial.fields)))
+                        check(agent.core.signal != null) { "The parent tool call is no longer active" }
+                        val child = options?.signal
+                        val linked = when {
+                            child == null || child === signal -> signal
+                            signal == null -> child
+                            else -> js("AbortSignal").any(arrayOf(signal, child))
                         }
-                        agent.values.outcome(result)
+                        agent.values.withToolSignal(linked) { kmp ->
+                            val input = valueToJson(arguments ?: json())
+                            val result = nested.execute(id, name, input, kmp) { partial ->
+                                if (options?.onUpdate != null) resolve(options.onUpdate(asJs(partial.fields)))
+                            }
+                            agent.values.outcome(result)
+                        }
                     }
                 }
                 invoking[id] = executeTool

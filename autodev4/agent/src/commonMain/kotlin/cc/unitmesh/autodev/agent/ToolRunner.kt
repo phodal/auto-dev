@@ -47,7 +47,7 @@ private suspend fun prepare(
         call.fields.string("argumentsError")?.takeIf { it.isNotEmpty() }?.let {
             return reject("Invalid arguments for tool \"${call.name}\": $it")
         }
-        val args = validateToolArguments(tool.name, tool.declaration.parameters, raw)
+        val args = validateToolArguments(tool.name, tool.declaration.parameters, raw, hooks.argumentDiagnostic)
         val input = ToolInput(context, assistant, call, args, signal)
         val decision = hooks.before(input)
         when {

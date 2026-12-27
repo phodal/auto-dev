@@ -154,15 +154,23 @@ export interface ReplacedSessionContext extends ExtensionCommandContext {
   sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
 }
 
+/** Options for {@link ExtensionToolContext.executeTool}. */
+export interface ExecuteToolOptions {
+  /** Defaults to the calling tool's signal. */
+  signal?: AbortSignal;
+  /** Receives partial results of the nested tool, in addition to tool_execution_update events. */
+  onUpdate?: (partial: AgentToolResult) => void;
+}
+
 /** Tool handlers can inspect the current session. Host methods own transcript writes. */
 export interface ExtensionToolContext {
   cwd: string; sessionManager: ReadonlySessionManager; model: Model | undefined; thinkingLevel: ThinkingLevel;
   readonly modelRegistry: ModelRegistry;
   getSystemPrompt(): string; getContextUsage(): ContextUsage | undefined;
   signal: AbortSignal | undefined; readonly tools: readonly ToolInfo[];
-  executeTool(name: string, args: unknown, options?: {
-    signal?: AbortSignal; onUpdate?: (partial: AgentToolResult) => void;
-  }): Promise<{ toolCall: unknown; result: AgentToolResult; isError: boolean }>;
+  executeTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise<{
+    toolCall: unknown; result: AgentToolResult; isError: boolean;
+  }>;
 }
 
 export interface ToolDefinition<Schema extends object = object, Details = unknown> {
