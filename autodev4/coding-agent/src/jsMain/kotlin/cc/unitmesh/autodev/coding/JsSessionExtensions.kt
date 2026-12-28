@@ -2,30 +2,88 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.resolve
 import cc.unitmesh.autodev.agent.startPromise
-import cc.unitmesh.autodev.ai.Transcript
-import cc.unitmesh.autodev.coding.session.JsSessionManager
+import cc.unitmesh.autodev.coding.tools.ToolSelectionPlan
 import kotlin.js.json
 
+/** The trusted host supplies definitions. Keep selection independent of the executable JS objects. */
+@OptIn(ExperimentalJsExport::class)
+@JsExport
+class JsTrustedToolSelection(options: dynamic) {
+    private val settings = options.settingsManager
+    internal fun defaults() = if (settings?.getDefaultTools == null) null else toolNames(settings.getDefaultTools())
+    private val baseOverride = options.baseToolsOverride
+    private val initial = toolNames(options.initialActiveToolNames) ?: toolNames(options.defaultToolNames)
+        ?: if (baseOverride != null && options.noTools == null && options.allowedToolNames == null && options.tools == null)
+            toolNames(js("Object").keys(baseOverride)) else null
+    internal val plan = ToolSelectionPlan(
+        toolNames(options.tools), options.noTools as? String, toolNames(options.allowedToolNames),
+        toolNames(options.excludeTools).orEmpty() + toolNames(options.excludedToolNames).orEmpty(),
+        initial, options.usesDefaultTools as? Boolean, toolNames(options.defaultToolModifiers).orEmpty()
+    )
+    val config: dynamic = json(
+        "allowedToolNames" to plan.allowed?.toTypedArray(),
+        "excludedToolNames" to plan.excluded.toTypedArray(),
+        "initialActiveToolNames" to plan.startup(defaults()).toTypedArray()
+    )
+}
+
 /** Bind already-loaded host callbacks. Never evaluate plugin source in the shared runtime. */
-internal class JsSessionExtensions(private val session: JsAgentSession, loaded: dynamic) {
+internal class JsSessionExtensions(
+    private val session: JsAgentSession, loaded: dynamic, local: JsModelRuntime? = null
+) {
     private val extensions = loaded.extensions.unsafeCast<Array<dynamic>>()
     private val runtime: dynamic = loaded.runtime
     private val errors = mutableSetOf<dynamic>()
+    private var deliveredErrors = 0
     private var valid = true
+
+    // Event-bus handlers can finish after their session has been replaced.
+    private fun reportError(event: dynamic) {
+        if (valid) for (listener in errors.toList()) listener(event)
+    }
+
+    private fun invalidate() {
+        if (!valid) return
+        valid = false
+        mcp.close()
+        errors.clear()
+        if (session.extensionModels === models.local) session.extensionModels = null
+        // Host registrations stay until the loader retires this generation.
+        if (models.local != null) models.clear()
+        if (runtime.invalidate != null) runtime.invalidate()
+    }
+
     private fun guard() {
         if (valid) return
         if (runtime?.assertActive != null) runtime.assertActive()
         error("Extension runner is stale")
     }
 
-    private val context = sessionContext(session, ::guard)
+    private val models = JsSessionModelRegistry(session.modelRuntime, ::guard, session.extensionTransport, local)
+    private val context = guardedContext(json("modelRegistry" to models.view), ::guard, sessionContext(session, ::guard))
+    private val index = JsExtensionIndex(extensions, runtime, ::guard) { context.hasUI == true }
+    private val dispatch = JsExtensionDispatch(extensions, context, ::guard, ::reportError)
+    private val mcp = McpRegistrationEvents(runtime, dispatch)
+
+    private fun send(event: String, action: () -> dynamic) {
+        guard()
+        startPromise {
+            try {
+                resolve(action())
+            } catch (failure: dynamic) {
+                reportError(json("extensionPath" to "<runtime>", "event" to event, "error" to extensionErrorMessage(failure)))
+            }
+        }
+    }
 
     init {
-        runtime.createContext = { context }
-        runtime.getActiveTools = { session.getActiveToolNames() }
-        runtime.getThinkingLevel = { session.thinkingLevel }
-        runtime.setThinkingLevel = { level: String -> session.setThinkingLevel(level) }
+        runtime.reportError = ::reportError
+        runtime.createContext = { guard(); context }
+        runtime.getActiveTools = { guard(); session.getActiveToolNames() }
+        runtime.getThinkingLevel = { guard(); session.thinkingLevel }
+        runtime.setThinkingLevel = { level: String -> guard(); session.setThinkingLevel(level) }
         runtime.setModel = { model: dynamic ->
+            guard()
             startPromise {
                 try {
                     resolve(session.setModel(model))
@@ -35,12 +93,15 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
                 }
             }
         }
-        runtime.getAllTools = { session.getAllTools() }
-        runtime.getSettings = { session.settingsManager?.getSettings() ?: json() }
-        runtime.setActiveTools = { names: Array<String> -> session.setActiveToolsByName(names) }
-        runtime.refreshTools = { session.refreshTools() }
-        runtime.getSessionName = { session.sessionManager.getSessionName() }
-        runtime.setSessionName = { name: String -> session.setSessionName(name) }
+        runtime.getAllTools = { guard(); session.getAllTools() }
+        runtime.getSettings = { guard(); session.settingsManager?.getSettings() ?: json() }
+        runtime.setActiveTools = { names: Array<String> -> guard(); session.setActiveToolsByName(names) }
+        runtime.refreshTools = {
+            guard()
+            session.refreshTools()
+        }
+        runtime.getSessionName = { guard(); session.sessionManager.getSessionName() }
+        runtime.setSessionName = { name: String -> guard(); session.setSessionName(name) }
         runtime.appendEntry = { name: String, data: dynamic ->
             guard()
             val id = session.sessionManager.appendCustomEntry(name, data)
@@ -50,14 +111,56 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
             guard()
             appended(session.sessionManager.appendUsage(data.kind, data.provider, data.model, data.usage, data.note))
         }
-        runtime.setLabel = { id: String, name: dynamic -> session.sessionManager.appendLabelChange(id, name) }
-        runtime.sendMessage = { message: dynamic, options: dynamic -> session.sendCustomMessage(message, options) }
+        runtime.setLabel = { id: String, name: dynamic ->
+            guard()
+            session.sessionManager.appendLabelChange(id, name)
+        }
+        runtime.sendMessage = { message: dynamic, options: dynamic ->
+            send("send_message") { session.sendCustomMessage(message, options) }
+        }
         runtime.sendUserMessage = { content: dynamic, options: dynamic ->
-            session.sendUserMessage(content, options).catch { failure ->
-                if (runtime.reportError != null) runtime.reportError(json(
-                    "event" to "sendUserMessage", "error" to failure.message
-                )) else session.reportExtensionError(failure.message)
-                "handled"
+            send("send_user_message") { session.sendUserMessage(content, options) }
+        }
+    }
+
+    fun bindProviders() {
+        session.extensionModels = models.local
+        val registry = models.runtime
+        bindRegistrationGeneration(registry, runtime)
+        if (registry.registerProvider != null) runtime.registerProvider = { first: dynamic, second: dynamic ->
+            guard()
+            leasedRegisterProvider(registry, runtime, first, second)
+            session.refreshRegisteredModel()
+        }
+        if (registry.registerNativeProvider != null) runtime.registerNativeProvider = { provider: dynamic ->
+            guard()
+            leasedRegisterNativeProvider(registry, runtime, provider)
+            session.refreshRegisteredModel()
+        }
+        if (registry.registerVirtualModel != null) runtime.registerVirtualModel = { definition: dynamic ->
+            guard()
+            leasedRegisterVirtualModel(registry, runtime, definition)
+            session.refreshRegisteredModel()
+        }
+        if (registry.unregisterProvider != null) runtime.unregisterProvider = { name: String ->
+            guard()
+            leasedUnregisterProvider(registry, runtime, name)
+            session.refreshRegisteredModel()
+        }
+        if (registry.unregisterVirtualModel != null) runtime.unregisterVirtualModel = { provider: String, id: String ->
+            guard()
+            leasedUnregisterVirtualModel(registry, runtime, provider, id)
+            session.refreshRegisteredModel()
+        }
+        val pending = listOf("pendingProviderRegistrations", "pendingNativeProviderRegistrations",
+            "pendingVirtualModelRegistrations").any { (runtime[it]?.length as? Int ?: 0) > 0 }
+        val failures = jsApplyProviderRegistrations(registry, runtime)
+        if (pending) session.refreshRegisteredModel()
+        for (error in failures) {
+            session.registrationErrors.add(error)
+            if (errors.isNotEmpty()) {
+                deliveredErrors = session.registrationErrors.size
+                reportError(error)
             }
         }
     }
@@ -66,139 +169,49 @@ internal class JsSessionExtensions(private val session: JsAgentSession, loaded: 
         if (entry != null) startPromise { session.emit(json("type" to "entry_appended", "entry" to entry)) }
     }
 
-    private fun handlers(type: String): List<dynamic> = extensions.flatMap { extension ->
-        val functions = extension.handlers.get(type)
-        if (functions == null) emptyList() else functions.unsafeCast<Array<dynamic>>().toList()
+    private fun userBash(event: dynamic) = startPromise {
+        guard()
+        requireUserBashEvent(event)
+        resolve(dispatch.userBash(event))
     }
 
-    private suspend fun fire(event: dynamic): dynamic {
-        var merged: dynamic = undefined
-        for (handler in handlers(event.type)) {
-            val result = resolve(handler(event, context)) ?: continue
-            merged = result
-            if (result.block == true || result.cancel == true || result.action == "handled") break
-            if (event.type == "input" && result.action == "transform") {
-                if (result.text != null) event.text = result.text
-                if (result.images != null) event.images = result.images
-            }
-        }
-        return merged
-    }
-
-    private fun emit(event: dynamic) = startPromise { fire(event) }
-
-    private fun boundary(base: dynamic, preview: dynamic) = startPromise {
-        var entries: dynamic = js("[]")
-        var next = false
-        var snapshot = preview(entries)
-        var verified = true
-        val type = base.type as String
-        for (handler in handlers(type)) {
-            val event = js("Object").assign(json(), base, json(
-                "entries" to entries, "continue" to next, "context" to snapshot
-            ))
-            try {
-                val result = resolve(handler(event, context))
-                if (result?.entries != null) entries = result.entries
-                if (result != null && result["continue"] != null) next = result["continue"] == true
-            } catch (failure: dynamic) {
-                for (listener in errors.toList()) listener(json("event" to type, "error" to failure.message))
-            }
-            try {
-                snapshot = preview(entries)
-                verified = true
-            } catch (failure: dynamic) {
-                verified = false
-                for (listener in errors.toList()) listener(json(
-                    "event" to type, "error" to "Invalid boundary entries: ${failure.message}"
-                ))
-            }
-        }
-        json("entries" to (if (verified) entries else js("[]")), "continue" to (next && verified))
-    }
-
-    private fun command(name: String): dynamic {
-        for (extension in extensions) {
-            val value = extension.commands?.get(name)
-            if (value != null) return value
-        }
-        return undefined
-    }
-
-    private fun messageEnd(event: dynamic) = startPromise {
-        var replacement: dynamic = undefined
-        for (handler in handlers("message_end")) {
-            val result = resolve(handler(event, context))
-            if (result?.message != null) {
-                replacement = result.message
-                event.message = replacement
-            }
-        }
-        replacement
-    }
-
-    private fun emitContext(messages: dynamic) = startPromise {
-        var current: Array<dynamic> = js("structuredClone")(messages)
-        for (handler in handlers("context")) {
-            val visible = current.filter { it.role != "system" }
-            val event = json("type" to "context", "messages" to visible.toTypedArray()).asDynamic()
-            val returned: Array<dynamic> = resolve(handler(event, context))?.messages ?: event.messages
-            if (returned.size == visible.size && returned.indices.all { returned[it] === visible[it] }) continue
-            val values = session.agent.values
-            val head = Transcript.currentSystem(values.messages(current))
-            current = if (head == null) returned else values.exports(listOf(head)).concat(returned)
-        }
-        for (handler in handlers("context_with_system")) {
-            val hadHead = current.firstOrNull()?.role == "system"
-            val event = json("type" to "context_with_system", "messages" to current)
-            current = resolve(handler(event, context))?.messages ?: current
-            if (hadHead && current.firstOrNull()?.role != "system") {
-                val error = json("event" to "context_with_system", "error" to
-                    "Handler removed the leading system message; preserve it to retain the prompt and initial tools.")
-                for (subscriber in errors.toList()) subscriber(error)
-            }
-        }
-        current
-    }
-
-    private fun input(text: String, images: dynamic, source: String, delivery: dynamic) = startPromise {
-        val event = json("type" to "input", "text" to text, "images" to images,
-            "source" to source, "streamingBehavior" to delivery).asDynamic()
-        val result = fire(event)
-        if (result?.action == "handled") result else json("text" to event.text, "images" to event.images)
-    }
-
-    private fun beforeAgentStart(trigger: dynamic, system: dynamic) = startPromise {
-        val additions = js("[]")
-        val event = js("Object").assign(json("type" to "before_agent_start", "systemPromptOptions" to system), trigger)
-        for (handler in handlers("before_agent_start")) {
-            event.systemPrompt = session.renderPrompt(event.systemPromptOptions)
-            val result = resolve(handler(event, context))
-            if (result?.message != null) additions.push(result.message)
-            if (result?.systemPromptOptions != null) event.systemPromptOptions = result.systemPromptOptions
-            if (result?.systemPrompt != null) event.systemPromptOptions.forceSystemPrompt = result.systemPrompt
-        }
-        json("messages" to additions, "systemPromptOptions" to event.systemPromptOptions)
-    }
-
-    fun runner(): dynamic = json(
+    fun runner(): dynamic = js("Object").assign(json(
         "onError" to { handler: dynamic ->
+            guard()
+            // The constructor drains provider registrations before hosts can bind onError.
+            while (deliveredErrors < session.registrationErrors.size) {
+                handler(snapshotValue(session.registrationErrors[deliveredErrors++]))
+            }
             errors.add(handler)
             val unsubscribe: () -> Unit = { errors.remove(handler) }
             unsubscribe
         },
-        "emitError" to { event: dynamic -> for (handler in errors.toList()) handler(event) },
-        "hasHandlers" to { name: String -> handlers(name).isNotEmpty() },
-        "emit" to ::emit, "emitMessageEnd" to ::messageEnd, "emitToolCall" to ::emit,
-        "emitBoundary" to ::boundary,
-        "getActiveTools" to { check(valid) { "Extension runner is stale" }; session.getActiveToolNames() },
+        "emitError" to ::reportError,
+        "reportUnhandledMcpServers" to mcp::reportUnhandled,
+        "hasHandlers" to { name: String -> dispatch.hasHandlers(name) },
+        "emit" to dispatch::emitCompat, "emitMessageEnd" to dispatch::messageEnd, "emitToolCall" to dispatch::emitToolCall,
+        "emitUserBash" to ::userBash, "emitToolResult" to dispatch::emitToolResult, "emitBoundary" to dispatch::boundary,
+        "getActiveTools" to { guard(); session.getActiveToolNames() },
         "setCommandActions" to { actions: dynamic -> guardedContext(actions, ::guard, context) },
-        "getCommand" to ::command, "createContext" to { context },
-        "emitInput" to ::input, "emitBeforeAgentStart" to ::beforeAgentStart, "emitContext" to ::emitContext,
-        "invalidate" to { valid = false; if (runtime.invalidate != null) runtime.invalidate() },
-        "detach" to { valid = false }
-    )
+        "setUIContext" to { ui: dynamic, mode: dynamic ->
+            guardedContext(json("ui" to ui, "hasUI" to (ui != null), "mode" to (mode ?: "print")), ::guard, context)
+        },
+        "createContext" to { context }, "createCommandContext" to { context },
+        "createToolContext" to { id: String, signal: dynamic ->
+            guard()
+            session.calls.createToolContext(context, id, signal, ::guard)
+        },
+        "emitInput" to dispatch::input,
+        "emitBeforeAgentStart" to { trigger: dynamic, system: dynamic ->
+            dispatch.beforeAgentStart(trigger, system, session::renderPrompt)
+        },
+        "emitContext" to dispatch::emitContext,
+        "invalidate" to ::invalidate
+    ), index.api())
 }
+
+internal fun extensionErrorMessage(failure: dynamic) =
+    if (failure is Throwable) failure.message else js("String")(failure) as String
 
 internal fun sessionContext(session: JsAgentSession, guard: () -> Unit): dynamic = guardedContext(json(
     "cwd" to session.cwd,
@@ -212,7 +225,16 @@ internal fun sessionContext(session: JsAgentSession, guard: () -> Unit): dynamic
     "waitForIdle" to { session.waitForIdle() },
     "reload" to { session.reload() },
     "navigateTree" to { id: String, options: dynamic -> session.navigateTree(id, options) }
-), guard)
+), guard, js("Object").defineProperties(json(), json(
+    "model" to json("get" to { guard(); publicModel(session.model) }, "enumerable" to true),
+    "thinkingLevel" to json("get" to { guard(); session.thinkingLevel }, "enumerable" to true),
+    "scopedModels" to json("get" to {
+        guard()
+        session.scopedModels.map { entry ->
+            json("model" to publicModel(entry.model), "thinkingLevel" to (entry.thinkingLevel ?: undefined))
+        }.toTypedArray()
+    }, "enumerable" to true)
+)))
 
 // Check on both lookup and call: an extension may save a method before the session switches.
 private fun guardedFunction(receiver: dynamic, method: dynamic, guard: () -> Unit): dynamic =
@@ -229,14 +251,4 @@ internal fun guardedContext(source: dynamic, guard: () -> Unit, target: dynamic 
         js("Object").defineProperty(target, key, json("get" to read, "enumerable" to true, "configurable" to true))
     }
     return target
-}
-
-internal fun sessionView(manager: JsSessionManager, guard: () -> Unit): dynamic {
-    val view = json()
-    for (name in listOf("getCwd", "getSessionDir", "getSessionId", "getSessionFile", "getLeafId",
-        "getLeafEntry", "getEntry", "getLabel", "getBranch", "buildContextEntries", "buildSessionProjection",
-        "getHeader", "getEntries", "getTree", "getSessionName")) {
-        view[name] = guardedFunction(manager, manager.asDynamic()[name], guard)
-    }
-    return view
 }

@@ -1,16 +1,13 @@
 name: AutoDev 4
-
 on:
+  pull_request:
+    paths:
+      - 'autodev4/**'
+      - '.github/workflows/autodev4.yml'
   push:
     branches: [ autodev4 ]
     paths:
       - 'autodev4/**'
-      - '.github/workflows/autodev3.yml'
-      - '.github/workflows/autodev4.yml'
-  pull_request:
-    paths:
-      - 'autodev4/**'
-      - '.github/workflows/autodev3.yml'
       - '.github/workflows/autodev4.yml'
 
 concurrency:
@@ -18,8 +15,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  jvm:
-    name: JVM / CLI
+  test:
+    name: Test AutoDev 4
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -28,16 +25,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Gradle Wrapper Validation
-        uses: gradle/actions/wrapper-validation@v4
-        with:
-          wrapper-path: autodev4/gradle/wrapper
-
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4.0.4
+        with:
+          packages: platform-tools platforms;android-36 platforms;android-37.0
+          log-accepted-android-sdk-licenses: false
+
+      - name: Write local.properties
+        run: |
+          echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" > local.properties
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -50,41 +52,11 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update && sudo apt-get install -y ripgrep
 
-      - name: Install Code Mode sidecar
-        run: ./gradlew :codemode:installCodemodeSidecar
-
-      - name: Test JVM modules and install CLI
-        run: >
-          ./gradlew --max-workers=2
-          :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest
-          :codemode:jvmTest :host:jvmTest :cli:test :host:installCli
-
-      - name: CLI help
-        run: ./host/build/install/autodev3/bin/autodev3 --help
-
-  js:
-    name: JS Node
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: autodev4
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: autodev4/.node-version
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Test JS Node host
-        run: ./gradlew --max-workers=2 :host:jsNodeTest :host:wasmJsNodeTest :codemode:jsNodeTest
+      - name: Test AutoDev 4
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+        run: |
+          ./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
+            :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
+            :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
+            :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest

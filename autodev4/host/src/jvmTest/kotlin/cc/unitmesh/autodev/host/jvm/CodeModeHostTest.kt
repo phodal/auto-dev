@@ -105,6 +105,10 @@ class CodeModeHostTest {
                 modelOptions = buildJsonObject { put("apiKey", "test") },
                 loadProjectResources = false, codeMode = true
             ).use { agent ->
+                val starts = mutableListOf<AgentEvent.MessageStart>()
+                agent.runtime.subscribe { event, _ ->
+                    if (event is AgentEvent.MessageStart && event.message.role == "toolResult") starts += event
+                }
                 val run = agent.prompt("inspect the workspace with code mode")
                 val result = run.messages.single { it.role == "toolResult" }
                 assertEquals(JsonPrimitive(false), result.fields["isError"] ?: JsonPrimitive(false), result.text)
@@ -116,9 +120,44 @@ class CodeModeHostTest {
                 val names = nested.objects("calls").map { it.string("name") }
                 assertEquals(listOf("ls", "find", "grep", "read"), names)
                 assertTrue(nested.objects("calls").all { it.string("status") == "ok" })
+                assertEquals(nested, starts.single().message.fields["nestedCalls"])
                 assertTrue(requests.first().objects("tools").any {
                     it.getValue("function").jsonObject.string("name") == "codemode"
                 })
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun sqliteCodeModePersistsNestedCallsAndReopensWithoutReplaying() = workspace { root, home ->
+        Files.writeString(root.resolve("notes.txt"), "durable code mode")
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = serve("return await tools.read({ path: 'notes.txt' });", requests)
+        try {
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-sqlite",
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true, storage = SessionStorage.SQLITE
+            ).use { agent ->
+                val result = agent.prompt("read using code mode").messages.single { it.role == "toolResult" }
+                assertContains(result.text, "durable code mode")
+                val calls = assertNotNull(result.fields["nestedCalls"] as? JsonObject).objects("calls")
+                assertEquals("read", calls.single().string("name"))
+                assertEquals("ok", calls.single().string("status"))
+            }
+            val completedRequests = requests.size
+            Files.delete(root.resolve("notes.txt"))
+            LocalCodingAgent.open(
+                root, home, model(server), sessionId = "codemode-sqlite",
+                modelOptions = buildJsonObject { put("apiKey", "test") },
+                loadProjectResources = false, codeMode = true, storage = SessionStorage.SQLITE,
+                createIfMissing = false
+            ).use { agent ->
+                val result = agent.conversation().single { it.role == "toolResult" }
+                assertContains(result.text, "durable code mode")
+                assertNotNull(result.fields["nestedCalls"])
+                assertEquals(completedRequests, requests.size)
             }
         } finally {
             server.stop(0)

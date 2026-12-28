@@ -14,6 +14,7 @@ private const val MAX_CONFIG_BYTES = 64 * 1024
 private val configKeys = setOf(
     "AUTODEV3_MODEL", "AUTODEV3_BASE_URL", "AUTODEV3_API", "AUTODEV3_API_KEY",
     "AUTODEV3_ACCOUNT_ID", "DEEPSEEK_API_KEY",
+    CONTEXT_WINDOW_ENV, RESERVE_TOKENS_ENV, KEEP_RECENT_TOKENS_ENV,
 )
 
 // Read an explicit, self-contained configuration. No shell expansion or implicit cwd lookup.
@@ -47,7 +48,7 @@ private fun readConfig(path: Path): Map<String, String> = try {
     throw IllegalArgumentException(label("invalidConfig"))
 }
 
-internal class ModelConfig(val model: Model, val options: JsonObject)
+internal class ModelConfig(val model: Model, val options: JsonObject, val limits: CompactionLimits)
 
 internal fun modelConfig(env: Map<String, String>, file: Path? = null): ModelConfig {
     val source = if (file == null) env else readConfig(file)
@@ -69,12 +70,18 @@ internal fun modelConfig(env: Map<String, String>, file: Path? = null): ModelCon
     require(!deepSeek || key != null) { label("missingDeepSeekToken") }
     require(!protocol.requiresToken || key != null) { label("missingToken") }
 
+    val limits = CompactionLimits(
+        contextWindow = optionalWindow(source),
+        reserveTokens = optionalReserve(source) ?: CompactionLimits().reserveTokens,
+        keepRecentTokens = optionalKeep(source) ?: CompactionLimits().keepRecentTokens,
+    )
     val model = Model(buildJsonObject {
         put("id", id)
         put("provider", if (deepSeek) "deepseek" else protocol.provider)
         put("api", api)
         put("baseUrl", url)
         if (deepSeek) put("reasoning", true)
+        limits.contextWindow?.let { put("contextWindow", it) }
     })
     val options = buildJsonObject {
         key?.let { put("apiKey", it) }
@@ -82,5 +89,5 @@ internal fun modelConfig(env: Map<String, String>, file: Path? = null): ModelCon
             source["AUTODEV3_ACCOUNT_ID"]?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
         }
     }
-    return ModelConfig(model, options)
+    return ModelConfig(model, options, limits)
 }

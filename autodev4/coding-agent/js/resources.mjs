@@ -20,5 +20,7 @@ export const {
   jsSubstituteArgs: substituteArgs,
   jsExpandPromptTemplate: expandPromptTemplate,
   jsParseFrontmatter: parseFrontmatter,
+  jsSplitBom: splitBom,
+  jsStripBom: stripBom,
   jsStripFrontmatter: stripFrontmatter,
 } = sdk;

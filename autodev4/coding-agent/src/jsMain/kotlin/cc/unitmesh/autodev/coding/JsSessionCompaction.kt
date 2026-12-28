@@ -7,27 +7,35 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlin.js.json
 
-private fun JsAgentSession.summaryRetryEvent(event: RetryEvent): dynamic = when (event) {
+private fun JsAgentSession.summaryRetryEvent(event: RetryEvent, source: String): dynamic = when (event) {
     is RetryEvent.Scheduled -> json(
         "type" to "summarization_retry_scheduled", "attempt" to event.attempt,
         "maxAttempts" to event.maxAttempts, "delayMs" to event.delayMs.toDouble(), "errorMessage" to event.error
     )
     RetryEvent.AttemptStart -> json(
-        "type" to "summarization_retry_attempt_start", "source" to "compaction", "reason" to compactionReason
+        "type" to "summarization_retry_attempt_start", "source" to source,
+        "reason" to if (source == "compaction") compactionReason else undefined
     )
     is RetryEvent.Finished -> json("type" to "summarization_retry_finished")
 }
 
 /** Snapshot request routing before resolving credentials. Never serialize provider secrets in the journal. */
-internal fun JsAgentSession.summaryStream(defaultStream: dynamic): Summarizer {
-    val selected = model
-    val reasoning = thinkingLevel
+internal fun JsAgentSession.summaryStream(defaultStream: dynamic, source: String = "compaction"): Summarizer {
+    val selection = model
+    val level = thinkingLevel
     val provider = agent.options.streamFunction
     val required = provider === defaultStream
     val runtime = modelRuntime
     return Summarizer { prompt, signal ->
         try {
-            val credentials = if (runtime?.getAuth == null) null else try {
+            val route = routing.summaryRoute(selection, level)
+            if (signal.aborted) throw CancellationException("Summarization aborted")
+            val selected = route?.model ?: selection
+            val reasoning = route?.thinkingLevel as? String ?: level
+            // A runtime-owned stream resolves credentials itself. Replaying OAuth access as an
+            // explicit API key would bypass its chosen auth method.
+            val handled = runtimeResolvesAuth(provider, selected)
+            val credentials = if (handled || runtime?.getAuth == null) null else try {
                 resolve(runtime.getAuth(selected, json("signal" to agent.signal)))
             } catch (e: Exception) {
                 if (required || signal.aborted) throw e
@@ -40,15 +48,16 @@ internal fun JsAgentSession.summaryStream(defaultStream: dynamic): Summarizer {
             val auth = credentials?.auth
             val target = if (auth?.baseUrl == null) selected else
                 js("Object").assign(json(), selected, json("baseUrl" to auth.baseUrl))
-            val params = json(
-                "apiKey" to auth?.apiKey, "headers" to auth?.headers, "env" to credentials?.env,
-                "getApiKey" to (if (credentials == null) agent.options.getApiKey else undefined)
-            )
+            val params: dynamic = json()
+            if (auth?.apiKey != null) params.apiKey = auth.apiKey
+            if (auth?.headers != null) params.headers = auth.headers
+            if (credentials?.env != null) params.env = credentials.env
+            if (!handled && credentials == null && agent.options.getApiKey != null) params.getApiKey = agent.options.getApiKey
             val stream = agent.standaloneStream(params, provider)
             val policy = retryPolicy(settingsManager?.getRetrySettings())
             val retrying = ModelStream { request, emit ->
                 retryAssistantCall(policy, request.signal, { event ->
-                    notifySummaryRetry(summaryRetryEvent(event))
+                    notifySummaryRetry(summaryRetryEvent(event, source))
                 }) { stream.stream(request, emit) }
             }
             modelSummarizer(agent.values.model(target), retrying, reasoning).summarize(prompt, signal)

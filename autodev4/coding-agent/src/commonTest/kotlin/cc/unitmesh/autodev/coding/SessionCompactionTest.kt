@@ -95,4 +95,25 @@ class SessionCompactionTest {
         assertEquals(4, history.entryCount)
         assertEquals("answer 1", session.getLastAssistantText())
     }
+
+    @Test fun abortedAutoCompactionReturnsWithoutThrowing() = runTest {
+        seed()
+        val entered = CompletableDeferred<Unit>()
+        val session = AgentSession(history, config, compaction = policy.copy(
+            summarizer = Summarizer { _, _ ->
+                entered.complete(Unit)
+                awaitCancellation()
+            },
+            beforeCompact = { _, _, _, _, _ -> CompactionDecision.Default }
+        ))
+        val signal = AbortSignal()
+        val events = mutableListOf<CompactionEvent>()
+        session.subscribeCompaction { events.add(it) }
+        val task = async { session.recovery.compact(CompactionReason.THRESHOLD, false, signal) }
+        entered.await()
+        signal.abort()
+        assertNull(task.await())
+        assertEquals(true, events.filterIsInstance<CompactionEvent.End>().last().aborted)
+        assertEquals(4, history.entryCount)
+    }
 }

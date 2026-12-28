@@ -5,10 +5,19 @@ import cc.unitmesh.autodev.agent.BeforeTool
 import cc.unitmesh.autodev.agent.toJson
 import cc.unitmesh.autodev.ai.ToolDeclaration
 import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.plugins.HostPlugin
+import cc.unitmesh.autodev.host.plugins.PluginRouteCall
+import cc.unitmesh.autodev.host.plugins.PluginRouteChoice
 import cc.unitmesh.autodev.host.plugins.PluginScope
+import cc.unitmesh.autodev.host.plugins.parsePluginRouteChoice
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.atomic.AtomicReference
@@ -32,6 +41,12 @@ interface JavaExtensionApi {
      */
     fun registerCommand(name: String, description: String, handler: JavaCommand)
 
+    /**
+     * Register a virtual model router. The grant must list the same provider and id.
+     * The router receives only the host-approved route JSON and must return a physical target choice.
+     */
+    fun registerVirtualModel(provider: String, id: String, router: JavaModelRouter)
+
     /** Observe a Pi agent event as JSON. Run the returned action to remove just this subscription. */
     fun on(event: String, handler: Consumer<String>): Runnable
 
@@ -46,6 +61,27 @@ interface JavaExtensionApi {
 
 fun interface JavaToolHook {
     fun apply(eventJson: String): CompletionStage<String?>
+}
+
+/**
+ * Return promptly. The stage resolves to route-choice JSON: {model:{provider,id}, thinkingLevel?}.
+ * Request JSON never includes messages, endpoints, headers, credentials or the abort signal.
+ */
+fun interface JavaModelRouter {
+    fun route(requestJson: String): CompletionStage<String>
+}
+
+internal suspend fun JavaModelRouter.invokeJavaRoute(call: PluginRouteCall): PluginRouteChoice {
+    check(!call.signal.aborted) { "Operation aborted" }
+    val result = try {
+        callJava { route(call.toJson().toString()) }.awaitJava()
+    } catch (failure: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        error("Operation aborted")
+    }
+    val parsed = Json.parseToJsonElement(checkNotNull(result) { "Missing route result" })
+    require(parsed is JsonObject) { "Expected a route choice object" }
+    return parsePluginRouteChoice(parsed)
 }
 
 private suspend fun JavaToolHook.invokeHook(event: JsonObject): JsonObject? =
@@ -95,13 +131,22 @@ private class Activation(scope: PluginScope) : JavaExtensionApi {
         scope.command(name, description) { call -> handler.invokeJavaCommand(call) }
     }
 
+    override fun registerVirtualModel(provider: String, id: String, router: JavaModelRouter) {
+        val scope = scope()
+        require(provider.isNotBlank() && id.isNotBlank()) { "Virtual model provider and id must not be empty" }
+        scope.virtualModel(ModelKey(provider, id)) { call -> router.invokeJavaRoute(call) }
+    }
+
     override fun on(event: String, handler: Consumer<String>): Runnable {
         require(event != "tool_call" && event != "tool_result") { "Use a dedicated tool hook" }
         val listener = AtomicReference<Consumer<String>?>(handler)
         scope().subscribe { value ->
             val current = listener.get() ?: return@subscribe
             val payload = value.toJson()
-            if (payload.string("type") == event) callJava { current.accept(payload.toString()) }
+            if (payload.string("type") == event) {
+                // Preserve observer order while allowing stop to interrupt a cooperative blocking Consumer.
+                runInterruptible(Dispatchers.IO) { callJava { current.accept(payload.toString()) } }
+            }
         }
         return Runnable { listener.set(null) }
     }

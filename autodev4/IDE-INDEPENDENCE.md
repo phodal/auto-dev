@@ -1,10 +1,10 @@
-# AutoDev 4 架构建议：让 IDEA 只做 ACP 客户端
+# AutoDev 4 的独立运行时与 ACP 客户端
 
-2026-12-27 · 供主线设计评审 · 补充 [运行时架构](ARCHITECTURE.md)
+2026-12-27 · 补充 [运行时架构](ARCHITECTURE.md)
 
 **目标是让 AutoDev 在没有安装 JetBrains 产品的机器上也能完成同一项编码任务。** IDEA 用户通过 JetBrains 自带的 ACP 客户端使用 AutoDev。新内核、业务插件和本地执行都不需要 IntelliJ SDK、PSI 或 IDEA MCP。
 
-本文建议调整原架构中“接 IDE 编辑缓冲区”的计划。保留旧版入口和用户数据，不迁移旧的 IDEA 扩展点，不在新架构中建设 `hosts/intellij`。下文的 ACP 命令、插件接口和验收项是拟议方案。
+保留旧版入口和用户数据。新版直接使用已保存文件，无需迁移 IDEA 扩展点或建设 `hosts/intellij`。[JVM 适配器](cli/src/main/kotlin/cc/unitmesh/autodev/cli/Acp.kt)已通过标准 ACP 客户端的真实子进程测试，真实 JetBrains 客户端尚未验收。
 
 ## 先确定产品边界
 
@@ -41,23 +41,23 @@ CLI / Desktop / Web / Mobile ────────┤
 
 建议按运行时、工作区、会话和单次运行分配资源。工作区关闭时释放语言服务，会话结束时撤销工具与订阅，任务取消时回收进程。业务插件只依赖共享契约。JVM、JS、Wasm、Android、iOS 分别声明可用能力，不要求每个平台都能动态加载代码。
 
-## 最小落地顺序
+## 当前实现
 
-1. **先做无 IDE 的闭环。** 在已有独立 CLI 上跑通只读分析、受控编辑、取消和恢复。沿用现有核心模块，先不重排目录。
-2. **增加 JVM ACP 入口。** 参考旧版 [AcpAgentServer](../mpp-core/src/jvmMain/kotlin/cc/unitmesh/agent/acp/AcpAgentServer.kt) 的协议映射，避免依赖旧模块。[ACP Kotlin SDK](https://github.com/agentclientprotocol/kotlin-sdk) 放在 JVM 适配层，协议类型不进入 commonMain。标准输出只写协议帧，日志走标准错误。
-3. **抽出共享插件生命周期。** 将 JS 扩展中的通用注册、调度、释放规则下沉到 commonMain。JS 保留 Promise、对象转换和平台加载。先用 Code Review 验证业务复用，用可选的 CodeGraph 验证服务缺失与降级。
-4. **最后验证客户端。** 先用标准 ACP 测试客户端启动真实子进程，再用 JetBrains Air 验证同一发行物。通过后再评估进入 ACP Registry。
+1. 通过[独立 CLI](README.md)进行只读分析、受控编辑和恢复。CLI 与 ACP 复用 JVM Host、文件工具、会话目录和授权机制。
+2. [ACP Kotlin SDK](https://github.com/agentclientprotocol/kotlin-sdk) 留在 JVM 适配层，协议类型不进入 commonMain。标准输出只写协议帧，日志走标准错误。
+3. [只读代码审查示例](host/src/jvmTest/kotlin/cc/unitmesh/autodev/host/jvm/LocalPluginTest.kt) 通过共享插件接口使用受限文件端口。插件代码本身需可信。CodeGraph 和 LSP 仍是后续可选能力。
+4. [标准 ACP 测试客户端](conformance/acp.test.mjs) 驱动实际打包程序。真实 JetBrains Air 和 AI Assistant 的验证单独记录。
 
 ## JetBrains 接入示例
 
-目标命令为 `autodev acp`。实现后，将以下条目合并到 `~/.jetbrains/acp.json`，将命令替换为本机实际路径。两个 MCP 开关仅控制客户端转交的服务，AutoDev 仍需独立执行自己的授权策略。
+先按[快速开始](README.md)安装 CLI，确保客户端启动进程时能取得模型环境变量。以下是可合并到 `~/.jetbrains/acp.json` 的示例。把程序和项目路径改为绝对路径。客户端请求的工作目录须与启动时指定的工作区相同。示例默认只读。需要编辑时在 `args` 末尾加 `--allow-write`，每次写入仍须客户端批准。不要把密钥写入项目配置。
 
 ```json
 {
   "agent_servers": {
     "AutoDev": {
-      "command": "/absolute/path/to/autodev",
-      "args": ["acp"],
+      "command": "/absolute/path/to/auto-dev/autodev4/cli/build/install/autodev3/bin/autodev3",
+      "args": ["acp", "--workspace", "/absolute/path/to/repo"],
       "use_idea_mcp": false,
       "use_custom_mcp": false
     }
@@ -70,8 +70,8 @@ JetBrains 已公开说明 [Air 使用 ACP 运行独立的 Copilot CLI](https://b
 ## 合并前的验收清单
 
 - [ ] 在没有 IntelliJ SDK 和 JetBrains 安装的环境构建并运行核心、业务插件和 CLI。依赖图不含 IntelliJ Platform、PSI、Jewel 或旧版 AutoDev 模块。
-- [ ] 同一工作区分别从 CLI 和 ACP 提交任务。核对工具权限、实际文件差异和恢复后的会话，允许展示方式不同。
-- [ ] ACP 完成初始化、创建会话、流式输出、工具更新、拒绝审批和取消。只声明已实现能力，重试期间不提前结束，取消旧请求不会误伤新运行。
+- [x] [CLI 和 ACP 交接同一会话](conformance/cli-acp.test.mjs)。三个打包 JVM 进程顺序运行，ACP 批准一次编辑并拒绝写入，CLI 重新打开后保持只读。核对实际文件、回执和 JSONL 父链。
+- [x] ACP 完成初始化、创建会话、流式输出、工具更新、拒绝审批和取消。只声明已实现能力，重试期间不提前结束，取消旧请求不会误伤新运行。
 - [ ] 关闭两个 MCP 开关，在真实 JetBrains 客户端完成一次读取和授权编辑。另测拒绝写入后文件内容不变。
-- [ ] 两个工作区同时加载不同插件配置，验证工具不串用、卸载无残留、重载失败仍可使用旧版本。
-- [ ] Pi 原版对照、KMP 跨端测试、ACP 子进程测试与真实 IDE 验收分开报告。模拟模型结果单独标注。
+- [x] [两个工作区并发加载不同插件配置](host/src/commonTest/kotlin/cc/unitmesh/autodev/host/plugins/PluginWorkspaceIsolationTest.kt)，验证同名工具隔离、卸载无残留、重载失败仍可使用旧版本。
+- [x] Pi 原版对照、KMP 跨端测试、ACP 子进程测试与真实 IDE 验收分开报告。模拟模型结果单独标注。

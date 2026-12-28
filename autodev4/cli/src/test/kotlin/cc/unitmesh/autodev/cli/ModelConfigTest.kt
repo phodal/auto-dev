@@ -27,6 +27,32 @@ class ModelConfigTest {
         }
         assertNull(modelConfig(deepSeek + ("AUTODEV3_API" to "openai-responses")).options.string("apiKey"))
         assertFailsWith<IllegalArgumentException> { modelConfig(deepSeek - "DEEPSEEK_API_KEY") }
+        assertNull(configured.model.fields.string("contextWindow"))
+        assertNull(configured.limits.contextWindow)
+    }
+
+    @Test fun declaredContextWindowIsIsolatedAndNeverGuessed() {
+        val configured = modelConfig(deepSeek + ("AUTODEV3_CONTEXT_WINDOW" to "128000"))
+        assertEquals("128000", configured.model.fields.string("contextWindow"))
+        assertEquals(128000, configured.limits.contextWindow)
+        assertFalse("fixture-deepseek-token" in configured.model.fields.toString())
+        val file = Files.createTempFile("autodev-window", ".env")
+        try {
+            file.writeText(
+                "AUTODEV3_MODEL=local\nAUTODEV3_BASE_URL=http://localhost:1234/v1\n" +
+                    "AUTODEV3_CONTEXT_WINDOW=4096\nAUTODEV3_RESERVE_TOKENS=16\nAUTODEV3_KEEP_RECENT_TOKENS=8\n"
+            )
+            val isolated = modelConfig(deepSeek + ("AUTODEV3_CONTEXT_WINDOW" to "999999"), file)
+            assertEquals(4096, isolated.limits.contextWindow)
+            assertEquals(16, isolated.limits.reserveTokens)
+            assertEquals(8, isolated.limits.keepRecentTokens)
+            assertEquals("4096", isolated.model.fields.string("contextWindow"))
+            file.writeText("AUTODEV3_MODEL=local\nAUTODEV3_BASE_URL=http://localhost:1234/v1\nAUTODEV3_CONTEXT_WINDOW=0\n")
+            val failure = assertFailsWith<IllegalArgumentException> { modelConfig(emptyMap(), file) }
+            assertEquals(label("invalidCompaction"), failure.message)
+        } finally {
+            file.deleteIfExists()
+        }
     }
 
     @Test fun explicitConfigIsIsolatedAndParsingDoesNotExecuteShellOrEchoValues() {

@@ -33,21 +33,6 @@ export const nodePaths = new JsPaths({
     }
   },
   decompose: value => value.normalize("NFD"),
-  parseUrl(value) {
-    try {
-      const url = new URL(value);
-      return {
-        names: url.pathname.split("/").map(decodeURIComponent),
-        withNames(names) {
-          const variant = new URL(url);
-          variant.pathname = names.map(name => encodeURIComponent(name).replace(/%3A/gi, ":")).join("/");
-          return variant.href;
-        },
-      };
-    } catch {
-      return undefined;
-    }
-  },
 });
 
 export const canonicalizePath = value => nodePaths.canonicalizePath(value);

@@ -3,9 +3,11 @@ package cc.unitmesh.autodev.coding.nodefiles
 import cc.unitmesh.autodev.coding.tools.*
 import kotlin.js.json
 
-private suspend fun Workspace.readOriginal(file: Candidate, signal: dynamic): String {
+internal suspend fun Workspace.readOriginal(
+    file: Candidate, signal: dynamic, mutation: Boolean = true
+): String {
     checkAbort(signal)
-    val target = checked(file, mutation = true)
+    val target = checked(file, mutation = mutation)
     regular(target)
     val bytes = awaitNode(if (ops == null) fs.promises.readFile(target) else ops.readFile(target))
     checkAbort(signal)

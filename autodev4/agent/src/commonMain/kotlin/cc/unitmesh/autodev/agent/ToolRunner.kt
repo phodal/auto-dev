@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.agent
 
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.undefinedValue
 import cc.unitmesh.autodev.schema.validateToolArguments
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -42,11 +43,11 @@ private suspend fun prepare(
     val tool = tools.find { it.name == call.name }
         ?: return reject(hooks.missing(call) ?: "Tool ${call.name} not found")
     return try {
-        val raw = tool.prepareArguments(call.fields["arguments"] ?: JsonNull)
+        val raw = tool.prepareRaw(call.fields["arguments"] ?: undefinedValue())
         call.fields.string("argumentsError")?.takeIf { it.isNotEmpty() }?.let {
             return reject("Invalid arguments for tool \"${call.name}\": $it")
         }
-        val args = validateToolArguments(tool.name, tool.declaration.parameters, raw)
+        val args = validateToolArguments(tool.name, tool.declaration.parameters, raw, hooks.argumentDiagnostic)
         val input = ToolInput(context, assistant, call, args, signal)
         val decision = hooks.before(input)
         when {
@@ -103,13 +104,16 @@ private suspend fun execute(
         var accepting = true
         val started = TimeSource.Monotonic.markNow()
         val result = try {
-            ToolOutcome(call, tool.execute(call.id, input.arguments, input.signal) { partial ->
+            val send: ToolUpdate = { partial ->
                 lock.withLock {
                     if (!accepting || !isActive) return@withLock
                     // An inline throw belongs to execute(). A suspended delivery settles separately.
                     val delivery = async(start = CoroutineStart.UNDISPATCHED) { update(partial) }
                     if (delivery.isCompleted) delivery.await() else pending += delivery
                 }
+            }
+            ToolOutcome(call, hooks.aroundExecution(input) {
+                tool.execute(call.id, input.arguments, input.signal, send)
             })
         } catch (e: Exception) {
             failed(call, e.userMessage()).copy(refused = e is ToolExecutionRefused)
@@ -181,7 +185,7 @@ internal suspend fun executeBatch(
     }
     val messages = mutableListOf<Message>()
     suspend fun record(outcome: ToolOutcome) {
-        val message = outcome.message()
+        val message = config.prepareToolResult(outcome.message())
         emit(AgentEvent.MessageStart(message))
         val final = config.finalizeMessage(message)
         emit(AgentEvent.MessageEnd(final))

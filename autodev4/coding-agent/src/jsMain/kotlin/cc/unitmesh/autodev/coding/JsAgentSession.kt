@@ -51,9 +51,16 @@ class JsAgentSession(private val options: dynamic) {
     val agent: JsAgent = options.agent
     val sessionManager: JsSessionManager = options.sessionManager
     val settingsManager: dynamic = options.settingsManager
-    val modelRuntime: dynamic = options.modelRuntime
+    internal var extensionModels: JsModelRuntime? = null
+    private var registeredSelection: Pair<String, String>? = null
+    private var registeredModel: dynamic = null
+    internal val extensionTransport: dynamic = options.streamFn
+    internal val defaultStream: dynamic = options.defaultStreamFn
+    val modelRuntime: dynamic get() = options.modelRuntime ?: extensionModels ?: undefined
     val cwd: String = options.cwd as? String ?: sessionManager.getCwd()
     val model: dynamic get() = agent.state.model
+    internal val routing = JsSessionRouting(this)
+    val routedModel: dynamic get() = routing.routedModel
     val sessionId: String get() = sessionManager.getSessionId()
     val sessionFile: dynamic get() = sessionManager.getSessionFile()
     private val loader: dynamic = options.resourceLoader
@@ -78,6 +85,14 @@ class JsAgentSession(private val options: dynamic) {
     }
     private val resources = JsSessionResources(options)
     private var loaded: dynamic = if (loader?.getExtensions != null) loader.getExtensions() else null
+    internal val registrationErrors = (options.registrationErrors as? Array<dynamic>)?.toMutableList()
+        ?: mutableListOf<dynamic>()
+    val extensionsResult: dynamic get() {
+        if (loaded == null || registrationErrors.isEmpty()) return loaded ?: undefined
+        val errors = js("Array").from(loaded.errors ?: js("[]"))
+        for (entry in registrationErrors) errors.push(json("path" to entry.extensionPath, "error" to entry.error))
+        return js("Object").assign(json(), loaded, json("errors" to errors))
+    }
     private val tools = JsSessionTools(options, loaded)
     private val presentation: dynamic = options.promptPresentation
     var _extensionRunner: dynamic = options.extensionRunner
@@ -88,7 +103,13 @@ class JsAgentSession(private val options: dynamic) {
     private var emittingSettlement = false
     private val afterSettlement = ArrayDeque<suspend () -> Unit>()
     private var runIdle: CompletableDeferred<Unit>? = null
-    private var bindings: dynamic = undefined
+    private var reloading = false
+    private var reloadIdle: CompletableDeferred<Unit>? = null
+    // A failed reload retires the live runner before the replacement is installed.
+    private var extensionsRetired = false
+    private val extensionBindings: dynamic = json()
+    private var extensionsBound = false
+    private var unsubscribeExtensionError: dynamic = undefined
     private val preflights = JsPendingInputs()
     private var manualCompaction = false
     private var manualEnd: CompactionEvent.End? = null
@@ -101,19 +122,31 @@ class JsAgentSession(private val options: dynamic) {
     private val nextTurn = mutableListOf<Message>()
     private val deferredBash = ArrayDeque<Message>()
     private val bash: dynamic
-    private val session: AgentSession
+    internal val session: AgentSession
     private val selection: JsModelSelection
-    private val calls: JsSessionToolRunner
+    internal val calls: JsSessionToolRunner
     val extensionRunner: dynamic get() = _extensionRunner
     private val releaseAgent: () -> Unit
     private val releaseRetry: () -> Unit
     private val releaseCompaction: () -> Unit
+    private val provider = if (options.configureProvider == true) JsSessionProvider(this, options) else null
+    private val configuredStream: dynamic = if (provider == null) null else provider::stream
+
+    internal fun runtimeResolvesAuth(stream: dynamic, selected: dynamic): Boolean {
+        if (configuredStream == null || stream !== configuredStream || options.customStream == true) return false
+        if (options.modelRuntime != null) return options.modelRuntime.streamSimple != null && options.streamFn != null
+        return extensionModels?.getPhysicalModel(selected.provider, selected.id) != null
+    }
 
     init {
-        if (_extensionRunner == null && loaded != null) {
-            _extensionRunner = JsSessionExtensions(this, loaded).runner()
-        }
+        if (configuredStream != null) agent.options.streamFunction = configuredStream
+        // Tools may query extension settings while their initial loadout is prepared.
+        val extensions = if (_extensionRunner == null && loaded != null) {
+            JsSessionExtensions(this, loaded, options.localModels as? JsModelRuntime)
+        } else null
+        if (extensions != null) _extensionRunner = extensions.runner()
         if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
+        routing.bind()
         val config = agent.sessionConfig()
         calls = JsSessionToolRunner(this, tools, config) { event ->
             resolve(_emitExtensionEvent(event))
@@ -121,12 +154,16 @@ class JsAgentSession(private val options: dynamic) {
         }
         agent.state.tools = calls.bind(tools.refresh(initial = true))
         session = AgentSession(
-            sessionManager.current(), config.copy(hooks = calls.hooks(), prepareRequest = { context, model, level, signal ->
+            sessionManager.current(), config.copy(hooks = calls.hooks(), stream = ModelStream { request, emit ->
+                agent.sessionConfig().stream.stream(request, emit)
+            }, prepareRequest = { context, model, level, signal ->
                 agent.sessionConfig().prepareRequest(context, model, level, signal)
             }, transformContext = { messages, signal ->
                 hideToolDeclarations(config.transformContext(messages, signal), tools.hidden)
+            }, prepareToolResult = { message ->
+                calls.withNestedCalls(config.prepareToolResult(message))
             }, finalizeMessage = { original ->
-                val message = calls.withNestedCalls(config.finalizeMessage(original))
+                val message = config.finalizeMessage(original)
                 val raw = agent.values.event(AgentEvent.MessageEnd(message))
                 val replacement = resolve(_emitExtensionEvent(raw))
                 if (replacement?.role == null) message else {
@@ -140,18 +177,27 @@ class JsAgentSession(private val options: dynamic) {
             retryPolicy = if (settingsManager == null) null else retryPolicy(settingsManager.getRetrySettings()),
             compaction = compactionPolicy(),
             existingAgent = agent.core,
-            hooks = sessionHooks()
+            hooks = sessionHooks(),
+            lookupModel = { provider, id ->
+                val found = if (modelRuntime?.getModel != null) modelRuntime.getModel(provider, id) else null
+                if (found == null) null else agent.values.model(found)
+            },
+            projectBranch = { cc.unitmesh.autodev.coding.compaction.readProjection(sessionManager.buildSessionProjection()) }
         )
-        selection = JsModelSelection(options, session) { event ->
+        selection = JsModelSelection(options, session, { extensionModels }, ::levelChanged) { event ->
+            rememberRegistration()
             livePrompt = undefined
             resolve(_emitExtensionEvent(event))
         }
+        extensions?.bindProviders()
+        rememberRegistration()
         bash = if (options.createSessionBash == null || tools.definition("bash") == null) null else options.createSessionBash(
             cwd, { event: dynamic -> startPromise { emit(event) } }, ::recordBashResult
         )
         agent.state.messages = agent.values.exports(session.state.messages)
         releaseAgent = session.subscribe { event, _ ->
             val raw = agent.values.event(event)
+            if (event is AgentEvent.MessageEnd) routing.remember(event.message)
             if (event is AgentEvent.MessageStart && queuedCount != pendingMessageCount) queueChanged()
             if (event !is AgentEvent.MessageEnd && (event !is AgentEvent.TurnEnd || _extensionRunner?.emitBoundary == null)) {
                 resolve(_emitExtensionEvent(raw))
@@ -163,11 +209,17 @@ class JsAgentSession(private val options: dynamic) {
             emit(raw)
         }
         releaseRetry = session.subscribeRetry { event ->
+            routing.onRetry(event)
             val raw = retryEvent(event)
+            if (event is RetryEvent.Finished) agent.state.messages = agent.values.exports(session.state.messages)
             if (raw != null) emit(raw)
+            // The start event observes the failed attempt. The wait observes the edited branch.
+            if (event is RetryEvent.Scheduled) agent.state.messages = agent.values.exports(session.state.messages)
         }
         releaseCompaction = session.subscribeCompaction {
+            routing.onCompaction(it)
             compacting = it is CompactionEvent.Start
+            agent.state.messages = agent.values.exports(session.state.messages)
             if (it is CompactionEvent.End) compactionFinished(it)
             if (it is CompactionEvent.End && it.reason == CompactionReason.MANUAL) manualEnd = it
             else emit(compactionEvent(it))
@@ -182,7 +234,7 @@ class JsAgentSession(private val options: dynamic) {
             if (tool.promptGuidelines != null) guidelines[tool.name] = tool.promptGuidelines
         }
         return json(
-            "cwd" to cwd, "model" to model, "selectedTools" to getActiveToolNames(),
+            "cwd" to cwd, "model" to promptModel(model), "selectedTools" to getActiveToolNames(),
             "toolSnippets" to snippets, "toolGuidelines" to guidelines, "sections" to js("Object.create(null)"),
             "hiddenTools" to tools.hidden.toTypedArray(), "promptGuidelines" to js("[]"),
             "customPrompt" to loader?.getSystemPrompt(),
@@ -196,6 +248,9 @@ class JsAgentSession(private val options: dynamic) {
         if (runner != null) {
             if (event.type == "message_end" && runner.emitMessageEnd != null) return@startPromise resolve(runner.emitMessageEnd(event))
             else if (runner.emit != null) resolve(runner.emit(event))
+            if (event.type == "session_start" && runner.reportUnhandledMcpServers != null) {
+                runner.reportUnhandledMcpServers()
+            }
         }
         undefined
     }
@@ -207,10 +262,14 @@ class JsAgentSession(private val options: dynamic) {
     val messages: dynamic get() = agent.state.messages
     val systemPrompt get() = renderPrompt(getSystemPromptOptions())
     val thinkingLevel get() = agent.state.thinkingLevel
+    val cacheWarmingStatus: dynamic get() = provider?.cacheStatus ?: undefined
     fun getSystemPromptOptions(): dynamic {
-        if (promptOptions != null) return promptOptions
-        if (livePrompt == null) livePrompt = baseOptions()
-        return livePrompt
+        val options: dynamic = if (promptOptions != null) promptOptions else {
+            if (livePrompt == null) livePrompt = baseOptions()
+            livePrompt
+        }
+        options.model = promptModel(model)
+        return options
     }
     internal fun renderPrompt(input: dynamic) = jsBuildSystemPrompt(input, presentation)
     fun getActiveToolNames(): Array<String> = tools.active.toTypedArray()
@@ -219,14 +278,31 @@ class JsAgentSession(private val options: dynamic) {
     fun getToolDefinition(name: String): dynamic = tools.definition(name)
     val sessionName: dynamic get() = sessionManager.getSessionName()
     fun setSessionName(name: String) {
-        check(!disposed) { "Session has been disposed" }
+        checkSessionOpen()
         sessionManager.appendSessionInfo(name)
         val event = json("type" to "session_info_changed", "name" to sessionName)
-        startPromise { emit(event); resolve(_emitExtensionEvent(event)) }
+        notifyChange(event)
+    }
+
+    // Synchronous setters can outlive their runner. A retired generation must neither
+    // reject an unobserved promise nor deliver its notifications to a replacement.
+    private fun notifyChange(event: dynamic, extensionEvent: dynamic = event) {
+        val runner = _extensionRunner
+        fun current() = !disposed && !extensionsRetired && _extensionRunner === runner
+        startPromise {
+            try {
+                emit(event)
+                if (current() && runner != null) resolve(_emitExtensionEvent(extensionEvent))
+            } catch (failure: dynamic) {
+                if (current()) reportExtensionError(extensionErrorMessage(failure))
+            }
+        }
     }
 
     private fun install(update: () -> Array<dynamic>) {
-        check(!disposed && (!session.isBusy || isStreaming)) { "Cannot change tools during session maintenance" }
+        check(!disposed && (!session.isBusy || isStreaming)) {
+            "Cannot change tools during session maintenance"
+        }
         val selected = calls.bind(update())
         val definitions = agent.values.tools(selected)
         if (isStreaming) session.updateRunTools(definitions) else session.setTools(definitions)
@@ -241,12 +317,66 @@ class JsAgentSession(private val options: dynamic) {
     fun setActiveToolsByName(names: Array<String>) = install { tools.select(names.toList()) }
     internal fun refreshTools() = install { tools.refresh(initial = false) }
 
+    private fun rememberRegistration() {
+        val active = model
+        if (active == null || modelRuntime?.getModel == null) {
+            registeredSelection = null
+            registeredModel = null
+            return
+        }
+        registeredModel = modelRuntime.getModel(active.provider, active.id)
+        registeredSelection = if (registeredModel != null) Pair(active.provider as String, active.id as String) else null
+    }
+
+    // An explicit host model can coexist with a partial or empty extension catalog.
+    // Only a previously registered selection can be retired by a catalog change.
+    internal fun refreshRegisteredModel(checkOnly: Boolean = false) {
+        val active = model ?: return
+        val key = Pair(active.provider as String, active.id as String)
+        val runtime = modelRuntime
+        val refreshed = if (runtime?.getModel == null) null else runtime.getModel(active.provider, active.id)
+        if (refreshed != null) {
+            // External registries can allocate a new copy on every lookup. Preserve the live host object.
+            if (checkOnly && (runtime !is JsModelRuntime || registeredModel === refreshed)) return
+            registeredModel = refreshed
+            registeredSelection = key
+            if (refreshed === active) return
+            session.refreshModel(agent.values.model(refreshed))
+            agent.state.model = refreshed
+            livePrompt = undefined
+            return
+        }
+        if (registeredSelection != key) return
+        val snapshot: Array<dynamic>? = when {
+            runtime?.getAvailableSnapshot != null -> runtime.getAvailableSnapshot()
+            runtime?.getModels != null -> runtime.getModels()
+            else -> null
+        }
+        val next = snapshot?.firstOrNull()
+        if (next != null) {
+            session.setModel(agent.values.model(next))
+            agent.state.model = next
+        } else agent.state.model = undefined
+        rememberRegistration()
+        livePrompt = undefined
+    }
+
     fun setModel(next: dynamic, options: dynamic = undefined): Promise<dynamic> = startPromise {
+        checkSessionOpen()
         selection.setModel(next, options)
         undefined
     }
 
-    fun cycleModel(direction: String = "forward"): Promise<dynamic> = startPromise { selection.cycleModel(direction) }
+    fun cycleModel(direction: String = "forward"): Promise<dynamic> = startPromise {
+        checkSessionOpen()
+        selection.cycleModel(direction)
+    }
+    private fun levelChanged(previous: String, level: String) {
+        notifyChange(
+            json("type" to "thinking_level_changed", "level" to level),
+            json("type" to "thinking_level_select", "level" to level, "previousLevel" to previous),
+        )
+    }
     fun setScopedModels(models: dynamic) = selection.setScopedModels(models)
     val scopedModels: Array<dynamic> get() = selection.scopedModels
     fun getAvailableThinkingLevels(): Array<String> = selection.getAvailableThinkingLevels()
@@ -257,52 +387,145 @@ class JsAgentSession(private val options: dynamic) {
     fun setFollowUpMode(mode: String) { agent.followUpMode = mode }
     fun abortRetry() { if (isRetrying) session.abort() }
     fun bindExtensions(bindings: dynamic = undefined): Promise<dynamic> = startPromise {
-        check(!disposed) { "Session has been disposed" }
-        this@JsAgentSession.bindings = bindings
-        applyBindings(bindings)
+        checkSessionOpen()
+        if (bindings != null) for (key in listOf("commandContextActions", "uiContext", "mode", "onError")) {
+            if (bindings[key] !== undefined) extensionBindings[key] = bindings[key]
+        }
+        extensionsBound = true
+        applyBindings()
         resolve(_emitExtensionEvent(options.sessionStartEvent ?: json("type" to "session_start", "reason" to "startup")))
         undefined
     }
-    private fun applyBindings(bindings: dynamic) {
-        if (bindings?.commandContextActions != null && _extensionRunner?.setCommandActions != null) {
-            _extensionRunner.setCommandActions(bindings.commandContextActions)
+
+    private fun releaseExtensionErrorListener() {
+        if (jsTypeOf(unsubscribeExtensionError) == "function") unsubscribeExtensionError()
+        unsubscribeExtensionError = undefined
+    }
+
+    private fun applyBindings() {
+        if (extensionBindings.commandContextActions != null && _extensionRunner?.setCommandActions != null) {
+            _extensionRunner.setCommandActions(extensionBindings.commandContextActions)
         }
-        if (bindings?.onError != null && _extensionRunner?.onError != null) _extensionRunner.onError(bindings.onError)
-        if (bindings?.uiContext != null && _extensionRunner?.setUIContext != null) {
-            _extensionRunner.setUIContext(bindings.uiContext)
+        if (_extensionRunner?.setUIContext != null) {
+            _extensionRunner.setUIContext(extensionBindings.uiContext, extensionBindings.mode)
+        }
+        releaseExtensionErrorListener()
+        if (extensionBindings.onError != null && _extensionRunner?.onError != null) {
+            unsubscribeExtensionError = _extensionRunner.onError(extensionBindings.onError)
         }
     }
-    fun reload(): Promise<dynamic> = startPromise {
+
+    private fun checkSessionOpen() {
+        check(!disposed) { "Session has been disposed" }
+        check(!reloading) { "Wait for the current reload to finish before using the session." }
+    }
+
+    private fun pendingExtensions(): dynamic = try {
+        if (loader?.getExtensions != null) loader.getExtensions() else null
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun releaseFreshRuntime(fresh: dynamic, previousRuntime: dynamic) {
+        if (options.extensionRunner != null) return
+        val runtime = fresh?.runtime
+        if (runtime !== previousRuntime && runtime?.invalidate != null) {
+            runtime.invalidate()
+        }
+    }
+
+    fun reload(reloadOptions: dynamic = undefined): Promise<dynamic> = startPromise {
         check(!disposed) { "Session has been disposed" }
         check(!isCompacting) { "Wait for compaction to finish before reloading." }
+        check(!reloading) { "Wait for the current reload to finish before reloading." }
         check(isIdle) { "Wait for the current response to finish before reloading." }
-        resolve(_emitExtensionEvent(json("type" to "session_shutdown", "reason" to "reload")))
-        if (settingsManager?.reload != null) resolve(settingsManager.reload())
-        if (loader?.reload != null) resolve(loader.reload())
-        val fresh = if (loader?.getExtensions != null) loader.getExtensions() else null
-        if (options.extensionRunner == null) {
-            if (loaded?.runtime !== fresh?.runtime && _extensionRunner?.invalidate != null) _extensionRunner.invalidate()
-            else if (_extensionRunner?.detach != null) _extensionRunner.detach()
-            loaded = fresh
-            tools.replaceExtensions(fresh)
-            _extensionRunner = if (fresh == null) undefined else JsSessionExtensions(this@JsAgentSession, fresh).runner()
-            if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
-            applyBindings(bindings)
+        // Claim exclusive reload before the first suspension so a second caller cannot pass isIdle.
+        val completion = CompletableDeferred<Unit>()
+        reloading = true
+        reloadIdle = completion
+        var installed = false
+        var releasedPending = false
+        var fresh: dynamic = null
+        val previousLoaded = loaded
+        val previousRunner = _extensionRunner
+        val previousRuntime = previousLoaded?.runtime
+        val previousErrors = registrationErrors.toList()
+        val previousDefaults = tools.defaults()
+        try {
+            // A previous failed reload already shut down and retired this generation.
+            if (!extensionsRetired) {
+                resolve(_emitExtensionEvent(json("type" to "session_shutdown", "reason" to "reload")))
+                if (options.extensionRunner == null) {
+                    releaseExtensionErrorListener()
+                    extensionsRetired = true
+                    if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+                }
+            }
+            if (settingsManager?.reload != null) resolve(settingsManager.reload())
+            if (loader?.reload != null) resolve(loader.reload())
+            fresh = if (loader?.getExtensions != null) loader.getExtensions() else null
+            if (disposed) {
+                releaseFreshRuntime(fresh, previousRuntime)
+                releasedPending = true
+                error("Session has been disposed")
+            }
+            if (options.extensionRunner == null) {
+                loaded = fresh
+                registrationErrors.clear()
+                tools.replaceExtensions(fresh)
+                val extensions = if (fresh == null) null else JsSessionExtensions(this@JsAgentSession, fresh)
+                _extensionRunner = extensions?.runner() ?: undefined
+                if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
+                applyBindings()
+                extensions?.bindProviders()
+                refreshRegisteredModel()
+            }
+            installed = true
+            extensionsRetired = false
+            install { tools.reload(previousDefaults) }
+            val event = json("type" to "session_start", "reason" to "reload")
+            if (extensionsBound) {
+                if (reloadOptions?.beforeSessionStart != null) resolve(reloadOptions.beforeSessionStart())
+                check(!disposed) { "Session has been disposed" }
+                resolve(_emitExtensionEvent(event))
+            }
+            undefined
+        } finally {
+            // Failure or dispose must drop a loaded runtime without reviving the retired one.
+            if (!installed) {
+                if (!releasedPending) {
+                    if (fresh == null) fresh = pendingExtensions()
+                    releaseFreshRuntime(fresh, previousRuntime)
+                }
+                if (options.extensionRunner == null && (loaded !== previousLoaded || _extensionRunner !== previousRunner)) {
+                    try {
+                        if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+                    } catch (_: dynamic) {
+                    }
+                    loaded = previousLoaded
+                    registrationErrors.clear()
+                    registrationErrors.addAll(previousErrors)
+                    tools.replaceExtensions(previousLoaded)
+                    _extensionRunner = previousRunner
+                    if (options.extensionRunnerRef != null) options.extensionRunnerRef.current = _extensionRunner
+                }
+            }
+            reloading = false
+            if (reloadIdle === completion) reloadIdle = null
+            completion.complete(Unit)
         }
-        refreshTools()
-        resolve(_emitExtensionEvent(json("type" to "session_start", "reason" to "reload")))
-        undefined
     }
     fun getSteeringMessages() = session.steeringMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
     fun getFollowUpMessages() = session.followUpMessages().filter { it.role == "user" }.map { it.text }.toTypedArray()
-    fun getContextUsage(): dynamic = jsGetContextUsage(sessionManager, model?.contextWindow as? Int)
-    fun getSessionStats(): dynamic = jsGetSessionStats(sessionManager, model?.contextWindow as? Int)
+    fun getContextUsage(): dynamic = jsGetContextUsage(sessionManager, routing.limitsWindow)
+    fun getSessionStats(): dynamic = jsGetSessionStats(sessionManager, routing.limitsWindow)
     fun getLastAssistantText(): dynamic = session.getLastAssistantText() ?: undefined
     val isCompacting get() = navigation != null || manualCompaction || compacting
-    val isIdle get() = !isCompacting && !session.isBusy && !preparing && !preflights.busy
+    val isIdle get() = !isCompacting && !reloading && !session.isBusy && !preparing && !preflights.busy
     fun waitForIdle(): Promise<dynamic> = startPromise {
         preflights.await()
         if (!emittingSettlement) runIdle?.await()
+        reloadIdle?.await()
         session.waitForIdle()
         undefined
     }
@@ -317,7 +540,10 @@ class JsAgentSession(private val options: dynamic) {
         navigation = owner
         return startPromise {
             try {
-                navigate(session, targetId, params) { navigation = null }
+                navigate(session, targetId, params) {
+                    navigation = null
+                    install { tools.restoreBranch() }
+                }
             } finally {
                 if (navigation === owner) navigation = null
             }
@@ -326,18 +552,22 @@ class JsAgentSession(private val options: dynamic) {
     private fun rejectBusy(message: String): Promise<dynamic> = Promise.reject(js("new Error(message)"))
     fun abortBranchSummary() { if (navigation != null) { session.abort(); agent.abort() } }
 
+    internal fun compactionSettings(): dynamic =
+        if (settingsManager?.getCompactionSettings == null) options.compaction
+        else settingsManager.getCompactionSettings(model)
+
     private fun compactionPolicy(manual: Boolean = false): CompactionPolicy? {
-        val config = if (settingsManager?.getCompactionSettings == null) options.compaction
-                     else settingsManager.getCompactionSettings(model)
+        val config = compactionSettings()
         if (!manual && config == null) return null
         return CompactionPolicy(
-            summaryStream(options.defaultStreamFn), settings(config), model?.contextWindow as? Int
+            summaryStream(options.defaultStreamFn), settings(config), routing.limitsWindow
         ) { preparation, reason, _, instructions, retry -> beforeCompact(preparation, reason, instructions, retry) }
     }
 
     fun compact(instructions: String? = null): Promise<dynamic> = startPromise {
         if (preparing || isStreaming) resolve(abort())
         check(isIdle) { "Cannot compact while the session is busy." }
+        refreshRegisteredModel(checkOnly = true)
         check(model != null) { "No model selected." }
         manualCompaction = true
         try {
@@ -402,7 +632,7 @@ class JsAgentSession(private val options: dynamic) {
     private suspend fun accept(
         text: String, images: dynamic, source: String, delivery: String?, expand: Boolean = true
     ): Message? {
-        check(!disposed) { "Session has been disposed" }
+        checkSessionOpen()
         val result = if (_extensionRunner?.emitInput == null) null else
             resolve(_extensionRunner.emitInput(text, images, source, delivery ?: undefined))
         if (result?.action == "handled") return null
@@ -429,10 +659,12 @@ class JsAgentSession(private val options: dynamic) {
     }
 
     fun steer(text: String, images: dynamic = undefined, options: dynamic = undefined): Promise<String> = startPromise {
+        checkSessionOpen()
         enqueue(text, images, options?.source as? String ?: "interactive", "steer")
     }
 
     fun followUp(text: String, images: dynamic = undefined, options: dynamic = undefined): Promise<String> = startPromise {
+        checkSessionOpen()
         enqueue(text, images, options?.source as? String ?: "interactive", "followUp")
     }
 
@@ -442,7 +674,7 @@ class JsAgentSession(private val options: dynamic) {
     ))
 
     fun sendCustomMessage(extra: dynamic, options: dynamic = undefined): Promise<dynamic> = startPromise {
-        check(!disposed) { "Session has been disposed" }
+        checkSessionOpen()
         val message = custom(extra)
         when {
             emittingSettlement -> afterSettlement.add { resolve(sendCustomMessage(extra, options)) }
@@ -455,6 +687,9 @@ class JsAgentSession(private val options: dynamic) {
             else -> {
                 session.appendCustomMessage(message)
                 agent.state.messages = agent.values.exports(session.state.messages)
+                val appended = agent.values.export(message)
+                emit(json("type" to "message_start", "message" to appended))
+                emit(json("type" to "message_end", "message" to appended))
             }
         }
         undefined
@@ -464,12 +699,13 @@ class JsAgentSession(private val options: dynamic) {
     val hasPendingBashMessages get() = deferredBash.isNotEmpty()
     fun abortBash() { if (bash != null) bash.abortBash() }
     fun executeBash(command: String, onChunk: dynamic = undefined, options: dynamic = undefined): Promise<dynamic> {
-        check(!disposed && bash != null) { "This session has no trusted Bash host" }
+        checkSessionOpen()
+        check(bash != null) { "This session has no trusted Bash host" }
         return bash.executeBash(command, onChunk, options)
     }
 
     fun recordBashResult(command: String, result: dynamic, options: dynamic = undefined) {
-        check(!disposed) { "Session has been disposed" }
+        checkSessionOpen()
         deferredBash.add(agent.values.message(json(
             "role" to "bashExecution", "command" to command, "timestamp" to nowMs().toDouble(),
             "output" to result.output, "exitCode" to result.exitCode, "cancelled" to result.cancelled,
@@ -511,6 +747,7 @@ class JsAgentSession(private val options: dynamic) {
         }
         preparing = false
         promptOptions = undefined
+        provider?.onAgentSettled()
         val event = json("type" to "agent_settled", "aborted" to abortRequested)
         emittingSettlement = true
         try {
@@ -536,14 +773,20 @@ class JsAgentSession(private val options: dynamic) {
         val source = params?.source as? String ?: "interactive"
         val images = params?.images
         val preflight = params?.preflightResult
-        check(!disposed) { "Session has been disposed" }
+        checkSessionOpen()
+        refreshRegisteredModel(checkOnly = true)
         val action = if (params?.expandPromptTemplates != false) command(text) else null
         if (action != null) {
+            val runner = _extensionRunner
+            val context = if (runner.createCommandContext != null) runner.createCommandContext() else runner.createContext()
             try {
-                resolve(action.handler(text.substringAfter(' ', "").trim(), _extensionRunner.createContext()))
+                resolve(action.handler(text.substringAfter(' ', ""), context))
             } catch (failure: dynamic) {
-                if (_extensionRunner.emitError == null) throw failure
-                _extensionRunner.emitError(json("event" to "command", "error" to failure.message))
+                if (runner.emitError == null) throw failure
+                runner.emitError(json(
+                    "extensionPath" to "command:${text.drop(1).substringBefore(' ')}",
+                    "event" to "command", "error" to extensionErrorMessage(failure)
+                ))
             }
             if (preflight != null) preflight("handled")
             return@startPromise "handled"
@@ -573,7 +816,7 @@ class JsAgentSession(private val options: dynamic) {
 
     private fun imageOptions(): dynamic = json(
         "autoResizeImages" to (if (settingsManager?.getImageAutoResize == null) true else settingsManager.getImageAutoResize()),
-        "resizeOptions" to (model?.inputLimits?.images?.resize ?: undefined)
+        "resizeOptions" to (routing.limitsModel?.inputLimits?.images?.resize ?: undefined)
     )
 
     private suspend fun normalizeImages(message: Message): Message {
@@ -610,6 +853,7 @@ class JsAgentSession(private val options: dynamic) {
         runIdle = completion
         preparing = true
         abortRequested = false
+        routing.beginRun()
         try {
             val inputs = preflights.prepare { prepareRun(input, trigger) }
             if (inputs == null) {
@@ -640,9 +884,11 @@ class JsAgentSession(private val options: dynamic) {
         if (response?.systemPromptOptions != null) promptOptions = response.systemPromptOptions
         val requested = toolNames(promptOptions.selectedTools)
         if (requested != null && requested != previous) setActiveToolsByName(requested.toTypedArray())
+        else install { tools.prepare() }
+        tools.clearPending()
         promptOptions.selectedTools = getActiveToolNames()
         promptOptions.hiddenTools = tools.hidden.toTypedArray()
-        promptOptions.model = model
+        promptOptions.model = promptModel(model)
         val added = response?.messages
         return listOf(normalizeImages(input)) + nextTurn + List(added?.length as? Int ?: 0) { custom(added[it]) }
     }
@@ -661,6 +907,12 @@ class JsAgentSession(private val options: dynamic) {
     fun dispose() {
         if (disposed) return
         disposed = true
+        extensionsRetired = true
+        releaseExtensionErrorListener()
+        if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
+        // An in-flight reload observes disposed and releases any pending runtime in its own finally.
+        provider?.close()
+        routing.close()
         preflights.cancel()
         afterSettlement.clear()
         abortBash()
@@ -673,6 +925,5 @@ class JsAgentSession(private val options: dynamic) {
         if (options.extensionRunnerRef?.current === _extensionRunner && options.extensionRunnerRef != null) {
             options.extensionRunnerRef.current = undefined
         }
-        if (_extensionRunner?.invalidate != null) _extensionRunner.invalidate()
     }
 }

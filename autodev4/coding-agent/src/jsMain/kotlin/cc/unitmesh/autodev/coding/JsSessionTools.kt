@@ -1,7 +1,9 @@
 package cc.unitmesh.autodev.coding
 
+import cc.unitmesh.autodev.coding.session.JsSessionManager
 import cc.unitmesh.autodev.coding.tools.*
 import kotlin.js.json
+import kotlinx.serialization.json.JsonObject
 
 internal fun toolNames(value: dynamic): List<String>? =
     if (value == null) null else value.unsafeCast<Array<String>>().toList()
@@ -13,22 +15,38 @@ private fun sourceInfo(source: String, path: String) = json(
 /** Keep executable JS objects on the host side. Selection and projection are shared with native callers. */
 internal class JsSessionTools(private val options: dynamic, private val loaded: dynamic) {
     private data class Entry(val access: ToolAccess, val definition: dynamic, val source: dynamic)
-    private val policy = ToolSelection(toolNames(options.allowedToolNames), toolNames(options.excludedToolNames).orEmpty())
+    private val selection = options.toolSelection as? JsTrustedToolSelection
+    private val plan = selection?.plan ?: ToolSelectionPlan(
+        allowedToolNames = toolNames(options.allowedToolNames),
+        excluded = toolNames(options.excludedToolNames).orEmpty(),
+        initial = toolNames(options.initialActiveToolNames),
+        usesDefaults = options.usesDefaultTools == true,
+        defaultModifiers = toolNames(options.defaultToolModifiers).orEmpty(),
+    )
     private val catalog = linkedMapOf<String, Entry>()
     private val base: Array<dynamic> = when {
         options.baseToolsOverride != null -> js("Object").values(options.baseToolsOverride)
         options.hostTools != null -> options.hostTools
         else -> options.agent.state.tools
     }
+    private val baseNames = base.map { it.name as String }.toSet()
     private var extensions: Array<dynamic> = loaded?.extensions ?: js("[]")
-    fun replaceExtensions(next: dynamic) { extensions = next?.extensions ?: js("[]") }
+    fun replaceExtensions(next: dynamic) {
+        extensions = next?.extensions ?: js("[]")
+    }
     private val custom: Array<dynamic> = options.customTools ?: js("[]")
     private val tools get() = catalog.values.map { it.access }
     var active: List<String> = emptyList()
         private set
     var hidden: Set<String> = emptySet()
         private set
-    val callable get() = policy.callable(tools, active)
+    val callable get() = tools.filter { tool ->
+        when (tool.exposure) {
+            Exposure.DIRECT -> tool.name in active
+            Exposure.DEFERRED, Exposure.CODEMODE -> true
+            Exposure.MODEL_ONLY, Exposure.HIDDEN -> false
+        }
+    }.map { it.name }
 
     fun definition(name: String): dynamic = catalog[name]?.definition ?: undefined
     fun info(): Array<dynamic> = catalog.values.map { (access, tool, source) ->
@@ -39,13 +57,35 @@ internal class JsSessionTools(private val options: dynamic, private val loaded: 
         item
     }.toTypedArray()
 
-    fun refresh(initial: Boolean): Array<dynamic> {
-        val previous = catalog.keys.toSet()
+    private fun branch(): List<JsonObject> =
+        (options.sessionManager as? JsSessionManager)?.current()?.getBranch().orEmpty()
+
+    private fun extensionTools() = tools.filter { it.name !in baseNames }
+
+    fun restoreBranch(): Array<dynamic> = apply(
+        plan.restore(branch(), extensionTools(), navigating = true) ?: active, userChange = false
+    )
+
+    fun defaults() = selection?.defaults()
+
+    fun reload(before: List<String>?): Array<dynamic> =
+        refresh(initial = false, reloaded = plan.reload(active, before, defaults()))
+
+    fun prepare(): Array<dynamic> = apply(active, userChange = false)
+
+    /** Call after prepareRun and before the model request so late MCP registration cannot revive restored tools. */
+    fun clearPending() {
+        plan.clearPending()
+    }
+
+    fun refresh(initial: Boolean, reloaded: List<String>? = null): Array<dynamic> {
+        val previous = if (reloaded != null) emptySet() else
+            tools.filter { it.activateOnRegistration }.map { it.name }.toSet()
         catalog.clear()
         val additions = mutableListOf<String>()
         fun register(tool: dynamic, source: dynamic, auto: Boolean) {
             val name = tool.name as String
-            if (!policy.allows(name)) return
+            if (!plan.registers(name)) return
             val access = ToolAccess(name, Exposure.parse(tool.exposure as? String), tool.defaultActive != false)
             catalog[name] = Entry(access, tool, source)
             if (auto && name !in previous && access.activateOnRegistration) additions.add(name)
@@ -59,15 +99,10 @@ internal class JsSessionTools(private val options: dynamic, private val loaded: 
         }
         for (tool in custom) register(tool, sourceInfo("sdk", "<sdk:${tool.name}>"), true)
         val requested = if (initial) toolNames(options.initialActiveToolNames)
-            ?: toolNames(options.allowedToolNames)?.let { names ->
-                if (names.none { '*' in it }) names else catalog.keys.toList()
-            }
-            ?: toolNames(options.defaultToolNames) ?: base.map { it.name as String } else active
-        val activeNames = if (requested.none { '*' in it }) requested else {
-            val patterns = ToolSelection(requested)
-            catalog.keys.filter { patterns.allows(it) }
-        }
-        return select(activeNames + additions)
+            ?: toolNames(options.allowedToolNames) ?: toolNames(options.defaultToolNames)
+            ?: base.map { it.name as String } else reloaded ?: active
+        val restored = if (initial) plan.restore(branch(), extensionTools()) else null
+        return apply(restored ?: plan.refresh(requested, tools, additions), userChange = false)
     }
 
     private fun loadout(declared: Array<dynamic>) = json(
@@ -93,8 +128,10 @@ internal class JsSessionTools(private val options: dynamic, private val loaded: 
         return null
     }
 
-    fun select(requested: List<String>): Array<dynamic> {
-        active = policy.select(tools, active, requested)
+    fun select(requested: List<String>): Array<dynamic> = apply(requested, userChange = true)
+
+    private fun apply(requested: List<String>, userChange: Boolean): Array<dynamic> {
+        active = plan.select(tools, active, requested, userChange)
         val declared = active.map { definition(it) }.toTypedArray()
         val loadout = loadout(declared)
         val overrides = js("Object.create(null)")

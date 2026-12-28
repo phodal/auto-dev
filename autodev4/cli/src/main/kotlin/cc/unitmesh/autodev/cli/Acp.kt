@@ -45,6 +45,7 @@ private class AcpSession(
     private val updates: AcpUpdates,
     private val release: (AcpSession) -> Unit
 ) : AgentSession {
+    val host get() = local.runtime
     override val sessionId = SessionId(local.sessionId)
     private val lifecycle = Mutex()
     private var closed = false
@@ -109,8 +110,9 @@ private class AcpSession(
 }
 
 private class AcpHost(
-    private val cli: Arguments, private val model: Model, private val options: JsonObject
-) : AgentSupport {
+    private val cli: Arguments, private val model: Model, private val options: JsonObject,
+    private val limits: CompactionLimits,
+) : AgentSupport, CliShutdownTarget {
     private val root = cli.root.toRealPath()
     private val initialized = AtomicBoolean(false)
     private val sessions = ConcurrentHashMap<SessionId, AcpSession>()
@@ -122,7 +124,7 @@ private class AcpHost(
                 loadSession = true,
                 sessionCapabilities = SessionCapabilities(close = SessionCloseCapabilities())
             ),
-            implementation = Implementation("autodev3", "3.0.0-SNAPSHOT", "AutoDev 3")
+            implementation = Implementation("autodev3", label("version"), "AutoDev 4")
         )
     }
 
@@ -141,7 +143,7 @@ private class AcpHost(
         if (sessions.containsKey(id)) acpFail(label("acpBusy"))
         val updates = AcpUpdates()
         val local = try {
-            cli.openAgent(root, id.value, model, options, authorizer = updates, create = create)
+            cli.openAgent(root, id.value, model, options, authorizer = updates, create = create, limits = limits)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -158,32 +160,41 @@ private class AcpHost(
     suspend fun shutdown() {
         for (session in sessions.values.toList()) session.shutdown()
     }
+
+    override fun liveHosts() = sessions.values.map { it.host }
+
+    override fun closeForShutdown() {
+        runBlocking { shutdown() }
+    }
 }
 
 internal suspend fun serveAcp(
-    args: Arguments, model: Model, options: JsonObject, input: InputStream, out: PrintStream
+    args: Arguments, model: Model, options: JsonObject, limits: CompactionLimits,
+    input: InputStream, out: PrintStream, shutdown: CliShutdown,
 ) = supervisorScope {
-    val host = AcpHost(args, model, options)
-    val transport = StdioTransport(
-        this, Dispatchers.IO,
-        input = flow {
-            val source = input.bufferedReader(Charsets.UTF_8)
-            while (true) emit(source.readLine() ?: break)
-        },
-        output = { frame ->
-            out.write((frame + "\n").encodeToByteArray())
-            out.flush()
-            check(!out.checkError()) { "ACP output closed" }
+    val host = AcpHost(args, model, options, limits)
+    shutdown.hold(host).use {
+        val transport = StdioTransport(
+            this, Dispatchers.IO,
+            input = flow {
+                val source = input.bufferedReader(Charsets.UTF_8)
+                while (true) emit(source.readLine() ?: break)
+            },
+            output = { frame ->
+                out.write((frame + "\n").encodeToByteArray())
+                out.flush()
+                check(!out.checkError()) { "ACP output closed" }
+            }
+        )
+        val protocol = Protocol(this, transport)
+        Agent(protocol, host)
+        try {
+            protocol.start()
+            transport.state.first { it == Transport.State.CLOSED }
+        } finally {
+            protocol.close()
+            coroutineContext.cancelChildren()
+            withContext(NonCancellable) { host.shutdown() }
         }
-    )
-    val protocol = Protocol(this, transport)
-    Agent(protocol, host)
-    try {
-        protocol.start()
-        transport.state.first { it == Transport.State.CLOSED }
-    } finally {
-        protocol.close()
-        coroutineContext.cancelChildren()
-        withContext(NonCancellable) { host.shutdown() }
     }
 }

@@ -6,6 +6,8 @@ import cc.unitmesh.autodev.ai.projection.isRecoverableLength
 import cc.unitmesh.autodev.coding.compaction.*
 import cc.unitmesh.autodev.coding.session.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.JsonObject
@@ -62,20 +64,34 @@ internal class SessionCompaction(
         if (reason != CompactionReason.MANUAL && !config.settings.enabled) return null
         emit(CompactionEvent.Start(reason))
         val result = try {
-            manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
+            val compacted = manager.compactSession(config.summarizer, config.settings, signal = signal, customInstructions = instructions) {
                 config.beforeCompact(it, reason, signal, instructions, retry)
-            }?.also { refresh() }
+            }
+            // Pi manual compact throws when prepareCompaction returns nothing. Auto stays silent.
+            if (compacted == null && reason == CompactionReason.MANUAL) {
+                error(
+                    if (manager.getBranch().lastOrNull()?.type == "compaction") "Already compacted"
+                    else "Nothing to compact (session too small)"
+                )
+            }
+            compacted?.also { refresh() }
         } catch (failure: Exception) {
-            val cancelled = failure is CancellationException || signal.aborted
+            val cancelled = signal.aborted || failure is CancellationException
             val message = when {
                 cancelled -> "Compaction cancelled"
                 reason != CompactionReason.MANUAL -> "Auto-compaction failed: ${failure.message}"
                 else -> failure.message
             }
             emit(CompactionEvent.End(reason, aborted = cancelled, errorMessage = message))
-            if (cancelled && reason == CompactionReason.MANUAL) throw CancellationException("Compaction cancelled")
-            if (reason == CompactionReason.MANUAL || signal.aborted || (!cancelled && failure !is SummaryFailure)) throw failure
-            return null
+            // Job cancellation must propagate. A signal or extension veto can cancel only this compaction.
+            currentCoroutineContext().ensureActive()
+            if (reason == CompactionReason.MANUAL) {
+                if (cancelled) throw CancellationException("Compaction cancelled")
+                throw failure
+            }
+            // Pi auto-compaction returns false on abort so the prompt can settle with an aborted assistant.
+            if (cancelled || failure is SummaryFailure) return null
+            throw failure
         }
         emit(CompactionEvent.End(reason, result, willRetry = retry && result != null))
         return result
@@ -100,14 +116,24 @@ internal class SessionCompaction(
         beforeRequest(signal)
     }
 
-    suspend fun beforeRequest(signal: AbortSignal) {
-        // The next virtual request's window is only known once its route has been selected.
-        if (isVirtualModel(model())) return
-        val settings = policy()?.settings ?: return
-        val window = contextWindow?.takeIf { it > 0 } ?: return
-        if (!settings.enabled || signal.aborted || manager.leafEntry?.type == "compaction") return
-        val usage = estimateProjectedContextTokens(manager.buildSessionProjection(), manager.getBranch())
-        if (shouldCompact(usage.tokens, window, settings)) compact(CompactionReason.THRESHOLD, false, signal)
+    /** The selected virtual model has no window. Check the physical route before sending. */
+    suspend fun beforeRequest(
+        signal: AbortSignal,
+        routed: Model? = null,
+        currentProjection: SessionProjection? = null,
+    ): Boolean {
+        val selected = model()
+        if (isVirtualModel(selected) != (routed != null) || (routed != null && isVirtualModel(routed))) return false
+        val settings = policy()?.settings ?: return false
+        val window = if (routed == null) contextWindow else routed.fields.string("contextWindow")?.toIntOrNull()
+        if (window == null || window <= 0 || !settings.enabled || signal.aborted || manager.leafEntry?.type == "compaction") {
+            return false
+        }
+        val projection = currentProjection ?: if (routed == null) manager.buildSessionProjection() else projectBranch()
+        val usage = estimateProjectedContextTokens(projection, manager.getBranch())
+        if (!shouldCompact(usage.tokens, window, settings)) return false
+        compact(CompactionReason.THRESHOLD, false, signal)
+        return true
     }
 
     /** Return true only if the caller should start another assistant request. */

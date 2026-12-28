@@ -4,6 +4,7 @@ import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.estimate.effectiveLevel
 import cc.unitmesh.autodev.coding.compaction.*
+import cc.unitmesh.autodev.coding.nested.SessionNestedCalls
 import cc.unitmesh.autodev.coding.prompt.diffSystemPromptSections
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.usage.getContextUsage
@@ -40,7 +41,12 @@ class AgentSession(
     private val active = MutableStateFlow<Work?>(null)
     private val session = manager.sessionId
     private var settings = config
-    private val agent = existingAgent ?: Agent(
+    private val nested = SessionNestedCalls(
+        context = { AgentContext(state.messages, state.tools) },
+        config = { settings },
+        emit = ::emitNested
+    )
+    private val agent: Agent = existingAgent ?: Agent(
         sessionConfig(config), steeringMode = steeringMode, followUpMode = followUpMode
     )
     private var compactionPolicy = compaction
@@ -95,7 +101,20 @@ class AgentSession(
         val last = messages.lastOrNull { it.role == "assistant" } ?: return false
         return signal?.aborted == false && retryPolicy?.shouldRetry(last, retryAttempt) == true
     }
-    private val contextWindow get() = recovery.contextWindow
+    private val contextWindow: Int? get() {
+        compactionPolicy?.contextWindow?.let { return it }
+        val selected = state.model
+        if (isVirtualModel(selected)) {
+            val latest = findLatestResponse(state.messages.map { it.fields })
+            val provider = latest?.string("provider")
+            val id = latest?.string("model")
+            val physical = if (provider != null && id != null) lookupModel?.invoke(provider, id) else null
+            if (physical != null && !isVirtualModel(physical)) {
+                return physical.fields.string("contextWindow")?.toIntOrNull()
+            }
+        }
+        return recovery.contextWindow
+    }
     fun contextUsage() = getContextUsage(manager, contextWindow)
     fun stats(sessionFile: String? = null) = getSessionStats(manager, contextWindow, sessionFile)
     fun getLastAssistantText(): String? {
@@ -107,6 +126,12 @@ class AgentSession(
     private val disposed = MutableStateFlow(false)
 
     private fun history() = manager.buildSessionContext().messages.map(::Message)
+
+    /** Rebuild the request projection without changing the session's virtual selection. */
+    suspend fun prepareRoutedContext(context: AgentContext, physical: Model, signal: AbortSignal): AgentContext? {
+        if (!recovery.beforeRequest(signal, physical)) return null
+        return context.copy(messages = projectBranch().context.messages.map(::Message), tools = state.tools)
+    }
 
     private fun uniqueTools(tools: List<AgentTool>): List<AgentTool> {
         require(tools.distinctBy { it.name }.size == tools.size) { "Duplicate tool registration" }
@@ -127,8 +152,12 @@ class AgentSession(
         })
     }
 
+    private suspend fun emitNested(parentId: String, event: AgentEvent) = agent.publishNestedToolEvent(parentId, event)
+
     private fun sessionConfig(config: LoopConfig): LoopConfig = config.copy(
         sessionId = session,
+        hooks = nested.bind(config.hooks),
+        prepareToolResult = { nested.attach(config.prepareToolResult(it)) },
         transformContext = { messages, signal ->
             val transformed = config.transformContext(messages, signal)
             val forced = forceSystemPrompt?.invoke()
@@ -261,6 +290,7 @@ class AgentSession(
             agent.replaceMessages(history())
             throw failure
         } finally {
+            nested.clear()
             retry.value = 0
         }
     }

@@ -5,6 +5,7 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.compaction.Summarizer
+import cc.unitmesh.autodev.coding.nested.currentNestedToolScope
 import cc.unitmesh.autodev.coding.session.SessionManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.test.runTest
@@ -48,6 +49,48 @@ class ExecutionHostTest {
         val result = run.messages.single { it.role == "toolResult" }
         assertEquals("denied by host", result.text)
         assertEquals(JsonPrimitive(true), result.fields["isError"])
+    }
+
+    @Test fun nestedWritesRequireSeparateApprovalAndReceiptsInTheSameAttempt() = runTest {
+        val seen = mutableListOf<Operation>()
+        val events = mutableListOf<JsonObject>()
+        val parents = mutableListOf<String?>()
+        val writes = mutableListOf<String>()
+        val parent = AgentTool(ToolDeclaration("parent", "parent", buildJsonObject {})) { _, _, _, _ ->
+            val scope = currentNestedToolScope()
+            val denied = scope.executeTool("change", op("blocked").arguments)
+            val allowed = scope.executeTool("change", op("ok").arguments)
+            ToolResult.text(denied.message().text + " / " + allowed.message().text)
+        }
+        val call = ToolCall("root", "parent", buildJsonObject {})
+        val script = ArrayDeque(listOf(
+            Message.assistant(model, listOf(call.fields), StopReason.TOOL_USE), answer("done")
+        ))
+        val host = ExecutionHost(
+            binding, session, model, ModelStream { _, _ -> script.removeFirst() },
+            listOf(
+                Registration(parent, Effect.READ, "1"),
+                Registration(change { writes.add(it.getValue("target").jsonPrimitive.content); ToolResult.text("done") },
+                    Effect.WRITE, "2")
+            ),
+            Authorizer {
+                assertFailsWith<IllegalStateException> { currentNestedToolScope() }
+                seen.add(it)
+                if (it.arguments.string("target") == "blocked") Permission.Deny("denied") else Permission.Allow
+            },
+            hooks = ToolHooks(before = { parents.add(it.parentToolCallId); null })
+        )
+        host.subscribe { event, _ -> if (event is AgentEvent.ToolEvent) events.add(event.toJson()) }
+        val run = host.prompt("run")
+        assertEquals("denied / done", run.messages.single { it.role == "toolResult" }.text)
+        assertEquals(listOf("ok"), writes)
+        assertEquals(listOf(null, "root", "root"), parents)
+        assertEquals(listOf("root", "root/1", "root/2"), seen.map { it.key.callId })
+        assertTrue(seen.all { it.key.attemptId == run.attempt.id && it.binding == binding })
+        assertEquals(Receipt.Missing, host.receipts.lookup(seen[1]))
+        assertIs<Receipt.Completed>(host.receipts.lookup(seen[2]))
+        assertEquals(listOf(null, "root", "root", "root", "root", null), events.map { it.string("parentToolCallId") })
+        host.close()
     }
 
     @Test fun repeatedIntentReturnsResultAndRebindingFailsClosed() = runTest {

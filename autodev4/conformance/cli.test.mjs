@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,7 +38,87 @@ test("the packaged CLI rejects incomplete configuration and unsafe credential en
   const bad = await run(["check"], { AUTODEV3_MODEL: "fixture", AUTODEV3_BASE_URL: "http://private:secret@example.invalid/v1" });
   assert.equal(bad.status, 2);
   assert.doesNotMatch(bad.err, /secret/);
+  const route = { AUTODEV3_BASE_URL: "https://example.invalid/v1", AUTODEV3_MODEL: "fixture" };
+  const invalid = await run(["check"], { ...route, AUTODEV3_API: "unsupported", AUTODEV3_API_KEY: "secret" });
+  assert.equal(invalid.status, 2);
+  assert.match(invalid.err, /AUTODEV3_API/);
+  assert.doesNotMatch(invalid.err, /secret/);
+  for (const protocol of ["pi-messages", "mistral-conversations", "openai-codex-responses"]) {
+    assert(help.out.includes(protocol));
+    const missing = await run(["acp"], { ...route, AUTODEV3_API: protocol });
+    assert.equal(missing.status, 2);
+    assert.match(missing.err, /AUTODEV3_API_KEY/);
+  }
   assert.equal((await run(["--session", "--allow-write"])).status, 2);
+});
+
+async function captureModel(t) {
+  const sent = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    sent.push({ body: JSON.parse(body), headers: request.headers });
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { server, sent };
+}
+
+test("project context is opt-in and the model only sees files inside the authorized workspace", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev3-context-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const config = join(project, ".autodev3");
+  await mkdir(config, { recursive: true });
+  await writeFile(join(root, "AGENTS.md"), "outside-parent");
+  await writeFile(join(project, "CLAUDE.md"), "claude-fallback");
+  await writeFile(join(project, "AGENTS.md"), "workspace-default");
+  await writeFile(join(project, "AGENTS.override.md"), "workspace-override");
+  await writeFile(join(config, "APPEND_SYSTEM.md"), "append-local");
+  await symlink(join(root, "AGENTS.md"), join(config, "SYSTEM.md"));
+  const { server, sent } = await captureModel(t);
+  const env = { AUTODEV3_MODEL: "local", AUTODEV3_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1" };
+  const args = ["--workspace", project, "--state-dir", join(root, "sessions")];
+  const conflict = await run([...args, "--project-context", "--no-resources", "hello"], env);
+  assert.equal(conflict.status, 2);
+  assert.equal(sent.length, 0);
+  for (const flags of [[], ["--project-context"]]) {
+    const result = await run([...args, ...flags, "hello"], env);
+    assert.equal(result.status, 0, result.err);
+  }
+  assert.equal(sent.length, 2);
+  const [plain, trusted] = sent.map(({ body }) => JSON.stringify(body.messages));
+  assert.doesNotMatch(plain, /workspace-override|workspace-default|claude-fallback|outside-parent|append-local/);
+  assert.match(trusted, /workspace-override/);
+  assert.match(trusted, /append-local/);
+  assert.doesNotMatch(trusted, /workspace-default|claude-fallback|outside-parent/);
+});
+
+test("CLI and ACP only load an explicit model file and never fall back to process credentials", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev3-model-env-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  await mkdir(project);
+  const config = join(project, ".env");
+  await writeFile(config, "AUTODEV3_MODEL=deepseek-flash\nAUTODEV3_BASE_URL=https://api.deepseek.com\nDEEPSEEK_API_KEY=\n");
+  const rejected = await run(["acp", "--workspace", project, "--env-file", config], { AUTODEV3_API_KEY: "ambient" });
+  assert.equal(rejected.status, 2);
+  assert.match(rejected.err, /DEEPSEEK_API_KEY/);
+  assert.doesNotMatch(rejected.err, /ambient/);
+  const { server, sent } = await captureModel(t);
+  await writeFile(config, "AUTODEV3_MODEL=local\nAUTODEV3_BASE_URL=http://127.0.0.1:" + server.address().port +
+    "/v1\nDEEPSEEK_API_KEY=fixture-secret\n");
+  const flags = ["--workspace", project, "--state-dir", join(root, "sessions")];
+  assert.equal((await run([...flags, "hello"])).status, 2);
+  const result = await run([...flags, "--env-file", config, "hello"], { AUTODEV3_API_KEY: "ambient" });
+  assert.equal(result.status, 0, result.err);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].body.model, "local");
+  assert.equal(sent[0].headers.authorization, undefined);
+  assert.doesNotMatch(JSON.stringify([result, sent]), /ambient|fixture-secret/);
 });
 
 test("two real CLI processes share a journal and narrow their capabilities on reopening", async t => {
@@ -78,6 +158,12 @@ test("two real CLI processes share a journal and narrow their capabilities on re
   assert.equal(result.status, 0, result.err);
   const events = result.out.trim().split("\n").map(line => JSON.parse(line));
   assert.equal(events[0].type, "agent_start");
+  const updates = events.filter(event => event.type === "message_update");
+  assert.ok(updates.length);
+  assert.ok(updates.every(({ message, assistantMessageEvent }) => !message && !("partial" in assistantMessageEvent)));
+  const starts = updates.map(event => event.assistantMessageEvent).filter(frame => frame.type === "toolcall_start");
+  assert.deepEqual(starts.map(frame => frame.toolName), ["read", "edit"]);
+  assert.ok(starts.every(frame => typeof frame.id === "string" && frame.id));
   assert.equal(events.at(-1).type, "agent_end");
   assert.equal(events.at(-1).messages.at(-1).content[0].text, "updated");
   assert.deepEqual(events.filter(e => e.type === "tool_execution_end").map(e => [e.toolName, e.isError]),

@@ -12,6 +12,8 @@ private fun modelKey(model: dynamic) = ModelKey(model.provider, model.id, model.
 internal class JsModelSelection(
     private val options: dynamic,
     private val session: AgentSession,
+    private val localModels: () -> JsModelRuntime?,
+    private val levelChanged: (String, String) -> Unit,
     private val notify: suspend (dynamic) -> Unit
 ) {
     private val agent: JsAgent = options.agent
@@ -55,12 +57,14 @@ internal class JsModelSelection(
             settings.getDefaultThinkingLevel() as? String
         } else null
         val level = thinkingLevelForSwitch(model, state.thinkingLevel, explicit, perModel, defaultLevel)
+        val previousLevel = state.thinkingLevel
         session.setModel(model, level)
         state.model = next
         state.thinkingLevel = level
         if (persist) persistModel(next)
+        if (previousLevel != level) levelChanged(previousLevel, level)
         if (previous == null || modelKey(previous) != modelKey(next)) {
-            notify(json("type" to "model_select", "model" to next, "previousModel" to previous, "source" to source))
+            notify(json("type" to "model_select", "model" to publicModel(next), "previousModel" to publicModel(previous), "source" to source))
         }
     }
 
@@ -78,7 +82,8 @@ internal class JsModelSelection(
     }
 
     suspend fun cycleModel(direction: String = "forward"): dynamic {
-        val snapshot: Array<dynamic>? = if (runtime?.getAvailableSnapshot != null) runtime.getAvailableSnapshot() else null
+        val snapshot: Array<dynamic>? = if (runtime?.getAvailableSnapshot != null) runtime.getAvailableSnapshot()
+            else localModels()?.getAvailableSnapshot()
         val isScoped = scoped.isNotEmpty()
         val models = if (isScoped) scoped else snapshot ?: return undefined
         val candidates = models.map { modelKey(if (isScoped) it.model else it) }
@@ -104,8 +109,11 @@ internal class JsModelSelection(
     }
 
     private fun applyLevel(effective: String) {
+        val previous = state.thinkingLevel
+        if (previous == effective) return
         session.setModel(session.state.model, effective)
         state.thinkingLevel = effective
+        levelChanged(previous, effective)
     }
 
     fun cycleThinkingLevel(): dynamic {

@@ -3,11 +3,16 @@ package cc.unitmesh.autodev.coding.nested
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.agent.runToolCall as runAgentToolCall
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.usage.combineUsage
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
 interface NestedToolCallHost {
@@ -40,8 +45,11 @@ class AgentNestedToolCallHost(
     override suspend fun emit(parentToolCallId: String, event: AgentEvent) = onEvent(parentToolCallId, event)
 }
 
-class NestedToolCallRunner(private val host: NestedToolCallHost) {
-    private class Scope(val recorder: NestedCallRecorder = NestedCallRecorder(), val holdsQueue: Boolean = false) {
+class NestedToolCallRunner(
+    private val host: NestedToolCallHost,
+    private val reserved: (String) -> Boolean = { false }
+) {
+    private class Scope(val queue: Mutex, val recorder: NestedCallRecorder = NestedCallRecorder()) {
         val nextId = MutableStateFlow(1)
     }
 
@@ -55,8 +63,11 @@ class NestedToolCallRunner(private val host: NestedToolCallHost) {
         signal: AbortSignal = AbortSignal(),
         onUpdate: ToolUpdate = {}
     ): ToolOutcome {
-        val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope()) }.getValue(callerId)
-        val id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
+        val scope = scopes.updateAndGet { if (callerId in it) it else it + (callerId to Scope(queue)) }.getValue(callerId)
+        var id: String
+        do {
+            id = "$callerId/${scope.nextId.getAndUpdate { it + 1 }}"
+        } while (reserved(id))
         val call = ToolCall(buildJsonObject {
             put("type", "toolCall")
             put("id", id)
@@ -66,19 +77,22 @@ class NestedToolCallRunner(private val host: NestedToolCallHost) {
         val record = scope.recorder.start(call)
         host.emit(callerId, AgentEvent.ToolStart(call))
 
-        // A descendant of a sequential call already runs inside the parent's queue slot.
-        val exclusive = !scope.holdsQueue && host.isSequential(name)
-        if (exclusive) queue.lock()
-        val outcome = try {
-            scopes.update { it + (id to Scope(scope.recorder, scope.holdsQueue || exclusive)) }
+        // Parallel branches share the nearest queue. A sequential parent holds its slot
+        // while a fresh queue serializes its children without locking the parent twice.
+        val exclusive = host.isSequential(name)
+        suspend fun run(): ToolOutcome = try {
+            val child = Scope(if (exclusive) Mutex() else scope.queue, scope.recorder)
+            scopes.update { it + (id to child) }
             host.runToolCall(call, callerId, signal) { partial ->
                 onUpdate(partial)
                 host.emit(callerId, AgentEvent.ToolUpdate(call, partial))
             }
         } finally {
             scopes.update { it - id }
-            if (exclusive) queue.unlock()
         }
+        val outcome = if (exclusive) scope.queue.inTurn(signal, ::run)
+            ?: ToolOutcome(call, ToolResult.text("Operation aborted"), isError = true)
+        else run()
 
         val error = if (!outcome.isError) "" else outcome.result.fields.objects("content")
             .filter { it.string("type") == "text" }.joinToString("\n") { it.string("text").orEmpty() }
@@ -93,7 +107,43 @@ class NestedToolCallRunner(private val host: NestedToolCallHost) {
         return NestedCallSummary(recorder.snapshot(), recorder.totalUsage)
     }
 
+    internal fun attach(message: Message): Message {
+        if (message.role != "toolResult") return message
+        val id = message.fields.string("toolCallId") ?: return message
+        val record = takeRecord(id) ?: return message
+        val fields = message.fields.toMutableMap()
+        record.calls?.let { fields["nestedCalls"] = it }
+        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
+        return Message(JsonObject(fields))
+    }
+
     fun clear() {
         scopes.value = emptyMap()
+    }
+}
+
+private suspend fun Mutex.inTurn(signal: AbortSignal, run: suspend () -> ToolOutcome): ToolOutcome? {
+    if (signal.aborted) return null
+    val owner = Any()
+    try {
+        if (!tryLock(owner)) coroutineScope {
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { lock(owner) }
+            val watcher = launch {
+                // Native hosts may expose only a flag. Explicit abort() wakes us immediately.
+                while (waiter.isActive && !signal.aborted) {
+                    withTimeoutOrNull(50) { signal.awaitAbort() }
+                }
+                if (signal.aborted) waiter.cancel()
+            }
+            try {
+                waiter.join()
+            } finally {
+                watcher.cancel()
+            }
+        }
+        return if (holdsLock(owner) && !signal.aborted) run() else null
+    } finally {
+        // Cancellation can race with a successful lock and the return from coroutineScope.
+        if (holdsLock(owner)) unlock(owner)
     }
 }

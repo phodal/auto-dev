@@ -2,6 +2,8 @@
 
 package cc.unitmesh.autodev.coding.compaction
 
+import cc.unitmesh.autodev.agent.asJs
+import cc.unitmesh.autodev.agent.asJson
 import cc.unitmesh.autodev.coding.session.ProjectedSessionEntry
 import cc.unitmesh.autodev.coding.session.SessionContext
 import cc.unitmesh.autodev.coding.session.SessionProjection
@@ -13,9 +15,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 
-internal fun decode(value: dynamic): JsonObject = Json.parseToJsonElement(JSON.stringify(value)).jsonObject
-internal fun records(value: dynamic) = Json.parseToJsonElement(JSON.stringify(value)).jsonArray.map { it.jsonObject }
-internal fun JsonElement.export(): dynamic = JSON.parse<dynamic>(toString())
+internal fun decode(value: dynamic): JsonObject = asJson(value).jsonObject
+internal fun records(value: dynamic) = asJson(value).jsonArray.map { it.jsonObject }
+internal fun JsonElement.export(): dynamic = asJs(this)
 internal fun List<JsonObject>.exportMessages(): dynamic = JsonArray(this).export()
 
 internal fun settings(value: dynamic) = CompactionSettings(
@@ -43,13 +45,16 @@ private fun ContextUsageEstimate.export(): dynamic = json(
 @JsExport fun jsEstimateContextTokens(messages: dynamic): dynamic = estimateContextTokens(records(messages)).export()
 
 @JsExport
-fun jsEstimateProjectedContextTokens(projection: dynamic, branchEntries: dynamic): dynamic {
+fun jsEstimateProjectedContextTokens(projection: dynamic, branchEntries: dynamic): dynamic =
+    estimateProjectedContextTokens(readProjection(projection), records(branchEntries)).export()
+
+internal fun readProjection(projection: dynamic): SessionProjection {
     val sources = List(projection.entries.length as Int) {
         val entry = projection.entries[it]
         ProjectedSessionEntry(decode(entry.sourceEntry), records(entry.messages))
     }
     val context = SessionContext(records(projection.messages), projection.thinkingLevel as? String ?: "off", null)
-    return estimateProjectedContextTokens(SessionProjection(sources, context), records(branchEntries)).export()
+    return SessionProjection(sources, context)
 }
 
 @JsExport fun jsShouldCompact(tokens: Int, window: Int, options: dynamic = undefined) =

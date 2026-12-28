@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.host.plugins
 
 import cc.unitmesh.autodev.agent.*
+import cc.unitmesh.autodev.coding.models.ModelKey
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import kotlinx.serialization.json.JsonObject
@@ -46,6 +47,7 @@ private class RegistrationPlan(
     private val installs = mutableListOf<SubscriptionScope.() -> Unit>()
     private val disposers = mutableListOf<() -> Unit>()
     private val commandNames = mutableSetOf<String>()
+    private val virtualKeys = mutableSetOf<ModelKey>()
     private var registering = true
 
     // Snapshot this attempt signal so a retained context cannot follow the next prompt.
@@ -97,6 +99,33 @@ private class RegistrationPlan(
         }
     }
 
+    private fun registerVirtualModel(definition: dynamic) {
+        checkRegistration()
+        val provider = definition?.provider as? String
+        val id = definition?.id as? String
+        require(!provider.isNullOrBlank() && !id.isNullOrBlank()) {
+            "Virtual model provider and id must not be empty."
+        }
+        require(jsTypeOf(definition.route) == "function") {
+            "Virtual model $provider/$id needs a route function."
+        }
+        val key = ModelKey(provider, id)
+        require(virtualKeys.add(key)) { "Duplicate virtual model registration: $provider/$id" }
+        val route = definition.route
+        installs.add {
+            virtualModel(key) { call ->
+                // signal is a JS-only field and is omitted from the JSON contract.
+                val request = asJs(call.toJson())
+                request.signal = nativeSignal()
+                val choice = resolve(callJs { route.call(definition, js("Object").freeze(request)) })
+                require(
+                    choice != null && jsTypeOf(choice) == "object" && js("Array").isArray(choice) === false
+                ) { "Expected a route choice object" }
+                parsePluginRouteChoice(callJs { asObject(choice) })
+            }
+        }
+    }
+
     private fun on(name: String, handler: dynamic): () -> Unit {
         checkRegistration()
         require(name.isNotBlank() && jsTypeOf(handler) == "function") { "Invalid event subscription" }
@@ -142,9 +171,18 @@ private class RegistrationPlan(
         require(handler.constructor?.name != "AsyncFunction") { "Extension disposers must be synchronous" }
         disposers.add {
             val result = callJs { handler() }
-            if (result != null && jsTypeOf(result.then) == "function") {
-                js("Promise").resolve(result).catch { _: dynamic -> Unit }
-                error("Extension disposers must be synchronous")
+            if (result != null && callJs { jsTypeOf(result.then) } == "function") {
+                val pending = PendingReleaseFailure("Extension disposers must be synchronous")
+                // Assimilate exactly once. Both native promises and foreign thenables can reject later.
+                js("Promise").resolve(result).catch { failure: dynamic ->
+                    val detail = try {
+                        failure?.message as? String ?: js("String")(failure) as String
+                    } catch (_: dynamic) {
+                        "Extension disposer failed"
+                    }
+                    pending.onRejection?.invoke(detail)
+                }
+                throw pending
             }
         }
     }
@@ -152,6 +190,7 @@ private class RegistrationPlan(
     suspend fun open(id: String, version: String, activate: dynamic): LoadedPlugin {
         val api: dynamic = json(
             "registerTool" to ::registerTool, "registerCommand" to ::registerCommand,
+            "registerVirtualModel" to ::registerVirtualModel,
             "on" to ::on, "onDispose" to ::onDispose, "binding" to context
         )
         try {

@@ -4,20 +4,44 @@ package cc.unitmesh.autodev.host
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.ai.catalog.clampThinkingLevel
+import cc.unitmesh.autodev.ai.catalog.isModelType
 import cc.unitmesh.autodev.coding.AgentSession
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.CompactionEvent
 import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
+import cc.unitmesh.autodev.coding.BoundaryDecision
 import cc.unitmesh.autodev.coding.SessionHooks
-import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
-import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.coding.usage.combineUsage
+import cc.unitmesh.autodev.coding.compaction.CompactionResult
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
+import cc.unitmesh.autodev.coding.compaction.Summarizer
+import cc.unitmesh.autodev.coding.compaction.modelSummarizer
+import cc.unitmesh.autodev.coding.compaction.estimateTokens
+import cc.unitmesh.autodev.coding.compaction.shouldCompact
+import cc.unitmesh.autodev.coding.findLatestResponse
+import cc.unitmesh.autodev.coding.isVirtualModel
+import cc.unitmesh.autodev.coding.models.ModelKey
+import cc.unitmesh.autodev.coding.session.SessionManager
+import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.TaskKind
+import cc.unitmesh.autodev.durable.TaskRecord
+import cc.unitmesh.autodev.durable.MemoKey
+import cc.unitmesh.autodev.durable.DocumentRef
+import cc.unitmesh.autodev.durable.TaskStatus
+import cc.unitmesh.autodev.durable.replayPolicyFor
 import cc.unitmesh.autodev.host.plugins.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,7 +49,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlin.uuid.Uuid
 
 data class Attempt(val sessionId: String, val id: String)
@@ -34,14 +65,20 @@ data class RunResult(
     val pendingSteering: List<Message> = emptyList(), val pendingFollowUps: List<Message> = emptyList()
 )
 
+private sealed interface PromptAcceptance {
+    data object Fresh : PromptAcceptance
+    data class Completed(val requestId: String) : PromptAcceptance
+    data class Pending(val requestId: String, val stored: JsonObject) : PromptAcceptance
+}
+
 /** A host session has a fixed principal, target, model adapter, and set of registered capabilities. */
 class ExecutionHost(
     val binding: ExecutionBinding,
     manager: SessionManager,
     model: Model,
-    stream: ModelStream,
+    stream: ModelStream?,
     private val registrations: List<Registration>,
-    private val authorizer: Authorizer,
+    authorizer: Authorizer,
     val receipts: ReceiptStore = MemoryReceiptStore(),
     systemPrompt: String? = null,
     options: JsonObject = JsonObject(emptyMap()),
@@ -52,7 +89,11 @@ class ExecutionHost(
     retryPolicy: RetryPolicy? = null,
     sessionHooks: SessionHooks? = null,
     pluginGrants: List<PluginGrant> = emptyList(),
-    nestedCalls: NestedToolCallRunner? = null
+    modelTargets: List<HostModelTarget> = emptyList(),
+    automaticCompaction: CompactionSettings? = null,
+    private val durable: DurableRuntime? = null,
+    private val executionEnv: ExecutionEnv? = null,
+    nestedCalls: NestedToolCallRunner? = null,
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -60,9 +101,11 @@ class ExecutionHost(
         val done = CompletableDeferred<Unit>()
         var steering = emptyList<Message>()
         var followUps = emptyList<Message>()
+        var approvedRoute: Pair<HostModelTarget, String>? = null
     }
 
     private val control = Mutex()
+    private val submissions = Mutex()
     private val staging = Mutex()
     private var closed = false
     private var active: Active? = null
@@ -75,38 +118,115 @@ class ExecutionHost(
     val plugins: List<PluginDescriptor> get() = installed.value.descriptors.toList()
     val commands: List<PluginCommandDescriptor> get() = installed.value.commandDescriptors.toList()
     private var pending: PluginSet? = null
-    private val loader = PluginLoader(binding, pluginGrants, registrations.map { it.tool.name }.toSet()) {
-        pluginError.value = it
-    }
+    private var pendingBackgroundCompact: String? = null
+    private var runningBackgroundCompactInstructions: String? = null
+    private var backgroundCompactRequested = false
+    private var closeScheduled = false
+    private val compactSettings = automaticCompaction ?: compaction?.settings
+    private val compactWindow = compaction?.contextWindow
+    private val backgroundJobs = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var backgroundCompactJob: Deferred<CompactionResult?>? = null
+    private val authorizer: Authorizer = memoizingAuthorizer(authorizer, durable)
+    private val memoizedHooks: SessionHooks? = memoizingHooks(sessionHooks, durable)
+    private val activeReceipts: ReceiptStore =
+        if (durable != null && receipts is MemoryReceiptStore) StoreReceipts(durable, binding) else receipts
+    private val approvedTargets = freezeModelTargets(model, modelTargets)
+    private val virtualKey = approvedTargets.takeIf { it.isNotEmpty() }?.let { ModelKey(model.provider, model.id) }
+    private val targetKeys = approvedTargets.map { ModelKey(it.model.provider, it.model.id) }
+    private val loader = PluginLoader(
+        binding, pluginGrants, registrations.map { it.tool.name }.toSet(), virtualKey, pluginError
+    )
     private val registeredEffects = MutableStateFlow(registrations.associate { it.tool.name to it.effect })
     private val fixedTools = registrations.map { registration ->
-        registration.bind(binding, authorizer, receipts) { checkNotNull(observed.value).id }
+        persistTool(
+            registration,
+            registration.bind(binding, this.authorizer, activeReceipts) {
+                if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
+            },
+        )
     }
 
     init {
+        require(compaction == null || automaticCompaction == null) { "Specify one compaction policy" }
         require(binding.sessionId == manager.sessionId && binding.workspace == manager.cwd) {
             "Session does not belong to the bound execution target"
         }
+        require(executionEnv == null || executionEnv.target == binding.target) {
+            "Execution environment does not match the bound target"
+        }
     }
 
+    private val innerStream = if (approvedTargets.isEmpty()) {
+        requireNotNull(stream) { "A physical model requires a stream" }
+    } else ModelStream { request, emit ->
+        dispatchVirtual(model, request, emit)
+    }
+    private val routedStream = if (durable == null) innerStream else ModelStream { request, emit ->
+        val taskId = "model-${request.messages.size}-${request.sessionId ?: binding.sessionId}"
+        durable.store.commit(durable.lease) {
+            putTask(
+                TaskRecord(
+                    id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                    replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                        put("messages", request.messages.size)
+                    },
+                    status = TaskStatus.REQUESTED,
+                )
+            )
+        }
+        try {
+            innerStream.stream(request, emit).also {
+                durable.store.commit(durable.lease) {
+                    putTask(
+                        TaskRecord(
+                            id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                            replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                                put("done", true)
+                            },
+                            status = TaskStatus.COMPLETED,
+                        )
+                    )
+                }
+            }
+        } catch (failure: Throwable) {
+            durable.store.commit(durable.lease) {
+                putTask(
+                    TaskRecord(
+                        id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                        replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                            put("error", failure.message ?: "interrupted")
+                        },
+                        status = TaskStatus.INTERRUPTED,
+                    )
+                )
+            }
+            throw failure
+        }
+    }
     internal val toolHooks: ToolHooks =
         if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
         else hooks.withPlugins { installed.value.interceptors }
 
-    private val session = AgentSession(
+    private val session: AgentSession = AgentSession(
         manager,
         LoopConfig(
-            model, stream, thinkingLevel, options = options,
+            model, routedStream, thinkingLevel, options = options,
             hooks = toolHooks,
+            prepareRequest = { context, _, _, signal ->
+                prepareVirtual(context, signal)
+            },
             finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null },
-            finalizeMessage = { message -> attachNestedCalls(message) }
+            prepareToolResult = { message -> attachNestedCalls(message) }
         ),
         tools = fixedTools,
         systemPrompt = systemPrompt,
-        compaction = compaction,
-        hooks = sessionHooks,
+        compaction = compaction ?: automaticCompaction?.let { settings ->
+            CompactionPolicy(hostSummarizer(model, options), settings)
+        },
+        hooks = memoizedHooks,
         systemSections = systemSections,
-        retryPolicy = retryPolicy
+        retryPolicy = retryPolicy,
+        lookupModel = if (virtualKey == null) null else ::lookupApproved
     )
 
     private val nested = nestedCalls ?: NestedToolCallRunner(AgentNestedToolCallHost(
@@ -168,10 +288,13 @@ class ExecutionHost(
         if (active != null) return pending.also { pending = next }
         val token = next.token
         session.setTools(fixedTools + next.tools.map { registration ->
-            registration.bind(binding, authorizer, receipts) {
-                check(installed.value.token === token) { "Plugin no longer active" }
-                checkNotNull(observed.value).id
-            }
+            persistTool(
+                registration,
+                registration.bind(binding, this.authorizer, activeReceipts) {
+                    check(installed.value.token === token) { "Plugin no longer active" }
+                    if (durable != null) STABLE_OPERATION_ATTEMPT else checkNotNull(observed.value).id
+                },
+            )
         })
         registeredEffects.value = (registrations.associate { it.tool.name to it.effect } +
             next.tools.associate { it.tool.name to it.effect })
@@ -192,12 +315,39 @@ class ExecutionHost(
     val states get() = session.states
     val leafId get() = session.manager.leafId
     fun tree() = session.manager.getTree()
-    fun stats() = session.stats()
+    fun stats(): cc.unitmesh.autodev.coding.usage.SessionStats {
+        session.manager.hydrate()
+        return session.stats()
+    }
     fun subscribe(listener: AgentListener) = session.subscribe(listener)
     fun subscribeRetry(listener: suspend (RetryEvent) -> Unit) = session.subscribeRetry(listener)
     fun subscribeCompaction(listener: suspend (CompactionEvent) -> Unit) = session.subscribeCompaction(listener)
 
     fun close() {
+        val compactJob = backgroundCompactJob
+        backgroundCompactJob = null
+        if (compactJob != null) {
+            if (control.tryLock()) {
+                try {
+                    active?.signal?.abort()
+                } finally {
+                    control.unlock()
+                }
+            }
+            compactJob.cancel()
+            joinJobBlocking(compactJob)
+            if (!compactJob.isCompleted) {
+                // JS and Wasm cannot block. Finish disposal after the cancelled compaction unwinds.
+                closeScheduled = true
+                compactJob.invokeOnCompletion { finishClose() }
+                return
+            }
+        }
+        finishClose()
+    }
+
+    private fun finishClose() {
+        backgroundJobs.cancel()
         check(control.tryLock()) { "Wait for the active operation before closing" }
         val retired = try {
             check(active == null && replacement == null) { "Stop the active attempt before closing" }
@@ -206,6 +356,7 @@ class ExecutionHost(
             if (previous.tools.isNotEmpty()) session.setTools(fixedTools)
             installed.value = PluginSet()
             closed = true
+            closeScheduled = false
             session.dispose()
             previous
         } finally {
@@ -214,16 +365,324 @@ class ExecutionHost(
         retired.dispose()
     }
 
-    suspend fun prompt(text: String): RunResult = execute(Active(binding.sessionId), text)
-    suspend fun resume(): RunResult = execute(Active(binding.sessionId), null)
+    suspend fun prompt(text: String, requestId: String? = null): RunResult {
+        awaitBackgroundCompactionIfNeeded(estimateTokens(Message.user(text).fields))
+        val accepted = submissions.withLock {
+            if (requestId != null && durable != null) {
+                durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
+                    when (stored.string("status")) {
+                        "completed" -> return@withLock PromptAcceptance.Completed(requestId)
+                        "pending" -> return@withLock PromptAcceptance.Pending(requestId, stored)
+                    }
+                }
+            }
+            rejectIfBusy()
+            if (requestId != null && durable != null) {
+                durable.store.commit(durable.lease) {
+                    recordSubmission(requestId, pendingSubmission(requestId, text))
+                }
+            }
+            PromptAcceptance.Fresh
+        }
+        return when (accepted) {
+            is PromptAcceptance.Completed ->
+                RunResult(Attempt(binding.sessionId, accepted.requestId), sessionHistory(), aborted = false)
+            is PromptAcceptance.Pending -> finishPendingSubmission(accepted.requestId, accepted.stored)
+            PromptAcceptance.Fresh -> completeSubmission(text, requestId)
+        }
+    }
+
+    private suspend fun finishPendingSubmission(requestId: String, stored: JsonObject): RunResult {
+        val text = stored.string("text") ?: error("Pending submission is missing its text")
+        val acceptedLeaf = stored.string("leafId")
+        val result = when {
+            !submissionReachedJournal(text, acceptedLeaf) -> {
+                rejectIfBusy()
+                execute(Active(binding.sessionId), text)
+            }
+            selectedTailNeedsResume() -> resume()
+            else -> RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+        }
+        durable?.store?.commit(durable.lease) {
+            recordSubmission(requestId, buildJsonObject {
+                put("requestId", requestId)
+                put("text", text)
+                put("status", "completed")
+            })
+        }
+        return result
+    }
+
+    private suspend fun completeSubmission(text: String, requestId: String?): RunResult {
+        val result = execute(Active(binding.sessionId), text)
+        if (requestId != null && durable != null) {
+            durable.store.commit(durable.lease) {
+                recordSubmission(requestId, buildJsonObject {
+                    put("requestId", requestId)
+                    put("text", text)
+                    put("status", "completed")
+                })
+            }
+        }
+        return result
+    }
+
+    private fun pendingSubmission(requestId: String, text: String) = buildJsonObject {
+        put("requestId", requestId)
+        put("text", text)
+        put("status", "pending")
+        session.manager.leafId?.let { put("leafId", it) }
+    }
+
+    private suspend fun rejectIfBusy() = control.withLock {
+        check(!closed && !closeScheduled) { "Session is closed" }
+        check(active == null && replacement == null) { "A prompt is already active" }
+    }
+
+    private fun selectedTailNeedsResume(): Boolean {
+        val history = sessionHistory()
+        val last = history.lastOrNull() ?: return false
+        if (last.role == "user" || last.role == "toolResult") return true
+        if (last.role != "assistant") return false
+        if (last.calls.any { call -> history.none { it.role == "toolResult" && it.fields.string("toolCallId") == call.id } }) {
+            return true
+        }
+        return last.stopReason != StopReason.STOP
+    }
+
+    private fun submissionReachedJournal(text: String, acceptedLeaf: String?): Boolean {
+        val branch = session.manager.getBranch()
+        val start = if (acceptedLeaf == null) 0 else branch.indexOfFirst { it.string("id") == acceptedLeaf } + 1
+        if (acceptedLeaf != null && start == 0) return false
+        return branch.drop(start.coerceAtLeast(0)).any { entry ->
+            val message = entry["message"] as? JsonObject ?: return@any false
+            message.string("role") == "user" && Message(message).text == text
+        }
+    }
+
+    suspend fun resume(): RunResult {
+        awaitBackgroundCompactionIfNeeded()
+        return execute(Active(binding.sessionId), null, recover = true)
+    }
+
+    /** Wait for a deferred background compaction. Tests use this before closing the host. */
+    suspend fun awaitBackgroundCompaction() {
+        backgroundCompactJob?.await()
+        backgroundCompactJob = null
+    }
+
+    private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
+
+    private suspend fun recoverInterruptedTurn(signal: AbortSignal) {
+        val runtime = durable ?: return
+        runtime.runner.resumeUnfinished(runtime.lease)
+        val history = sessionHistory()
+        val assistantIndex = history.indexOfLast { it.role == "assistant" }
+        if (assistantIndex < 0) return
+        val assistant = history[assistantIndex]
+        val tail = history.drop(assistantIndex + 1)
+        if (tail.any { it.role != "toolResult" }) return
+        val answered = tail
+            .filter { it.role == "toolResult" }
+            .mapNotNull { it.fields.string("toolCallId") }
+            .toSet()
+        if (tail.isNotEmpty() && assistant.calls.all { it.id in answered }) return
+        val receipts = runtime.store.listReceipts(binding.sessionId)
+        for (call in assistant.calls) {
+            if (call.id in answered) continue
+            val sameCall = receipts.filter { it.callId == call.id }
+            val registration = registrations.firstOrNull { it.tool.name == call.name }
+            val prepared = registration?.tool?.prepareArguments?.invoke(call.arguments)
+            val stored = sameCall.lastOrNull { receiptMatches(it, call, prepared) }
+            val conflict = stored == null && sameCall.isNotEmpty()
+            val bound = fixedTools.firstOrNull { it.name == call.name }
+            var replayFailed = false
+            val result = when {
+                conflict -> ToolResult.text("Operation receipt does not match the recovered tool call.")
+                stored?.result != null -> ToolResult(stored.result!!)
+                stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
+                registration?.effect == Effect.READ && bound != null -> try {
+                    bound.execute(call.id, call.arguments, signal) { }
+                } catch (failure: Exception) {
+                    replayFailed = true
+                    ToolResult.text(failure.message ?: "Read tool replay failed")
+                }
+                else -> ToolResult.text("Tool call was interrupted before a durable result was recorded.")
+            }
+            val replayedRead = !conflict && stored == null && registration?.effect == Effect.READ && bound != null
+            session.manager.appendMessage(
+                ToolOutcome(
+                    call,
+                    result,
+                    isError = when {
+                        stored?.result != null && !conflict -> result.isError
+                        replayedRead -> replayFailed || result.isError
+                        else -> true
+                    },
+                ).message().fields
+            )
+        }
+        if (assistant.calls.isEmpty() && assistant.stopReason != StopReason.STOP && assistant.stopReason != StopReason.TOOL_USE) {
+            session.followUp(Message.user("Continue the interrupted model request."))
+        }
+        runtime.store.commit(runtime.lease) {
+            putTask(
+                TaskRecord(
+                    id = "recover-${assistant.fields.string("timestamp") ?: "turn"}",
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.MODEL_REQUEST,
+                    replay = ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("recovered", true) },
+                    status = TaskStatus.COMPLETED,
+                )
+            )
+        }
+    }
 
     suspend fun navigateTree(entry: String, options: NavigationOptions = NavigationOptions()): NavigationResult =
         own(Active(binding.sessionId, acceptsMessages = false)) {
+            hydrateWorkingSet()
             session.navigateTree(entry, options, signal = it.signal)
         }
 
+    private suspend fun hydrateWorkingSet() {
+        val runtime = durable ?: return
+        runtime.store.load(binding.sessionId)?.entries?.let(session.manager::hydrate)
+    }
+
     suspend fun compact(instructions: String? = null): CompactionResult? =
         own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }
+
+    /** Background compaction records a durable task that ordinary abort does not cancel. */
+    suspend fun compactInBackground(instructions: String? = null): CompactionResult? {
+        recordBackgroundCompaction(TaskStatus.RUNNING)
+        val busy = control.withLock { active != null }
+        if (busy) {
+            backgroundCompactRequested = true
+            pendingBackgroundCompact = instructions
+            return null
+        }
+        launchBackgroundCompaction(instructions)
+        return null
+    }
+
+    private fun persistTool(registration: Registration, tool: AgentTool): AgentTool {
+        val runtime = durable ?: return tool
+        return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
+            val owner = observed.value?.id
+            runtime.store.commit(runtime.lease) {
+                putTask(
+                    TaskRecord(
+                        id = id,
+                        sessionId = binding.sessionId,
+                        kind = TaskKind.TOOL_CALL,
+                        ownerTaskId = owner,
+                        replay = replayPolicyFor(registration.effect.name),
+                        checkpoint = args,
+                        status = TaskStatus.RUNNING,
+                    )
+                )
+            }
+            try {
+                tool.execute(id, args, signal, update).also { result ->
+                    runtime.store.commit(runtime.lease) {
+                        putTask(
+                            TaskRecord(
+                                id = id,
+                                sessionId = binding.sessionId,
+                                kind = TaskKind.TOOL_CALL,
+                                ownerTaskId = owner,
+                                replay = replayPolicyFor(registration.effect.name),
+                                checkpoint = args,
+                                status = TaskStatus.COMPLETED,
+                            )
+                        )
+                        putDocument(DocumentRef("tool-result", binding.sessionId, id), result.fields)
+                    }
+                }
+            } catch (failure: Throwable) {
+                runtime.store.commit(runtime.lease) {
+                    putTask(
+                        TaskRecord(
+                            id = id,
+                            sessionId = binding.sessionId,
+                            kind = TaskKind.TOOL_CALL,
+                            ownerTaskId = owner,
+                            replay = replayPolicyFor(registration.effect.name),
+                            checkpoint = args,
+                            status = TaskStatus.INTERRUPTED,
+                        )
+                    )
+                }
+                throw failure
+            }
+        }
+    }
+
+    private fun launchDeferredBackgroundCompaction() {
+        if (!backgroundCompactRequested) return
+        backgroundCompactRequested = false
+        val instructions = pendingBackgroundCompact
+        pendingBackgroundCompact = null
+        launchBackgroundCompaction(instructions)
+    }
+
+    private fun launchBackgroundCompaction(instructions: String?) {
+        backgroundCompactJob?.cancel()
+        runningBackgroundCompactInstructions = instructions
+        backgroundCompactJob = backgroundJobs.async { finishBackgroundCompaction(instructions) }
+    }
+
+    private suspend fun awaitBackgroundCompactionIfNeeded(extraTokens: Int = 0) {
+        val job = backgroundCompactJob ?: return
+        if (nextRequestNeedsSummary(extraTokens)) {
+            job.await()
+            backgroundCompactJob = null
+            return
+        }
+        job.cancel()
+        job.join()
+        backgroundCompactJob = null
+        pendingBackgroundCompact = runningBackgroundCompactInstructions
+        backgroundCompactRequested = true
+    }
+
+    private fun nextRequestNeedsSummary(extraTokens: Int = 0): Boolean {
+        val settings = compactSettings ?: return false
+        if (!settings.enabled) return false
+        val usage = session.contextUsage()
+        val window = compactWindow ?: usage?.contextWindow ?: return false
+        val tokens = usage?.tokens
+            ?: session.manager.buildSessionContext().messages.sumOf { estimateTokens(it) }
+        return shouldCompact(tokens + extraTokens, window, settings)
+    }
+
+    private suspend fun finishBackgroundCompaction(instructions: String?): CompactionResult? {
+        val result = try {
+            compact(instructions)
+        } catch (_: IllegalStateException) {
+            null
+        }
+        recordBackgroundCompaction(TaskStatus.COMPLETED)
+        return result
+    }
+
+    private suspend fun recordBackgroundCompaction(status: TaskStatus) {
+        val runtime = durable ?: return
+        runtime.store.commit(runtime.lease) {
+            putTask(
+                TaskRecord(
+                    id = "compact-${binding.sessionId}",
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.COMPACTION,
+                    background = true,
+                    replay = ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("background", true) },
+                    status = status,
+                )
+            )
+        }
+    }
 
     /** Invoke a granted plugin command from the host. Prompt text and model output never dispatch commands. */
     suspend fun invokeCommand(name: String, args: String = ""): String =
@@ -276,10 +735,12 @@ class ExecutionHost(
         }
     }
 
-    private suspend fun execute(run: Active, text: String?): RunResult {
+    private suspend fun execute(run: Active, text: String?, recover: Boolean = false): RunResult {
         val messages = own(run) {
+            if (recover) recoverInterruptedTurn(it.signal)
             if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
         }
+        launchDeferredBackgroundCompaction()
         return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
     }
 
@@ -292,27 +753,232 @@ class ExecutionHost(
             observed.value = run.attempt
         }
         try {
+            durable?.store?.commit(durable.lease) {
+                putTask(
+                    TaskRecord(
+                        id = run.attempt.id,
+                        sessionId = binding.sessionId,
+                        kind = TaskKind.EXTENSION,
+                        replay = ReplayPolicy.SAFE,
+                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                        status = TaskStatus.RUNNING,
+                    )
+                )
+            }
             return block(run)
         } finally {
             withContext(NonCancellable) {
-                val retired = control.withLock {
-                    // Never deliver accepted input to a different attempt after a stop or explicit end.
-                    if (run.acceptsMessages) {
-                        run.steering = session.steeringMessages()
-                        run.followUps = session.followUpMessages()
-                        session.clearAllQueues()
-                    }
-                    active = null
-                    observed.value = null
-                    nested.clear()
-                    try {
+                val retired = try {
+                    control.withLock {
+                        // Never deliver accepted input to a different attempt after a stop or explicit end.
+                        if (run.acceptsMessages) {
+                            run.steering = session.steeringMessages()
+                            run.followUps = session.followUpMessages()
+                            session.clearAllQueues()
+                        }
+                        active = null
+                        observed.value = null
+                        nested.clear()
+                        durable?.let { runtime ->
+                            if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
+                            else runtime.store.commit(runtime.lease) {
+                                putTask(
+                                    TaskRecord(
+                                        id = run.attempt.id,
+                                        sessionId = binding.sessionId,
+                                        kind = TaskKind.EXTENSION,
+                                        replay = ReplayPolicy.SAFE,
+                                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                                        status = TaskStatus.COMPLETED,
+                                    )
+                                )
+                            }
+                        }
                         pending?.let { pending = null; schedule(it) }
-                    } finally {
-                        run.done.complete(Unit)
                     }
+                } finally {
+                    run.done.complete(Unit)
                 }
                 retired?.dispose()
             }
         }
     }
+
+    // A summary shares the approved stream, options, level and cancellation of this attempt.
+    // On resume there is no live route. Ask the installed router before sending any history.
+    private fun hostSummarizer(selected: Model, options: JsonObject) = Summarizer { prompt, signal ->
+        val run = checkNotNull(active) { "Summarization requires an active attempt" }
+        if (signal.aborted) throw kotlinx.coroutines.CancellationException("Summarization aborted")
+        val level = session.state.thinkingLevel
+        val summary = if (virtualKey == null) {
+            modelSummarizer(selected, routedStream, level, binding.sessionId, options)
+        } else {
+            val route = run.approvedRoute ?: resolveVirtual(level, session.state.messages, signal)
+                ?: return@Summarizer virtualStop(selected, aborted = signal.aborted)
+            run.approvedRoute = route
+            val (target, thinking) = route
+            modelSummarizer(target.model, target.stream, thinking, binding.sessionId, target.options)
+        }
+        summary.summarize(prompt, signal)
+    }
+
+    // Route once per request so the loop records the physical model and clamped thinking level.
+    private suspend fun prepareVirtual(context: AgentContext, signal: AbortSignal): TurnUpdate? {
+        if (virtualKey == null) return null
+        val selected = session.state
+        // Reset the loop model on failure so a previous turn's route cannot be reused.
+        val choice = if (signal.aborted) null else resolveVirtual(selected.thinkingLevel, context.messages, signal)
+        // Compaction can run during prepareRoutedContext, before the first provider byte.
+        checkNotNull(active).approvedRoute = choice
+        return TurnUpdate(
+            context = choice?.let { session.prepareRoutedContext(context, it.first.model, signal) },
+            model = choice?.first?.model ?: selected.model,
+            thinkingLevel = choice?.second ?: selected.thinkingLevel,
+        )
+    }
+
+    private suspend fun dispatchVirtual(
+        selected: Model,
+        request: ModelRequest,
+        emit: suspend (AssistantFrame) -> Unit,
+    ): Message {
+        if (request.signal.aborted) return virtualStop(selected, aborted = true)
+        val target = approvedTarget(request.model) ?: return virtualStop(selected, aborted = false)
+        return target.stream.stream(request.copy(model = target.model, options = target.options), emit)
+    }
+
+    private suspend fun resolveVirtual(
+        thinkingLevel: String,
+        messages: List<Message>,
+        signal: AbortSignal,
+    ): Pair<HostModelTarget, String>? {
+        val key = virtualKey ?: return failRoute()
+        val router = installed.value.routers[key] ?: return failRoute()
+        val choice = try {
+            signal.awaitCallback {
+                router(PluginRouteCall(key, thinkingLevel, previousTarget(messages), targetKeys, signal))
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (signal.aborted) return null
+            return failRoute()
+        }
+        if (choice.model.type != "chat" || choice.thinkingLevel?.isBlank() == true) return failRoute()
+        val target = approvedTarget(choice.model.provider, choice.model.id) ?: return failRoute()
+        return target to clampThinkingLevel(target.model, choice.thinkingLevel ?: thinkingLevel)
+    }
+
+    private fun failRoute(): Pair<HostModelTarget, String>? {
+        pluginError.value = "virtual model routing failed"
+        return null
+    }
+
+    private fun approvedTarget(model: Model): HostModelTarget? =
+        if (isVirtualModel(model)) null else approvedTarget(model.provider, model.id)
+
+    private fun approvedTarget(provider: String, id: String): HostModelTarget? =
+        approvedTargets.firstOrNull { it.model.provider == provider && it.model.id == id }
+
+    private fun lookupApproved(provider: String, id: String): Model? = approvedTarget(provider, id)?.model
+
+    private fun previousTarget(messages: List<Message>): ModelKey? {
+        val latest = findLatestResponse(messages.map { it.fields }) ?: return null
+        if (isVirtualModel(latest)) return null
+        val provider = latest.string("provider") ?: return null
+        val id = latest.string("model") ?: return null
+        if (approvedTarget(provider, id) == null) return null
+        return ModelKey(provider, id)
+    }
+
+    private fun virtualStop(selected: Model, aborted: Boolean) = Message.assistant(
+        selected, emptyList(), if (aborted) StopReason.ABORTED else StopReason.ERROR,
+        error = if (aborted) "Request aborted" else "Virtual model routing failed",
+    )
 }
+
+private fun receiptMatches(
+    stored: cc.unitmesh.autodev.durable.DurableReceipt,
+    call: ToolCall,
+    prepared: JsonObject? = null,
+): Boolean {
+    val tool = stored.intent.string("tool")
+    if (tool != null && tool != call.name) return false
+    val arguments = stored.intent["arguments"]
+    return arguments == null || arguments == call.arguments || (prepared != null && arguments == prepared)
+}
+
+private fun Model.hasIdentity() = !fields.string("provider").isNullOrBlank() && !fields.string("id").isNullOrBlank()
+
+private fun freezeModelTargets(model: Model, targets: List<HostModelTarget>): List<HostModelTarget> {
+    if (targets.isEmpty()) {
+        require(!isVirtualModel(model)) { "Virtual model requires approved targets" }
+        return emptyList()
+    }
+    require(isVirtualModel(model) && isModelType(model, "chat") && model.hasIdentity()) {
+        "Virtual routing requires a pi-virtual model"
+    }
+    val keys = mutableSetOf<Pair<String, String>>()
+    return targets.map { target ->
+        require(!isVirtualModel(target.model) && isModelType(target.model, "chat")) { "Physical chat target required" }
+        require(target.model.hasIdentity() && !target.model.fields.string("api").isNullOrBlank()) { "Physical chat target required" }
+        require(target.model.provider != model.provider || target.model.id != model.id) {
+            "Physical target conflicts with the virtual model"
+        }
+        require(keys.add(target.model.provider to target.model.id)) { "Duplicate model target" }
+        target
+    }
+}
+
+private fun memoizingAuthorizer(authorizer: Authorizer, durable: DurableRuntime?): Authorizer {
+    if (durable == null) return authorizer
+    return Authorizer { operation ->
+        val key = MemoKey(
+            listOf(
+                operation.key.callId, operation.toolName, operation.version, operation.effect.name,
+                operation.binding.principal, operation.binding.target, operation.binding.workspace,
+                operation.arguments.toString(),
+            ).joinToString("|"),
+            "authorize",
+        )
+        durable.runner.get(durable.sessionId, key)?.let { stored ->
+            return@Authorizer if (stored["allow"] == JsonPrimitive(true)) Permission.Allow
+            else Permission.Deny(stored.string("reason").orEmpty())
+        }
+        val permission = authorizer.authorize(operation)
+        durable.runner.putIfAbsent(
+            durable.lease, key,
+            buildJsonObject {
+                put("allow", permission is Permission.Allow)
+                if (permission is Permission.Deny) put("reason", permission.reason)
+            },
+        )
+        permission
+    }
+}
+
+private fun memoizingHooks(hooks: SessionHooks?, durable: DurableRuntime?): SessionHooks? {
+    if (hooks == null || durable == null) return hooks
+    return SessionHooks(
+        handles = hooks.handles,
+        onEntry = hooks.onEntry,
+        onError = hooks.onError,
+    ) { event, preview ->
+        val taskId = event.messageEntryId
+            ?: "${event.phase.wireName}-${event.turnIndex}-${event.message?.fields?.string("timestamp") ?: "turn"}"
+        val key = MemoKey(taskId, event.phase.wireName)
+        durable.runner.get(durable.sessionId, key)?.let { return@SessionHooks decodeDecision(it) }
+        val decision = hooks.onBoundary(event, preview)
+        durable.runner.putIfAbsent(durable.lease, key, encodeDecision(decision))
+        decision
+    }
+}
+
+private fun encodeDecision(decision: BoundaryDecision) = buildJsonObject {
+    put("continueRun", decision.continueRun)
+    putJsonArray("entries") { decision.entries.forEach { add(it) } }
+}
+
+private fun decodeDecision(value: JsonObject) = BoundaryDecision(
+    entries = value["entries"]?.jsonArray?.map { it.jsonObject }.orEmpty(),
+    continueRun = value["continueRun"] == JsonPrimitive(true),
+)

@@ -3,7 +3,7 @@
 package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.*
-import cc.unitmesh.autodev.coding.compaction.modelSummarizer
+import cc.unitmesh.autodev.coding.compaction.checkActive
 import cc.unitmesh.autodev.coding.session.jsArray
 import kotlin.js.json
 import kotlinx.serialization.json.Json
@@ -42,22 +42,34 @@ internal suspend fun JsAgentSession.navigate(
     session: AgentSession, targetId: String, params: dynamic, installed: () -> Unit
 ): dynamic {
     val old = session.manager.leafId
-    val current = agent.sessionConfig()
     val summarize = params?.summarize == true
     val reserve = if (settingsManager?.getBranchSummarySettings == null) 0
-        else settingsManager.getBranchSummarySettings().reserveTokens as? Int ?: 0
-    val window = model?.contextWindow as? Int
-    val options = NavigationOptions(
-        summarize, params?.customInstructions as? String, params?.replaceInstructions == true,
-        params?.label as? String, if (window == null) 0 else (window - reserve).coerceAtLeast(1)
-    )
+        else (settingsManager.getBranchSummarySettings().reserveTokens as? Number)?.toInt() ?: 0
     lateinit var result: NavigationResult
     agent.managed { signal ->
-        val summarizer = modelSummarizer(current.model, current.stream, current.thinkingLevel)
-        result = session.navigateTree(targetId, options, summarizer, signal) { preparation ->
-            val event = json("type" to "session_before_tree", "preparation" to preparation.toJs(), "signal" to agent.signal)
-            val decision = if (extensionRunner?.emit == null) null else resolve(extensionRunner.emit(event))
-            treeDecision(decision)
+        try {
+            if (summarize) routing.resetSummaryRoute()
+            val options = NavigationOptions(
+                summarize, params?.customInstructions as? String, params?.replaceInstructions == true,
+                params?.label as? String, resolveTokenBudget = {
+                    signal.checkActive()
+                    val route = routing.summaryRoute(model, thinkingLevel)
+                    signal.checkActive()
+                    val window = ((route?.model ?: model)?.contextWindow as? Number)?.toInt() ?: 0
+                    (if (window > 0) window else 128000) - reserve
+                }
+            )
+            val summarizer = if (summarize) summaryStream(defaultStream, "branchSummary") else null
+            result = session.navigateTree(targetId, options, summarizer, signal) { preparation ->
+                val event = json("type" to "session_before_tree", "preparation" to preparation.toJs(), "signal" to agent.signal)
+                val decision = if (extensionRunner?.emit == null) null else resolve(extensionRunner.emit(event))
+                treeDecision(decision)
+            }
+        } catch (failure: Throwable) {
+            if (!signal.aborted) throw failure
+            result = NavigationResult(cancelled = true, aborted = true)
+        } finally {
+            if (summarize) routing.resetSummaryRoute()
         }
     }
     val output = json("cancelled" to result.cancelled)

@@ -15,6 +15,7 @@ private fun List<Message>.json() = JsonArray(map { it.fields })
 
 /** Pi event vocabulary for JSONL and host adapters. Consumers must treat transcript contents as private. */
 fun AgentEvent.toJson(): JsonObject = buildJsonObject {
+    (this@toJson as? AgentEvent.ToolEvent)?.parentToolCallId?.let { put("parentToolCallId", it) }
     when (val event = this@toJson) {
         AgentEvent.AgentStart -> put("type", "agent_start")
         AgentEvent.TurnStart -> put("type", "turn_start")

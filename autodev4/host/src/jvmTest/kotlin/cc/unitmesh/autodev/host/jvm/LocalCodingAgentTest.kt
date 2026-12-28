@@ -124,6 +124,61 @@ class LocalCodingAgentTest {
         }
     }
 
+    @Test fun sqliteBackendRunsTheSameHostToolLoopAndReopensWithoutReplaying() = workspace { root, home ->
+        if (!Files.isExecutable(Path.of("/bin/bash"))) return@workspace
+        val file = root.resolve("data.txt")
+        Files.writeString(file, "\uFEFFold\r\nsecond\r\n")
+        val project = Files.createDirectories(root.resolve(".autodev3"))
+        Files.writeString(Files.createDirectory(project.resolve("prompts")).resolve("change.md"), "Edit $1")
+        val requests = CopyOnWriteArrayList<JsonObject>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/chat/completions") { connection ->
+            connection.use { exchange ->
+                val body = exchange.requestBody.readAllBytes().decodeToString()
+                requests += Json.parseToJsonElement(body).jsonObject
+                val data = response(requests.size - 1).encodeToByteArray()
+                exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, data.size.toLong())
+                exchange.responseBody.write(data)
+            }
+        }
+        server.start()
+        try {
+            val model = Model(buildJsonObject {
+                put("baseUrl", "http://127.0.0.1:${server.address.port}/v1")
+                put("id", "loopback")
+                put("provider", "local")
+                put("api", "openai-completions")
+            })
+            val actual = mutableListOf<Operation>()
+            val options = buildJsonObject { put("apiKey", "in-memory-test-secret") }
+            LocalCodingAgent.open(
+                root, home, model, sessionId = "durable", effects = Effect.entries.toSet(),
+                authorizer = Authorizer { operation -> actual.add(operation); Permission.Allow },
+                modelOptions = options, storage = SessionStorage.SQLITE,
+            ).use { agent ->
+                val run = agent.prompt("/change data.txt")
+                assertEquals("Finished", run.messages.last().text)
+                assertEquals(listOf("read", "edit", "bash"), actual.map { it.toolName })
+                assertEquals("\uFEFFnew\r\nsecond\r\n", Files.readString(file))
+                assertIs<Receipt.Completed>(agent.runtime.receipts.lookup(actual[1]))
+            }
+            assertTrue(Files.isRegularFile(home.resolve("autodev.sqlite")))
+            assertFalse(Files.exists(home.resolve("durable/session.jsonl")))
+            LocalCodingAgent.open(
+                root, home, model, sessionId = "durable", storage = SessionStorage.SQLITE, createIfMissing = false,
+            ).use { agent ->
+                assertIs<Receipt.Completed>(agent.runtime.receipts.lookup(actual[1]))
+                assertEquals("Finished", agent.runtime.state.messages.last().text)
+                assertEquals("Finished", agent.prompt("Continue").messages.last().text)
+                assertEquals(5, requests.size)
+                assertTrue(requests.last().objects("tools").none { it.getValue("function").jsonObject.string("name") == "bash" })
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun unknownIntentsSurviveRestartAndCannotBeReusedForDifferentArguments() = workspace { root, home ->
         val binding = ExecutionBinding("owner", "audit1", "local", root.toString())
         val operation = Operation(

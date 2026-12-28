@@ -252,6 +252,64 @@ class AgentSessionTest {
         history.appendMessage(Message.user("start").fields)
         history.appendMessage(reply("long answer").fields)
         val entered = CompletableDeferred<Unit>()
+        var requests = 0
+        var summaries = 0
+        val session = AgentSession(history, LoopConfig(model, ModelStream { _, _ ->
+            requests++
+            reply("after")
+        }), compaction = CompactionPolicy(Summarizer { _, _ ->
+            if (++summaries == 1) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            reply("summary")
+        }, CompactionSettings(keepRecentTokens = 1), contextWindow = 10))
+        val run = async { session.prompt("no send") }
+        entered.await()
+        assertTrue(session.isBusy)
+        assertFailsWith<IllegalStateException> { session.setTools(emptyList()) }
+        val idle = async(start = CoroutineStart.UNDISPATCHED) { session.waitForIdle() }
+        assertFalse(idle.isCompleted)
+        session.abort()
+        assertEquals(StopReason.ABORTED, run.await().last().stopReason)
+        idle.await()
+        assertEquals(0, requests)
+        assertEquals(0, history.getEntries().count { it.string("type") == "compaction" })
+        assertFalse(session.isBusy)
+        assertEquals("after", session.prompt("again").last().text)
+        assertEquals(1, requests)
+    }
+
+    @Test fun abortDuringOverflowCompactionResolvesWithoutRetry() = runTest {
+        history.appendMessage(Message.user("prior").fields)
+        history.appendMessage(reply("answer").fields)
+        val entered = CompletableDeferred<Unit>()
+        var requests = 0
+        var summaries = 0
+        val session = AgentSession(history, LoopConfig(model, ModelStream { _, _ ->
+            requests++
+            if (requests == 1) failure("prompt is too long") else reply("after")
+        }), compaction = CompactionPolicy(Summarizer { _, _ ->
+            if (++summaries == 1) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            reply("summary")
+        }, CompactionSettings(keepRecentTokens = 1)))
+        val run = async { session.prompt("next") }
+        entered.await()
+        session.abort()
+        assertEquals(StopReason.ERROR, run.await().last().stopReason)
+        session.waitForIdle()
+        assertEquals(1, requests)
+        assertEquals(0, history.getEntries().count { it.string("type") == "compaction" })
+        assertEquals("after", session.prompt("again").last().text)
+    }
+
+    @Test fun jobCancellationDuringAutoCompactionStillPropagates() = runTest {
+        history.appendMessage(Message.user("start").fields)
+        history.appendMessage(reply("long answer").fields)
+        val entered = CompletableDeferred<Unit>()
         val session = AgentSession(history, LoopConfig(model, ModelStream { _, _ -> fail("unexpected model call") }),
             compaction = CompactionPolicy(Summarizer { _, _ ->
                 entered.complete(Unit)
@@ -260,13 +318,10 @@ class AgentSessionTest {
         val count = history.entryCount
         val run = async { session.prompt("no send") }
         entered.await()
-        assertTrue(session.isBusy)
-        assertFailsWith<IllegalStateException> { session.setTools(emptyList()) }
-        val idle = async(start = CoroutineStart.UNDISPATCHED) { session.waitForIdle() }
-        assertFalse(idle.isCompleted)
-        session.abort()
+        run.cancel()
         assertFailsWith<CancellationException> { run.await() }
-        idle.await()
+        assertTrue(run.isCancelled)
+        session.waitForIdle()
         assertEquals(count, history.entryCount)
         assertFalse(session.isBusy)
     }

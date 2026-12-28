@@ -1,0 +1,17 @@
+{
+  "plugins": [
+    {
+      "id": "router",
+      "jar": "java-router.jar",
+      "virtualModels": [
+        { "provider": "router", "id": "auto" }
+      ]
+    }
+  ],
+  "routing": {
+    "provider": "router",
+    "id": "auto",
+    "targets": ["small", "large"],
+    "thinkingLevel": "high"
+  }
+}

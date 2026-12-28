@@ -26,7 +26,9 @@ export class ExtensionHost {
   #load;
 
   constructor({ importer, ...options }) {
-    this.#load = importer == null ? loadExtensionModule : createExtensionImporter(importer);
+    this.#load = importer == null
+      ? (path, api) => loadExtensionModule(path, api, options.cwd)
+      : createExtensionImporter(importer);
     this.#host = new JsExtensionHost(options);
   }
 

@@ -14,6 +14,8 @@ import cc.unitmesh.autodev.host.plugins.PluginFormat
 import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.net.URLClassLoader
@@ -54,7 +56,7 @@ class JarPluginSourceTest {
         stream, emptyList(), Authorizer { Permission.Allow }, pluginGrants = listOf(PluginGrant(source.id))
     )
 
-    private fun compile(version: String, id: String = "example", fail: Boolean = false) {
+    private fun compile(version: String, id: String = "example", fail: Boolean = false, observer: Boolean = false) {
         val java = root.resolve("Example.java")
         Files.writeString(java, """
             package fixture;
@@ -66,6 +68,17 @@ class JarPluginSourceTest {
                 public void activate(JavaExtensionApi api) {
                     api.onDispose(() -> JarPluginSourceTest.recordDispose(Late.value()));
                     if ($fail) throw new IllegalStateException("activation failed");
+                    if ($observer) api.on("agent_start", event -> {
+                        try {
+                            java.nio.file.Path root = java.nio.file.Path.of(api.getBinding().getWorkspace());
+                            java.nio.file.Files.createFile(root.resolve("started"));
+                            try {
+                                Thread.sleep(15000);
+                            } catch (InterruptedException stop) {
+                                java.nio.file.Files.createFile(root.resolve("interrupted"));
+                            }
+                        } catch (java.io.IOException e) { throw new IllegalStateException(e); }
+                    });
                 }
                 public static class Other extends Example {}
                 public static class Late {
@@ -106,6 +119,32 @@ class JarPluginSourceTest {
     private fun URLClassLoader.assertReleased() {
         assertNull(findResource("fixture/Example.class"))
         assertTrue(Files.notExists(Path.of(getURLs().single().toURI())))
+    }
+
+    @Test fun stopInterruptsAnObserverBeforeReleasingItsJar() = runBlocking {
+        compile("observer", observer = true)
+        publish()
+        val runtime = ExecutionHost(
+            binding, SessionManager.inMemory(binding.workspace, binding.sessionId), model,
+            ModelStream { _, _ -> Message.assistant(model, listOf(textBlock("done"))) },
+            emptyList(), Authorizer { Permission.Allow },
+            pluginGrants = listOf(PluginGrant(source.id, observeEvents = true))
+        )
+        runtime.reloadSources(listOf(source))
+        val loader = opened.get().single()
+        try {
+            withTimeout(5000) {
+                val run = async { runtime.prompt("wait") }
+                while (!Files.exists(root.resolve("started"))) kotlinx.coroutines.delay(5)
+                assertTrue(runtime.stop(assertNotNull(runtime.attempts.value)))
+                assertTrue(run.await().aborted)
+                assertTrue(Files.exists(root.resolve("interrupted")))
+            }
+        } finally {
+            runtime.close()
+        }
+        loader.assertReleased()
+        assertEquals(listOf("observer"), disposed.get())
     }
 
     @Test fun replacingTheSamePathPreservesBothLiveGenerations() = runTest {

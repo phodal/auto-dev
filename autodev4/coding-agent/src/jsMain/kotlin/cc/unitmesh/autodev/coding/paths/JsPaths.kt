@@ -30,6 +30,29 @@ private fun PathCandidate.toJs(): dynamic = json("spelling" to spelling, "absolu
 private fun candidate(value: dynamic) =
     PathCandidate(value.spelling as String, value.absolutePath as String)
 
+private fun decodeUri(name: String): String = js("decodeURIComponent")(name) as String
+
+private fun encodeUri(name: String): String =
+    (js("encodeURIComponent")(name) as String).replace("%3A", ":", ignoreCase = true)
+
+private fun jsUrl(href: String): dynamic {
+    val make: dynamic = js("(function(value) { return new URL(value); })")
+    return make(href)
+}
+
+// Decode each URL segment, then write variants back encoded so '%', tab, '#', and '\' stay in the name.
+internal fun parseJsFileUrl(href: String): FileUrlNames? = try {
+    val url = jsUrl(href)
+    val names = (url.pathname as String).split("/").map(::decodeUri)
+    FileUrlNames(names) { next ->
+        val copy = jsUrl(href)
+        copy.pathname = next.joinToString("/") { encodeUri(it) }
+        copy.href as String
+    }
+} catch (_: dynamic) {
+    null
+}
+
 @JsExport
 fun jsIsLocalPath(value: String): Boolean = isLocalPath(value)
 
@@ -68,13 +91,7 @@ class JsPaths(private val host: dynamic) {
 
     private fun candidates(path: String, cwd: String): List<PathCandidate> {
         val paths = paths()
-        return readCandidates(path, { paths.resolve(it, cwd) }, { host.decompose(it) as String }) { href ->
-            val parsed = host.parseUrl(href)
-            if (parsed == null) null else FileUrlNames(
-                (parsed.names as Array<String>).toList(),
-                { parsed.withNames(it.toTypedArray()) as String },
-            )
-        }
+        return readCandidates(path, { paths.resolve(it, cwd) }, { host.decompose(it) as String }, ::parseJsFileUrl)
     }
 
     fun readCandidates(path: String, cwd: String): Array<dynamic> =

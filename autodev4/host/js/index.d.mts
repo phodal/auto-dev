@@ -14,12 +14,18 @@ export interface ExecutionBinding {
 
 export type Effect = "read" | "write" | "process";
 
+export interface PluginModelKey {
+  readonly provider: string;
+  readonly id: string;
+}
+
 export interface PluginGrant {
   id: string;
   tools?: Readonly<Record<string, Effect>>;
   observeEvents?: boolean;
   interceptTools?: readonly string[];
   commands?: readonly string[];
+  virtualModels?: readonly PluginModelKey[];
 }
 
 export interface AuthorizationRequest {
@@ -67,6 +73,26 @@ export interface ExtensionCommand {
   handler: (args: string, ctx: CommandCallContext) => Awaitable<string | void>;
 }
 
+/** Route input without messages, endpoints, headers or credentials. `signal` is not part of JSON. */
+export interface PluginRouteRequest {
+  readonly model: PluginModelKey;
+  readonly thinkingLevel: string;
+  readonly previous?: { readonly model: PluginModelKey };
+  readonly targets: readonly PluginModelKey[];
+  readonly signal: AbortSignal;
+}
+
+export interface PluginRouteChoice {
+  model: PluginModelKey;
+  thinkingLevel?: string;
+}
+
+export interface VirtualModelRegistration {
+  provider: string;
+  id: string;
+  route: (request: PluginRouteRequest) => Awaitable<PluginRouteChoice>;
+}
+
 export interface CommandDescriptor {
   readonly name: string;
   readonly description: string;
@@ -110,6 +136,7 @@ export interface ExtensionAPI {
     tool: ExtensionTool<Schema, Details>
   ) => void;
   readonly registerCommand: (name: string, command: ExtensionCommand) => void;
+  readonly registerVirtualModel: (model: VirtualModelRegistration) => void;
   readonly on: Subscribe;
   /** Runs synchronously in reverse registration order, including on rollback. */
   readonly onDispose: (handler: ExtensionDisposer) => void;
@@ -122,8 +149,8 @@ export type ExtensionImporter = (source: ExtensionPath) => Awaitable<{ default: 
 export declare function createExtensionImporter(
   importer: ExtensionImporter
 ): (source: ExtensionPath, api: ExtensionAPI) => Promise<void>;
-/** Load a trusted local .js or .mjs ES module in the current process. */
-export declare function loadExtensionModule(path: ExtensionPath, api: ExtensionAPI): Promise<void>;
+/** Load a trusted local .js or .mjs ES module. Relative paths resolve against cwd when it is given. */
+export declare function loadExtensionModule(path: ExtensionPath, api: ExtensionAPI, cwd?: string): Promise<void>;
 
 interface PluginIdentity {
   id: string;
@@ -166,8 +193,22 @@ interface HostOptions {
 // The bridge passes the caller's model through without filling in catalog metadata.
 type HostModel = Pick<Model, "id" | "provider" | "api"> & Partial<Model>;
 type StreamOptions = SimpleStreamOptions & { signal: AbortSignal; identity: ClientIdentity };
+type HostStreamFn<M extends HostModel = Model> = (
+  model: M, context: TranscriptContext, options: StreamOptions
+) => ReturnType<StreamFn>;
 
-export type ExtensionHostOptions<M extends HostModel = Model> = HostOptions & (
+/** Physical chat target. Stream, credentials and options stay on this entry. */
+export interface HostModelTarget<M extends HostModel = Model> {
+  model: M;
+  streamFn: HostStreamFn<M>;
+  modelOptions?: JsonObject;
+  getApiKey?: AgentOptions["getApiKey"];
+}
+
+export type ExtensionHostOptions<M extends HostModel = Model> = HostOptions & {
+  /** Explicit physical targets for a pi-virtual startup model. Default is unused. */
+  modelTargets?: readonly HostModelTarget[];
+} & (
   | {
       model: HostModel;
       streamFn?: never;
@@ -176,7 +217,7 @@ export type ExtensionHostOptions<M extends HostModel = Model> = HostOptions & (
     }
   | {
       model: M;
-      streamFn: (model: M, context: TranscriptContext, options: StreamOptions) => ReturnType<StreamFn>;
+      streamFn: HostStreamFn<M>;
       getApiKey?: AgentOptions["getApiKey"];
       identity?: ClientIdentity;
     }

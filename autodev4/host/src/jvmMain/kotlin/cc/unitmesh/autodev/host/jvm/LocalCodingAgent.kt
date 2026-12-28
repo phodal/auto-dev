@@ -5,9 +5,12 @@ package cc.unitmesh.autodev.host.jvm
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.SessionHooks
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
+import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
+import cc.unitmesh.autodev.coding.prompt.PromptContextFile
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
@@ -18,6 +21,7 @@ import cc.unitmesh.autodev.codemode.createCodemodeTool
 import cc.unitmesh.autodev.codemode.jvm.JvmCodeModeEngines
 import cc.unitmesh.autodev.codemode.jvm.QuickJsCodeModeEngine
 import cc.unitmesh.autodev.host.*
+import cc.unitmesh.autodev.host.plugins.HostModelTarget
 import cc.unitmesh.autodev.host.plugins.PluginGrant
 import kotlinx.serialization.json.JsonObject
 import java.nio.file.Files
@@ -56,12 +60,15 @@ private class LocalResources(root: Path) : ResourceSource {
 }
 
 /** This host registration is explicit. Enabling local process execution grants a trusted shell. */
-fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
-    val files = JvmFileOperations(root)
-    val search = JvmSearchOperations(root)
+fun localTools(root: Path, effects: Set<Effect>): List<Registration> =
+    toolsFrom(LocalJvmExecutionEnv(root), effects)
+
+fun toolsFrom(env: ExecutionEnv, effects: Set<Effect>): List<Registration> {
+    val files = env.files
+    val search = env.search
     return buildList {
         if (Effect.READ in effects) {
-            add(Registration(createReadTool(files), Effect.READ, "1"))
+            add(Registration(createReadTool(files, JvmImagePixelCodec()), Effect.READ, "1"))
             add(Registration(createLsTool(search), Effect.READ, "1"))
             add(Registration(createFindTool(search), Effect.READ, "1"))
             add(Registration(createGrepTool(search), Effect.READ, "1"))
@@ -71,14 +78,27 @@ fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
             add(Registration(createWriteTool(files), Effect.WRITE, "1"))
         }
         if (Effect.PROCESS in effects) {
-            add(Registration(createBashTool(JvmProcessOperations(root)), Effect.PROCESS, "1"))
+            val process = checkNotNull(env.process) { "Execution target ${env.target} has no process operations" }
+            add(Registration(createBashTool(process), Effect.PROCESS, "1"))
         }
     }
 }
 
+enum class SessionStorage { FILES, SQLITE }
+
+private class OpenedSession(
+    val manager: cc.unitmesh.autodev.coding.session.SessionManager,
+    val receipts: ReceiptStore,
+    val durable: DurableRuntime? = null,
+    private val closeSession: () -> Unit,
+) : AutoCloseable {
+    override fun close() = closeSession()
+}
+
 class LocalCodingAgent private constructor(
     val runtime: ExecutionHost,
-    private val directory: SessionDirectory,
+    private val directory: OpenedSession,
+    private val durableRuntime: DurableRuntime? = null,
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
@@ -112,7 +132,7 @@ class LocalCodingAgent private constructor(
             workspace: Path,
             sessionHome: Path,
             model: Model,
-            stream: ModelStream = ModelStreams.builtIn().boundTo(model),
+            stream: ModelStream? = if (isVirtualModel(model)) null else ModelStreams.builtIn().boundTo(model),
             sessionId: String = Uuid.generateV7().toString(),
             principal: String = System.getProperty("user.name"),
             target: String = "local-jvm",
@@ -126,7 +146,13 @@ class LocalCodingAgent private constructor(
             sessionHooks: SessionHooks? = null,
             createIfMissing: Boolean = true,
             pluginGrants: List<PluginGrant> = emptyList(),
-            codeMode: Boolean = false
+            modelTargets: List<HostModelTarget> = emptyList(),
+            thinkingLevel: String = "off",
+            automaticCompaction: CompactionSettings? = null,
+            loadProjectContext: Boolean = false,
+            storage: SessionStorage = SessionStorage.FILES,
+            executionEnvFactory: ExecutionEnvFactory = LocalJvmExecutionEnvFactory,
+            codeMode: Boolean = false,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -134,11 +160,36 @@ class LocalCodingAgent private constructor(
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
+            val executionEnv = kotlinx.coroutines.runBlocking { executionEnvFactory.create(binding) }
             val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
-            val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
+            val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
+            val directory = when (storage) {
+                SessionStorage.FILES -> {
+                    require(!java.nio.file.Files.isRegularFile(sessionHome.resolve("autodev.sqlite")) ||
+                        kotlinx.coroutines.runBlocking {
+                            cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore.open(sessionHome.resolve("autodev.sqlite")).use {
+                                it.load(binding.sessionId) == null
+                            }
+                        }) { "Session already exists in the SQLite backend" }
+                    SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
+                        OpenedSession(opened.manager, opened.receipts, closeSession = opened::close)
+                    }
+                }
+                SessionStorage.SQLITE -> openSqliteSession(sessionHome, binding, createIfMissing).let { (store, opened) ->
+                    OpenedSession(
+                        opened.manager, opened.receipts, DurableRuntime(opened.store, opened.lease),
+                    ) {
+                        try {
+                            opened.close()
+                        } finally {
+                            store.close()
+                        }
+                    }
+                }
+            }
             var engine: QuickJsCodeModeEngine? = null
             try {
                 engine = if (codeMode) codeModeEngineFactory() else null
@@ -161,7 +212,7 @@ class LocalCodingAgent private constructor(
                         hooks = { host.toolHooks }
                     )
                 )
-                val registrations = localTools(root, effects).toMutableList()
+                val registrations = toolsFrom(executionEnv, effects).toMutableList()
                 if (codeMode) {
                     val broker = CodeModeBroker(checkNotNull(nested), { host.state.tools }, policy)
                     registrations += Registration(
@@ -172,8 +223,10 @@ class LocalCodingAgent private constructor(
                 }
                 host = ExecutionHost(
                     binding, directory.manager, model, stream, registrations, authorizer,
-                    directory.receipts, options = modelOptions, compaction = compaction, retryPolicy = retryPolicy,
+                    directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
+                    compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, nestedCalls = nested,
+                    modelTargets = modelTargets, durable = directory.durable, executionEnv = executionEnv,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
@@ -184,12 +237,15 @@ class LocalCodingAgent private constructor(
                             toolGuidelines = state.tools.associate { it.name to builtinContributions[it.name]?.guidelines.orEmpty() },
                             skills = skills.skills,
                             model = state.model,
-                            customPrompt = systemPrompt
+                            customPrompt = systemPrompt ?: sources?.systemPrompt,
+                            appendSystemPrompt = sources?.appendSystemPrompt?.joinToString("\n\n").orEmpty(),
+                            contextFiles = sources?.agentsFiles.orEmpty().map { PromptContextFile(it.path, it.content) }
                         ))
                     }
                 )
                 return LocalCodingAgent(
-                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics,
+                    host, directory, directory.durable, resources, skills.skills, prompts.templates,
+                    skills.diagnostics + prompts.diagnostics,
                     engine
                 )
             } catch (e: Throwable) {

@@ -2,19 +2,21 @@
 
 package cc.unitmesh.autodev.coding.session
 
+import cc.unitmesh.autodev.agent.asJs
+import cc.unitmesh.autodev.agent.asJson
 import kotlin.js.json
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 
-private fun decode(value: dynamic) = Json.parseToJsonElement(JSON.stringify(value))
+private fun decode(value: dynamic) = asJson(value)
 private fun optional(value: dynamic) = if (value === undefined) null else decode(value)
 private fun obj(value: dynamic): JsonObject? = if (value == null) null else decode(value).jsonObject
 private fun records(value: dynamic): List<JsonObject> =
     if (value == null) emptyList() else List(value.length as Int) { decode(value[it]).jsonObject }
 
-private fun JsonElement.jsValue(): dynamic = JSON.parse<dynamic>(toString())
+private fun JsonElement.jsValue(): dynamic = asJs(this)
 internal fun List<JsonObject>.jsArray(): dynamic {
     val result = js("[]")
     for (entry in this) result.push(entry.jsValue())

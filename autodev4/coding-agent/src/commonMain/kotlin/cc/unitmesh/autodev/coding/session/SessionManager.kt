@@ -28,15 +28,55 @@ class SessionManager private constructor(val cwd: String) {
     private val labels = linkedMapOf<String, JsonObject>()
     internal var beforeAppend: ((JsonObject) -> Unit)? = null
     private var beforeSelect: ((String?) -> Unit)? = null
+    private var beforeCommit: ((List<JsonObject>, String?) -> Unit)? = null
+    private var hydrator: (() -> Unit)? = null
+
+    /** Reload journal rows that are outside the current working set before tree access. */
+    fun attachHydrator(block: () -> Unit) {
+        hydrator = block
+    }
+
+    private fun ensureHydrated() {
+        hydrator?.invoke()
+    }
+
+    /** Load omitted journal rows without changing the selected leaf. */
+    fun hydrate() {
+        ensureHydrated()
+    }
 
     /** A failed append must leave the entry invisible in both the tree and the active branch. */
     fun attachJournal(write: (JsonObject) -> Unit) = attachJournal(null, write)
 
     /** A host may persist an explicit leaf selection without appending a synthetic conversation entry. */
-    fun attachJournal(select: ((String?) -> Unit)?, write: (JsonObject) -> Unit) {
+    fun attachJournal(select: ((String?) -> Unit)?, write: (JsonObject) -> Unit) =
+        attachJournal(select, write, null)
+
+    /**
+     * [commit] persists a validated batch of entries and the resulting leaf in one host transaction.
+     * Boundary drafts use this path so a mid-commit failure cannot leave a partial journal.
+     */
+    fun attachJournal(
+        select: ((String?) -> Unit)?,
+        write: (JsonObject) -> Unit,
+        commit: ((entries: List<JsonObject>, leafId: String?) -> Unit)?,
+    ) {
         check(beforeAppend == null) { "A journal is already attached" }
         beforeSelect = select
         beforeAppend = write
+        beforeCommit = commit
+    }
+
+    internal val supportsBatchCommit: Boolean get() = beforeCommit != null
+
+    /** Persist [entries] and [leafId] without publishing them to the in-memory tree. */
+    internal fun commitJournal(entries: List<JsonObject>, leafId: String?) {
+        checkNotNull(beforeCommit)(entries, leafId)
+    }
+
+    /** Publish entries that a successful [commitJournal] already wrote. */
+    internal fun publishCommitted(entries: List<JsonObject>) {
+        for (entry in entries) record(entry)
     }
 
     lateinit var header: JsonObject
@@ -196,8 +236,33 @@ class SessionManager private constructor(val cwd: String) {
 
     private fun requireEntry(id: String) = requireNotNull(index[id]) { "Entry $id not found" }
 
+    /** Load journal rows that are not yet in the working set, without moving the active leaf. */
+    fun hydrate(entries: List<JsonObject>) {
+        val leaf = leafId
+        for (entry in entries) {
+            if (entry.entryId in index) continue
+            log.add(entry)
+            index[entry.entryId] = entry
+        }
+        sessionName = null
+        labels.clear()
+        for (entry in log) {
+            when (entry.type) {
+                "session_info" -> sessionName = entry.text("name")?.trim()?.takeIf { it.isNotEmpty() }
+                "label" -> entry.text("targetId")?.let { target ->
+                    if (entry.text("label").isNullOrEmpty()) labels.remove(target) else labels[target] = entry
+                }
+            }
+        }
+        // A concurrent append may have selected a newer leaf while omitted rows were loading.
+        if (leafId == leaf) leafId = leaf
+    }
+
     fun getEntries(): List<JsonObject> = log.toList()
-    fun getEntry(id: String): JsonObject? = index[id]
+    fun getEntry(id: String): JsonObject? {
+        ensureHydrated()
+        return index[id]
+    }
     fun getChildren(parentId: String?): List<JsonObject> = log.filter { it.text("parentId") == parentId }
     fun getLabel(id: String): String? = labels[id]?.text("label")
     fun getBranch(fromId: String? = null): List<JsonObject> = branchPath(index, fromId ?: leafId)
@@ -206,6 +271,7 @@ class SessionManager private constructor(val cwd: String) {
     fun buildSessionProjection(): SessionProjection = projection(getBranch())
 
     fun getTree(): List<SessionTreeNode> {
+        ensureHydrated()
         val nodes = index.mapValues { (id, entry) ->
             SessionTreeNode(entry, getLabel(id), labels[id]?.text("timestamp"))
         }
@@ -221,6 +287,7 @@ class SessionManager private constructor(val cwd: String) {
     }
 
     fun branch(branchFromId: String) {
+        ensureHydrated()
         requireEntry(branchFromId)
         if (leafId != branchFromId) beforeSelect?.invoke(branchFromId)
         leafId = branchFromId

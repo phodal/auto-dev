@@ -15,7 +15,8 @@ internal fun relativizeFindResultPath(resultPath: String, searchPath: String, pa
     return if (directory) normalized.trimEnd('/') + "/" else normalized
 }
 
-internal class NodeSearch(private val call: NodeCall) : SearchOperations {
+internal class NodeSearch(private val call: NodeCall) : SearchOperations, FindLimitHints {
+    override val verboseFindLimit: Boolean get() = ops == null
     private val workspace = call.workspace
     private val pathApi = workspace.path
     private val fs = workspace.fs.promises
@@ -44,7 +45,10 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
                 return Target(target, directory, file)
             } catch (failure: dynamic) {
                 context.checkActive()
-                if (failure?.code != "ENOENT") throw failure
+                if (failure?.code != "ENOENT") {
+                    val reason = failure?.message as? String ?: failure.toString()
+                    error("Could not check ${file.absolute}: $reason")
+                }
             }
         }
         error("Path not found: " + candidates.first().absolute)
@@ -116,32 +120,44 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
     override suspend fun find(
         path: String, pattern: String, maxResults: Int, context: OperationContext
     ): List<String> {
+        val files = mutableListOf<String>()
+        visitFind(path, pattern, maxResults, context) { files.add(it); true }
+        return files
+    }
+
+    override suspend fun visitFind(
+        path: String, pattern: String, maxResults: Int, context: OperationContext,
+        visit: suspend (String) -> Boolean
+    ) {
         val target = lookup(path, context)
         val root = target.path
         if (ops != null) {
             val options = json("ignore" to arrayOf("**/node_modules/**", "**/.git/**"), "limit" to maxResults)
             val files = awaitNode(ops.glob(pattern, root, options))
             context.checkActive()
-            return List(minOf(maxResults, files.length as Int)) { relativizeFindResultPath(files[it], root, pathApi) }
+            val count = minOf(maxResults, files.length as Int)
+            for (index in 0 until count) {
+                context.checkActive()
+                if (!visit(relativizeFindResultPath(files[index], root, pathApi))) return
+            }
+            return
         }
         require(target.directory) { "Not a directory: $root" }
         val windows = pathApi.sep == "\\"
         val glob = FindGlob(pattern, target.candidate.absolute, windows)
         val requireGit = insideRepository(root, context)
         workspace.checked(target.candidate)
-        val files = mutableListOf<String>()
-        var size = -1 // No separator after the last file.
+        var matched = 0
         // Sort during traversal so a limited search returns a stable prefix without buffering all files.
         val args = listOf("--files", "--null", "--sort=path", "--", ".")
         rg(context, root, args, '\u0000', requireGit) { name ->
             val file = (if (windows) name.replace('\\', '/') else name).removePrefix("./")
             if (glob.matches(file)) {
-                files.add(file)
-                size += file.utf8Size() + 1
+                matched++
+                if (!visit(file)) return@rg false
             }
-            files.size < maxResults && size <= DEFAULT_MAX_BYTES
+            matched < maxResults
         }
-        return files
     }
 
     private fun decode(field: dynamic): String = field.text as? String ?: call.host.fromBase64(field.bytes)
@@ -149,6 +165,15 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
     override suspend fun grep(
         path: String, query: GrepQuery, maxResults: Int, context: OperationContext
     ): List<GrepLine> {
+        val lines = mutableListOf<GrepLine>()
+        visitGrep(path, query, maxResults, context) { lines.add(it); true }
+        return lines
+    }
+
+    override suspend fun visitGrep(
+        path: String, query: GrepQuery, maxResults: Int, context: OperationContext,
+        visit: suspend (GrepLine) -> Boolean
+    ) {
         val target = lookup(path, context, grep = true)
         val root: String = if (target.directory) target.path else pathApi.dirname(target.path)
         val args = buildList {
@@ -161,9 +186,9 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
             add(query.pattern)
             add(if (target.directory) "." else "./" + pathApi.basename(target.path))
         }
-        val lines = mutableListOf<GrepLine>()
         var count = 0
-        var size = 0
+        var selectedPath: String? = null
+        var selectedLine = 0
         rg(context, root, args, '\n') { record ->
             val event = JSON.parse<dynamic>(record)
             val hit = event.type == "match"
@@ -174,19 +199,26 @@ internal class NodeSearch(private val call: NodeCall) : SearchOperations {
             if (!glob.isNullOrEmpty() && matches(file, glob.removePrefix("!")) == glob.startsWith('!')) {
                 return@rg true
             }
-            // The extra match is only a lookahead. Context up to that match is already present.
+            // The extra match is only a lookahead. Keep the last selected match's context window.
             val text = sliceHead(decode(data.lines).trimEnd('\r', '\n'), GREP_MAX_LINE_LENGTH + 2)
-            lines.add(GrepLine(file, data.line_number, text, hit))
-            size += file.length + text.length + 1
-            if (hit) count++
-            count < maxResults && size <= DEFAULT_MAX_BYTES
+            val line = GrepLine(file, data.line_number, text, hit)
+            if (!visit(line)) return@rg false
+            if (hit) {
+                count++
+                if (count == maxResults - 1) {
+                    selectedPath = file
+                    selectedLine = line.lineNumber
+                }
+            }
+            if (count < maxResults) return@rg true
+            val anchor = selectedPath ?: return@rg false
+            file == anchor && line.lineNumber - selectedLine <= query.contextLines
         }
-        return lines
     }
 
     private suspend fun rg(
         context: OperationContext, cwd: String, args: List<String>, delimiter: Char,
-        requireGit: Boolean = false, record: (String) -> Boolean
+        requireGit: Boolean = false, record: suspend (String) -> Boolean
     ) {
         val gitFlag = if (requireGit) "--require-git" else "--no-require-git"
         val flags = listOf("--no-config", "--hidden", gitFlag, "--threads=1", "--glob=!.git")

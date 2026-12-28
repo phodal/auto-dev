@@ -54,7 +54,8 @@ class NestedCallRecorder {
                 entries.update { it.copy(complete = false) }
                 return null
             }
-            val json = toolCall.fields["arguments"]?.takeUnless { it == JsonNull }?.toString() ?: "{}"
+            val snapshot = serializableArguments(toolCall.fields["arguments"])
+            val json = snapshot.toString()
             val size = json.encodeToByteArray().size
             val keep = size <= NESTED_CALL_LIMITS.maxArgumentBytesPerCall &&
                 old.bytes + size <= NESTED_CALL_LIMITS.maxArgumentBytesTotal
@@ -62,7 +63,7 @@ class NestedCallRecorder {
                 put("id", toolCall.id)
                 put("name", toolCall.name)
                 put("status", "unfinished")
-                if (keep) put("arguments", Json.parseToJsonElement(json)) else put("argumentsBytes", size)
+                if (keep) put("arguments", snapshot) else put("argumentsBytes", size)
             })
             val next = Entries(old.calls + record, old.bytes + (if (keep) size else 0), old.complete && keep)
             if (entries.compareAndSet(old, next)) return record
@@ -87,3 +88,42 @@ class NestedCallRecorder {
         }
     }
 }
+
+private val omittedLiteral = setOf("undefined", "function", "symbol")
+private val nullLiteral = setOf("NaN", "Infinity", "-Infinity")
+private val bigintLiteral = Regex("-?(?:0|[1-9][0-9]*)n")
+private const val maxSafeInteger = 9007199254740991L
+
+/** Copy arguments into JSON that session storage can persist, without touching the live call. */
+private fun serializableArguments(value: JsonElement?): JsonElement {
+    if (value == null || value == JsonNull || omitted(value)) return JsonObject(emptyMap())
+    return serializableCopy(value)
+}
+
+private fun serializableCopy(value: JsonElement): JsonElement = when (value) {
+    is JsonArray -> JsonArray(value.map { item -> serializableCopy(item).let { if (omitted(it)) JsonNull else it } })
+    is JsonObject -> JsonObject(buildMap {
+        for ((key, item) in value) {
+            val next = serializableCopy(item)
+            if (!omitted(next)) put(key, next)
+        }
+    })
+    is JsonPrimitive -> serializablePrimitive(value)
+}
+
+private fun serializablePrimitive(value: JsonPrimitive): JsonElement {
+    if (value.isString || value.booleanOrNull != null) return value
+    val text = value.content
+    if (text in omittedLiteral) return value
+    if (text in nullLiteral) return JsonNull
+    if (text == "-0") return JsonPrimitive(0)
+    if (bigintLiteral.matches(text)) {
+        val digits = text.dropLast(1)
+        val safe = digits.toLongOrNull()?.takeIf { it in -maxSafeInteger..maxSafeInteger }
+        return if (safe != null) JsonPrimitive(safe) else JsonPrimitive(digits)
+    }
+    return value
+}
+
+private fun omitted(value: JsonElement): Boolean =
+    value is JsonPrimitive && !value.isString && value.content in omittedLiteral

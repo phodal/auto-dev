@@ -3,6 +3,13 @@
 package cc.unitmesh.autodev.agent
 
 import cc.unitmesh.autodev.ai.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlin.js.Promise
 import kotlin.js.json
 
@@ -38,6 +45,39 @@ private fun identity(overrides: dynamic): dynamic {
 
 private fun iteratorOf(source: dynamic): dynamic = js("source[Symbol.asyncIterator]()")
 
+private fun nativeAborted(native: dynamic): Boolean =
+    native != null && jsTypeOf(native) != "undefined" && native.aborted == true
+
+private fun stopped(signal: AbortSignal, native: dynamic): Boolean = signal.aborted || nativeAborted(native)
+
+/** Stop waiting for a JS credential even when its provider ignores cancellation. */
+private suspend fun AbortSignal.awaitJs(native: dynamic, callback: suspend () -> dynamic): dynamic {
+    check(!stopped(this, native)) { "Request aborted" }
+    val onAbort: () -> Unit = { abort() }
+    native?.addEventListener("abort", onAbort, js("({ once: true })"))
+    return try {
+        coroutineScope {
+            val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+                awaitAbort()
+                this@coroutineScope.cancel("Request aborted")
+            }
+            try {
+                callback()
+            } finally {
+                watcher.cancel()
+            }
+        }
+    } catch (failure: CancellationException) {
+        currentCoroutineContext().ensureActive()
+        throw IllegalStateException(if (aborted) "Request aborted" else "Callback cancelled", failure)
+    } finally {
+        native?.removeEventListener("abort", onAbort)
+    }
+}
+
+private fun abortedMessage(model: Model) =
+    Message.assistant(model, emptyList(), StopReason.ABORTED, error = "Request aborted")
+
 /** Bind an injected JS provider to the same KMP runtime as the embedding host. */
 fun JsValues.modelStream(options: dynamic, provider: dynamic): ModelStream =
     stream(options, provider, standalone = true)
@@ -52,7 +92,28 @@ internal fun JsValues.stream(options: dynamic, provider: dynamic, standalone: Bo
     params.reasoning = request.thinkingLevel.takeUnless { it == "off" } ?: undefined
     params.signal = nativeSignal()
     if (options.getApiKey != null) {
-        val key = resolve(hostCall { options.getApiKey(request.model.provider) }) as? String
+        // An admitted queued turn forwards its existing abort state to the stream. A
+        // credential that only arrives after this lookup was cancelled cannot start it.
+        val lookup = hostCall { options.getApiKey(request.model.provider) }
+        val key = if (lookup != null && jsTypeOf(lookup.then) == "function") {
+            val pending = Promise.resolve<dynamic>(lookup)
+            if (stopped(request.signal, params.signal)) {
+                pending.catch { undefined }
+                return@ScopedModelStream finish(abortedMessage(request.model))
+            }
+            val result = try {
+                request.signal.awaitJs(params.signal) { resolve(pending) } as? String
+            } catch (failure: Throwable) {
+                if (stopped(request.signal, params.signal)) {
+                    return@ScopedModelStream finish(abortedMessage(request.model))
+                }
+                throw failure
+            }
+            if (stopped(request.signal, params.signal)) {
+                return@ScopedModelStream finish(abortedMessage(request.model))
+            }
+            result
+        } else lookup as? String
         if (!key.isNullOrEmpty()) params.apiKey = key
     }
     val context = json("messages" to exports(request.messages))
@@ -131,11 +192,14 @@ internal fun JsValues.config(
     level: String,
     provider: dynamic,
     stateful: Boolean,
+    managedSession: Boolean = false,
     history: JsLoopHistory? = null
 ) = LoopConfig(
     model = model,
     stream = stream(options, provider),
-    forwardInitialAbort = !stateful,
+    // Direct Pi agents let an injected stream observe the abort and settle its own result.
+    // A managed host must stop before credential or permission resolution.
+    forwardInitialAbort = !managedSession,
     thinkingLevel = level,
     sessionId = options.sessionId as? String,
     toolExecution = executionMode(options.toolExecution),

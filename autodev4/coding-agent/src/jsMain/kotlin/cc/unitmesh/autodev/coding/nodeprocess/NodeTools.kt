@@ -14,11 +14,7 @@ internal class NodeCall(val workspace: Workspace, val options: dynamic, val ctx:
     val ops: dynamic = workspace.ops
 
     fun environment(session: Boolean = false): dynamic {
-        val env: dynamic = json()
-        for (name in listOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")) {
-            val value = host.process.env[name]
-            if (value != null) env[name] = value
-        }
+        val env = localShellEnvironment(host)
         if (session && ctx?.sessionManager != null) {
             env.PI_SESSION_ID = ctx.sessionManager.getSessionId()
             val file = ctx.sessionManager.getSessionFile()
@@ -58,13 +54,42 @@ private suspend fun execute(
     }
 }
 
+private suspend fun executeBash(
+    call: NodeCall, id: String, args: dynamic, signal: dynamic, update: dynamic
+): dynamic {
+    val spill = BashSpill(call.host)
+    val hooked: dynamic = { partial: dynamic ->
+        spill.annotate(partial)
+        if (update != null) update(partial) else undefined
+    }
+    return try {
+        val result = execute(createBashTool(spill.wrap(NodeBash(call))), id, args, signal, hooked)
+        spill.attach(result)
+        result
+    } catch (failure: dynamic) {
+        val message = (failure as? Throwable)?.message ?: (failure?.message as? String) ?: failure.toString()
+        // Caller abort deletes the partial log. Timeout and operations abort keep a truncated log.
+        if (signal?.aborted == true || !keepsFailedOutput(message)) {
+            spill.discard()
+            if (failure is Throwable) throw failure
+            error(message)
+        }
+        error(spill.retainFailure(message))
+    }
+}
+
+private fun keepsFailedOutput(message: String) =
+    message == "aborted" || message.endsWith("Command aborted") ||
+        message.startsWith("timeout:") || "Command timed out" in message ||
+        "Command terminated without an exit code" in message
+
 @JsExport
 fun jsNodeProcessTools(host: dynamic): dynamic {
     val node = NodeFiles(host)
-    fun factory(localSearch: Boolean = false, bind: (NodeCall) -> AgentTool): (String, dynamic) -> dynamic =
+    fun factory(localSearch: Boolean = false, shell: Boolean = false, bind: (NodeCall) -> AgentTool): (String, dynamic) -> dynamic =
         { cwd, options ->
             val ops = options?.operations
-            val workspace = Workspace(node, cwd, ops, remoteRead = ops != null && !localSearch)
+            val workspace = Workspace(node, cwd, ops, remoteRead = ops != null && !localSearch, deferMissing = shell)
             fun tool(ctx: dynamic) = bind(NodeCall(workspace, options, ctx))
             val definition = asJs(tool(null).declaration.toJson())
             definition.label = definition.name
@@ -74,14 +99,20 @@ fun jsNodeProcessTools(host: dynamic): dynamic {
                     "You can inspect PI_* environment variables for current model and session details."
                 )
             }
-            if (definition.name == "bash") definition.constrainedSampling = json("type" to "json_schema", "strict" to "prefer")
+            if (definition.name == "bash") {
+                definition.constrainedSampling = json("type" to "json_schema", "strict" to "prefer")
+                definition.outputSchema = asJs(bashOutputSchema)
+            }
             definition.execute = { id: String, args: dynamic, signal: dynamic, update: dynamic, ctx: dynamic ->
-                startPromise { execute(tool(ctx), id, args, signal, update) }
+                startPromise {
+                    if (definition.name == "bash") executeBash(NodeCall(workspace, options, ctx), id, args, signal, update)
+                    else execute(tool(ctx), id, args, signal, update)
+                }
             }
             definition
         }
     return json(
-        "createBashTool" to factory { createBashTool(NodeBash(it)) },
+        "createBashTool" to factory(shell = true) { createBashTool(NodeBash(it)) },
         "createGrepTool" to factory(localSearch = true) { createGrepTool(NodeSearch(it)) },
         "createFindTool" to factory { createFindTool(NodeSearch(it)) },
         "relativizeFindResultPath" to { result: String, root: String, path: dynamic ->

@@ -3,8 +3,8 @@
 package cc.unitmesh.autodev.cli
 
 import cc.unitmesh.autodev.agent.AgentEvent
-import cc.unitmesh.autodev.agent.toJson
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.coding.toJsonEvent
 import cc.unitmesh.autodev.host.Effect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -32,10 +32,19 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val commandArgs: String
     val commandMode get() = listCommands || command != null
     val resources get() = "--no-resources" !in flags
+    val projectContext get() = "--project-context" in flags
     val root: Path get() = Path.of(values["--workspace"] ?: ".")
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
         ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
     val session: String by lazy { values["--session"] ?: Uuid.generateV7().toString() }
+    val storage get() = when (values["--store"] ?: "files") {
+        "files" -> cc.unitmesh.autodev.host.jvm.SessionStorage.FILES
+        "sqlite" -> cc.unitmesh.autodev.host.jvm.SessionStorage.SQLITE
+        else -> throw IllegalArgumentException(label("invalidOption"))
+    }
+    val contextWindow: Int?
+    val reserveTokens: Int?
+    val keepRecentTokens: Int?
     val effects get() = buildSet {
         add(Effect.READ)
         if ("--allow-write" in flags) add(Effect.WRITE)
@@ -53,22 +62,26 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     literals = true
                     break
                 }
-                "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command" -> {
+                "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command",
+                "--context-window", "--reserve-tokens", "--keep-recent-tokens", "--store" -> {
                     val value = args.getOrNull(index++)
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
                 }
-                "--allow-write", "--allow-shell", "--json", "--no-resources", "--list-commands", "--code-mode" ->
+                "--allow-write", "--allow-shell", "--json", "--no-resources", "--project-context", "--list-commands", "--code-mode" ->
                     require(flags.add(key)) { label("invalidOption") }
                 else -> throw IllegalArgumentException(label("invalidOption"))
             }
         }
         val rest = args.drop(index)
+        require(!projectContext || resources) { label("conflictingContext") }
         plugins = values["--plugins"]?.let { readPlugins(Path.of(it), effects) }
         commandArgs = rest.joinToString(" ")
         if (commandMode) {
             require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
-            require("--env-file" !in values && "--session" !in values && "--state-dir" !in values) {
+            require(!projectContext && "--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
+                "--store" !in values &&
+                "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values) {
                 label("offlineSession")
             }
             require(!(listCommands && command != null)) { label("commandUsage") }
@@ -81,6 +94,9 @@ internal class Arguments(args: List<String>, input: InputStream) {
             prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
             require(prompt.isNotBlank()) { label("missingPrompt") }
         }
+        contextWindow = values["--context-window"]?.let(::parseContextWindow)
+        reserveTokens = values["--reserve-tokens"]?.let(::parseReserveTokens)
+        keepRecentTokens = values["--keep-recent-tokens"]?.let(::parseKeepRecentTokens)
     }
 }
 
@@ -89,7 +105,7 @@ private class CliOutput(private val json: Boolean, private val out: PrintStream,
 
     fun event(event: AgentEvent) {
         if (json) {
-            out.println(event.toJson())
+            out.println(toJsonEvent(event))
             return
         }
         when (event) {
@@ -117,7 +133,8 @@ internal suspend fun runCli(
     env: Map<String, String>,
     input: InputStream,
     out: PrintStream,
-    err: PrintStream
+    err: PrintStream,
+    shutdown: CliShutdown = CliShutdown(),
 ): Int {
     if (args == listOf("--help") || args == listOf("-h") || args == listOf("acp", "--help")) {
         out.println(label("help"))
@@ -125,16 +142,18 @@ internal suspend fun runCli(
     }
     return try {
         val cli = Arguments(args, input)
-        if (cli.commandMode) return runPluginCommands(cli, out, err)
+        if (cli.commandMode) return runPluginCommands(cli, out, err, shutdown)
         val config = modelConfig(env, cli.configFile)
+        val limits = config.limits
         val selected = config.model
         val options = config.options
         if (cli.acp) {
-            serveAcp(cli, selected, options, input, out)
+            serveAcp(cli, selected, options, limits, input, out, shutdown)
             return 0
         }
         val renderer = CliOutput(cli.json, out, err)
-        cli.openAgent(cli.root, cli.session, selected, options).use { agent ->
+        val agent = cli.openAgent(cli.root, cli.session, selected, options, limits = limits)
+        shutdown.hold(agent.cliShutdownTarget()).use {
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))
             agent.runtime.subscribe { event, _ -> renderer.event(event) }
@@ -158,5 +177,12 @@ internal suspend fun runCli(
 }
 
 fun main(args: Array<String>) {
-    exitProcess(runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err) })
+    val shutdown = CliShutdown()
+    shutdown.install()
+    val status = try {
+        runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err, shutdown) }
+    } finally {
+        shutdown.release()
+    }
+    exitProcess(status)
 }
