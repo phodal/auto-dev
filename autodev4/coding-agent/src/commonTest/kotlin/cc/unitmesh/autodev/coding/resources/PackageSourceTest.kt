@@ -46,7 +46,7 @@ class PackageSourceTest {
         val caret = npm("npm:@scope/pkg@^1.2.3")
         assertEquals("@scope/pkg", caret.name)
         assertEquals("^1.2.3", caret.version)
-        assertEquals("^1.2.3", caret.range)
+        assertEquals(">=1.2.3 <2.0.0-0", caret.range)
         assertFalse(caret.pinned)
 
         val bare = npm("npm:pkg")
@@ -70,6 +70,37 @@ class PackageSourceTest {
         assertFalse(injected.pinned)
         assertEquals("injected", injected.range)
         assertEquals("npm:pkg", packageSourceIdentity("npm:pkg@^1.2.3"))
+    }
+
+    @Test
+    fun npmRangeAndPinnedFollowSemverValidAndValidRange() {
+        val prereleaseRange = npm("npm:example@^1.2.3-beta")
+        assertEquals("^1.2.3-beta", prereleaseRange.version)
+        assertEquals(">=1.2.3-beta <2.0.0-0", prereleaseRange.range)
+        assertFalse(prereleaseRange.pinned)
+
+        val leadingZero = npm("npm:example@01.2.3")
+        assertEquals("01.2.3", leadingZero.version)
+        assertNull(leadingZero.range)
+        assertFalse(leadingZero.pinned)
+
+        val prefixed = npm("npm:example@v1.2.3")
+        assertEquals("v1.2.3", prefixed.version)
+        assertEquals("1.2.3", prefixed.range)
+        assertTrue(prefixed.pinned)
+
+        val build = npm("npm:example@1.2.3+sha")
+        assertEquals("1.2.3+sha", build.version)
+        assertEquals("1.2.3", build.range)
+        assertTrue(build.pinned)
+
+        val partial = npm("npm:example@1.2")
+        assertEquals(">=1.2.0 <1.3.0-0", partial.range)
+        assertFalse(partial.pinned)
+
+        val equality = npm("npm:example@=1.2.3")
+        assertEquals("1.2.3", equality.range)
+        assertFalse(equality.pinned)
     }
 
     @Test

@@ -8,7 +8,6 @@ import cc.unitmesh.autodev.coding.resources.ProjectTrustStoreEntry
 import cc.unitmesh.autodev.coding.resources.ProjectTrustUpdate
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
-import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -16,27 +15,35 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
-import java.util.UUID
 
 private const val TRUST_STORE_MAX_BYTES = 1024 * 1024
-private const val TRUST_LOCK_ATTEMPTS = 400
 
 /**
  * Optional JVM host store for agentDir/trust.json.
  * Decision lookup, parent inheritance, and deny-first matching stay in [ProjectTrust].
  * Path canonicalization uses real paths so parent and symlink aliases are not
  * forced through a workspace-scoped [JvmWorkspace] root.
+ *
+ * Writes stage `.autodev-trust-<uuid>.part` inside trust.json.lock so a stale
+ * reclaim must remove that unique source before a successor can publish.
+ * A reader adopting an expired lock holds the same unique marker until release.
  */
-class JvmProjectTrustStore(
+class JvmProjectTrustStore internal constructor(
     agentDir: Path,
-    homeDir: Path? = null,
+    homeDir: Path?,
+    private val move: (Path, Path) -> Unit,
 ) {
+    constructor(agentDir: Path, homeDir: Path? = null) : this(agentDir, homeDir, { stage, target ->
+        Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
+    })
+
     private val agentDir = agentDir.toAbsolutePath().normalize()
     private val trustPath = this.agentDir.resolve("trust.json")
     private val lockPath = this.agentDir.resolve("trust.json.lock")
     private val homeDir = homeDir?.toAbsolutePath()?.normalize()?.toString()
     private val paths = JvmProjectContextPaths(this.agentDir)
     private val trust = ProjectTrust(JvmTrustFs, paths, this.homeDir)
+    private val lock = JvmTrustDirectoryLock(lockPath)
 
     fun get(cwd: Path): Boolean? = getEntry(cwd)?.decision
 
@@ -51,10 +58,10 @@ class JvmProjectTrustStore(
 
     fun setMany(updates: List<Pair<Path, Boolean?>>) {
         if (updates.isEmpty()) return
-        withStoreLock {
+        withStoreLock(writing = true) { held ->
             val store = readStore()
             store.setMany(updates.map { (path, decision) -> ProjectTrustUpdate(pathOf(path), decision) })
-            writeStore(store.encode())
+            writeStore(store.encode(), held)
         }
     }
 
@@ -89,7 +96,7 @@ class JvmProjectTrustStore(
         return data.decodeToString(throwOnInvalidSequence = true)
     }
 
-    private fun writeStore(encoded: String) {
+    private fun writeStore(encoded: String, held: JvmTrustDirectoryLock.Held) {
         Files.createDirectories(agentDir)
         require(Files.isDirectory(agentDir)) { "Trust store directory must be a directory" }
         require(Files.notExists(trustPath, NOFOLLOW_LINKS) || Files.isRegularFile(trustPath, NOFOLLOW_LINKS)) {
@@ -97,50 +104,27 @@ class JvmProjectTrustStore(
         }
         val bytes = encoded.encodeToByteArray(throwOnInvalidSequence = true)
         require(bytes.size <= TRUST_STORE_MAX_BYTES) { "Trust store exceeds the configured limit" }
-        val temp = Files.createTempFile(agentDir, ".trust-", ".part")
-        try {
-            FileChannel.open(temp, WRITE, NOFOLLOW_LINKS).use { channel ->
-                val data = ByteBuffer.wrap(bytes)
-                while (data.hasRemaining()) channel.write(data)
-                channel.force(true)
-            }
-            Files.move(temp, trustPath, ATOMIC_MOVE, REPLACE_EXISTING)
-        } finally {
-            Files.deleteIfExists(temp)
-        }
+        held.publish(
+            write = { stage ->
+                FileChannel.open(stage, WRITE, NOFOLLOW_LINKS).use { channel ->
+                    val data = ByteBuffer.wrap(bytes)
+                    while (data.hasRemaining()) channel.write(data)
+                    channel.force(true)
+                }
+            },
+            move = { stage ->
+                require(Files.notExists(trustPath, NOFOLLOW_LINKS) || Files.isRegularFile(trustPath, NOFOLLOW_LINKS)) {
+                    "Trust store must be a regular file"
+                }
+                move(stage, trustPath)
+            },
+        )
     }
 
-    private fun <T> withStoreLock(block: () -> T): T {
+    private fun <T> withStoreLock(writing: Boolean = false, block: (JvmTrustDirectoryLock.Held) -> T): T {
         Files.createDirectories(agentDir)
-        // Node's proper-lockfile uses mkdir. Never unlink a lock acquired by another writer.
-        repeat(TRUST_LOCK_ATTEMPTS) { attempt ->
-            try {
-                Files.createDirectory(lockPath)
-            } catch (busy: FileAlreadyExistsException) {
-                // The owner can release the lock between mkdir and this check. Retry instead of failing closed.
-                if (attempt == TRUST_LOCK_ATTEMPTS - 1) throw busy
-                Thread.sleep(10)
-                return@repeat
-            }
-            val owner = lockPath.resolve("owner")
-            val token = UUID.randomUUID().toString()
-            var published = false
-            try {
-                Files.writeString(owner, token)
-                published = true
-                return block()
-            } finally {
-                // A failed owner write never published this lock, so release the directory we created.
-                val recorded = if (!published) null else runCatching {
-                    if (Files.isRegularFile(owner, NOFOLLOW_LINKS)) Files.readString(owner) else null
-                }.getOrNull()
-                if (!published || recorded == token) {
-                    Files.deleteIfExists(owner)
-                    Files.deleteIfExists(lockPath)
-                }
-            }
-        }
-        error("Trust store remained locked")
+        // proper-lockfile uses mkdir plus mtime freshness; never drop a live foreign lock.
+        return lock.withLock(writing, block)
     }
 }
 

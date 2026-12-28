@@ -196,6 +196,7 @@ class JsSessionServices(private val host: dynamic) {
             "agentDir" to agentDir,
             "settingsManager" to settingsManager,
             "eventBus" to (loaderOptions.eventBus ?: undefined),
+            "execCommand" to (loaderOptions.execCommand ?: options.execCommand ?: undefined),
             "resourceLoader" to resources,
             "extensionFactories" to if (disabled) emptyArray<dynamic>() else factories(loaderOptions),
             "paths" to if (disabled) emptyArray<String>() else explicitPaths(loaderOptions),

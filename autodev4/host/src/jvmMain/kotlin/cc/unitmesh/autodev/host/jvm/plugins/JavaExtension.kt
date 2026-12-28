@@ -14,6 +14,8 @@ import cc.unitmesh.autodev.host.plugins.PluginRouteChoice
 import cc.unitmesh.autodev.host.plugins.PluginScope
 import cc.unitmesh.autodev.host.plugins.parsePluginRouteChoice
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
@@ -141,7 +143,10 @@ private class Activation(scope: PluginScope) : JavaExtensionApi {
         scope().subscribe { value ->
             val current = listener.get() ?: return@subscribe
             val payload = value.toJson()
-            if (payload.string("type") == event) callJava { current.accept(payload.toString()) }
+            if (payload.string("type") == event) {
+                // Preserve observer order while allowing stop to interrupt a cooperative blocking Consumer.
+                runInterruptible(Dispatchers.IO) { callJava { current.accept(payload.toString()) } }
+            }
         }
         return Runnable { listener.set(null) }
     }

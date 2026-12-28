@@ -255,12 +255,20 @@ class ToolSchemaTest {
 
     @Test
     fun appliesSiblingTypeAfterReferenceConversionAndDynamicAnchors() {
+        // Pi's last coercion pass walks properties only when type explicitly includes object.
+        assertContains(
+            failure(
+                """{"type":"object","properties":{"s":{"${'$'}ref":"#/${'$'}defs/S","type":"integer"}},"${'$'}defs":{"S":{"type":"string"}}}""",
+                """{"s":4}"""
+            ),
+            "s: expected string, got integer"
+        )
         assertContains(
             failure(
                 """{"properties":{"s":{"${'$'}ref":"#/${'$'}defs/S","type":"integer"}},"${'$'}defs":{"S":{"type":"string"}}}""",
                 """{"s":4}"""
             ),
-            "s: expected string, got integer"
+            "s: expected integer, got string"
         )
         val dynamic = """
             {"${'$'}id":"https://example.com/root.json","${'$'}dynamicAnchor":"node","type":"object",

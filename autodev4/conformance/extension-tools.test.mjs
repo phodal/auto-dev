@@ -138,6 +138,12 @@ test("tool context exposes callable tools as a live array and nested calls keep 
     },
   });
   const session = await open(t, { resourceLoader, streamFn: streamOf("probe") });
+  const started = [];
+  session.subscribe(event => {
+    if (event.type === "message_start" && event.message.role === "toolResult") {
+      started.push(structuredClone(event.message.nestedCalls));
+    }
+  });
   session.setActiveToolsByName(["echo", "local_only", "probe"]);
   await session.prompt("go");
   const result = session.messages.find(message => message.role === "toolResult");
@@ -154,6 +160,7 @@ test("tool context exposes callable tools as a live array and nested calls keep 
     ["echo", "call/1", "call"],
     ["secret", "call/3", "call"],
   ]);
+  assert.deepEqual(started, [result.nestedCalls]);
   assert.deepEqual(result.nestedCalls.calls.map(call => [call.id, call.name, call.status]), [
     ["call/1", "echo", "ok"],
     ["call/2", "missing", "error"],

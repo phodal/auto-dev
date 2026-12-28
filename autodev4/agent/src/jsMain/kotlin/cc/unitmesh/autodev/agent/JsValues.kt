@@ -1,6 +1,9 @@
 package cc.unitmesh.autodev.agent
 
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.isUndefinedValue
+import cc.unitmesh.autodev.schema.jsArgumentDiagnostic
+import cc.unitmesh.autodev.schema.undefinedValue
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import kotlin.js.Promise
@@ -58,6 +61,24 @@ internal fun executionMode(value: dynamic) = if (value == "sequential") Executio
 class JsValues(internal val nativeSignal: () -> dynamic) {
     private val references: dynamic = js("new WeakMap()")
     private val snapshots: dynamic = js("new WeakMap()")
+    private val signals: dynamic = js("new WeakMap()")
+
+    /** A nested invocation can be cancelled separately from other tools in the same batch. */
+    suspend fun <T> withToolSignal(native: dynamic, block: suspend (AbortSignal) -> T): T {
+        val signal = AbortSignal { native?.aborted == true }
+        val onAbort: () -> Unit = { signal.abort() }
+        if (native?.aborted == true) signal.abort()
+        else native?.addEventListener("abort", onAbort, js("({ once: true })"))
+        signals.set(signal, native)
+        return try {
+            block(signal)
+        } finally {
+            signals.delete(signal)
+            native?.removeEventListener("abort", onAbort)
+        }
+    }
+
+    private fun signalFor(signal: AbortSignal): dynamic = signals.get(signal) ?: nativeSignal()
 
     private fun <T : Any> remember(key: T, value: dynamic): T {
         references.set(key, value)
@@ -67,6 +88,18 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
         if (!references.has(key).unsafeCast<Boolean>()) references.set(key, asJs(fields))
         return references.get(key)
     }
+    fun argumentJs(arguments: JsonElement): dynamic {
+        if (arguments.isUndefinedValue()) return undefined
+        if (references.has(arguments).unsafeCast<Boolean>()) return references.get(arguments)
+        // Convert once per JsonElement so execute() and afterToolCall share mutations.
+        // Keys are invocation-local snapshots, not structurally equal argument values.
+        val converted = argumentValue(arguments)
+        remember(arguments, converted)
+        return converted
+    }
+
+    /** Bind the post-hook snapshot to the existing invocation, without retaining it between calls. */
+    fun snapshotArguments(live: dynamic): JsonObject = remember(argumentObject(live), live)
 
     private fun rememberCall(fields: JsonObject, raw: dynamic): JsonObject {
         val args = fields["arguments"]
@@ -76,15 +109,18 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
 
     fun message(raw: dynamic): Message {
         // Projecting a branch recreates Message wrappers but preserves unedited field objects.
-        val value = Message(remember(asObject(raw), raw))
+        val value = Message(remember(messageFields(raw), raw))
         // ToolCall wrappers are recreated when reading Message.calls. The block itself is stable.
         if (value.role == "assistant") (value.content as? JsonArray)?.forEachIndexed { index, block ->
             if (block is JsonObject && block.string("type") == "toolCall") rememberCall(block, raw.content[index])
         }
         return value
     }
-    internal fun call(raw: dynamic) = ToolCall(rememberCall(asObject(raw), raw))
-    private fun exportCall(call: ToolCall): dynamic = original(call.fields, call.fields)
+    internal fun call(raw: dynamic) = ToolCall(rememberCall(callFields(raw), raw))
+    private fun exportCall(call: ToolCall): dynamic {
+        if (!references.has(call.fields).unsafeCast<Boolean>()) remember(call.fields, argumentValue(call.fields))
+        return references.get(call.fields)
+    }
     internal fun toolResult(value: ToolResult): dynamic = original(value, value.fields)
     fun messages(raw: dynamic): List<Message> = mapJs(raw, ::message)
     fun export(value: Message): dynamic = original(value.fields, value.fields)
@@ -101,14 +137,14 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
             return remember(ToolResult(fields), result)
         }
         val declaration = ToolDeclaration(
-            raw.name, raw.description as? String ?: "", asObject(raw.parameters ?: json()),
+            raw.name, raw.description as? String ?: "", schemaDocument(raw.parameters ?: json()),
             if (raw.constrainedSampling == null) null else Json.parseToJsonElement(JSON.stringify(raw.constrainedSampling))
         )
         val tool = AgentTool(declaration, executionMode(raw.executionMode), { arguments ->
-            if (raw.prepareArguments == null) {
-                arguments as? JsonObject ?: error("Expected object arguments for ${declaration.name}")
-            } else asObject(hostCall { raw.prepareArguments(references.get(arguments) ?: asJs(arguments)) })
-        }) { id, arguments, _, update ->
+            val original = argumentJs(arguments)
+            val prepared = if (raw.prepareArguments == null) original else hostCall { raw.prepareArguments(original) }
+            if (prepared === undefined) undefinedValue() else clonedArgumentDocument(prepared)
+        }) { id, arguments, signal, update ->
             supervisorScope {
                 var accepting = true
                 val pending = mutableListOf<Deferred<Unit>>()
@@ -122,8 +158,8 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
                     }
                 }
                 try {
-                    val args = original(arguments, arguments)
-                    val result = resolve(hostCall { raw.execute(id, args, nativeSignal(), receive) })
+                    val args = argumentJs(arguments)
+                    val result = resolve(hostCall { raw.execute(id, args, signalFor(signal), receive) })
                     snapshot(result)
                 } finally {
                     accepting = false
@@ -168,19 +204,20 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
     private fun input(value: ToolInput): dynamic = json(
         "assistantMessage" to export(value.assistant),
         "toolCall" to exportCall(value.call),
-        "args" to original(value.arguments, value.arguments),
+        "args" to argumentJs(value.arguments),
         "context" to hookContext(value.context)
     )
     fun hooks(options: dynamic) = ToolHooks(
+        argumentDiagnostic = ::jsArgumentDiagnostic,
         before = { value ->
             if (options.beforeToolCall == null) null else {
                 val jsInput = input(value)
                 val args = jsInput.args
-                val result = resolve(hostCall { options.beforeToolCall(jsInput, nativeSignal()) })
+                val result = resolve(hostCall { options.beforeToolCall(jsInput, signalFor(value.signal)) })
                 // Mutating args changes the invocation. Reassigning the hook's local field does not.
                 BeforeTool(
                     result?.block == true, result?.reason as? String, result?.terminate == true,
-                    remember(asObject(args), args)
+                    snapshotArguments(args)
                 )
             }
         },
@@ -190,7 +227,7 @@ class JsValues(internal val nativeSignal: () -> dynamic) {
                 val result = toolResult(outcome.result)
                 jsInput.result = result
                 jsInput.isError = outcome.isError
-                val changes = resolve(hostCall { options.afterToolCall(jsInput, nativeSignal()) })
+                val changes = resolve(hostCall { options.afterToolCall(jsInput, signalFor(value.signal)) })
                 // Capture in-place edits, including deletions, before applying returned overrides.
                 snapshots.set(outcome.result, remember(ToolResult(asObject(result)), result))
                 if (changes == null) null else asObject(changes)

@@ -130,10 +130,8 @@ class ExecutionHost(
     private val virtualKey = approvedTargets.takeIf { it.isNotEmpty() }?.let { ModelKey(model.provider, model.id) }
     private val targetKeys = approvedTargets.map { ModelKey(it.model.provider, it.model.id) }
     private val loader = PluginLoader(
-        binding, pluginGrants, registrations.map { it.tool.name }.toSet(), virtualKey
-    ) {
-        pluginError.value = it
-    }
+        binding, pluginGrants, registrations.map { it.tool.name }.toSet(), virtualKey, pluginError
+    )
     private val fixedTools = registrations.map { registration ->
         persistTool(
             registration,

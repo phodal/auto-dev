@@ -153,12 +153,22 @@ test("custom runner spills a private full log without opening a local shell", as
 
 test("aborted truncated bash removes the partial private log", async t => {
   const cwd = await workspace(t);
-  const before = new Set((await readdir(tmpdir())).filter(name => name.startsWith("autodev3-bash-")));
+  // Other Node test workers may be spilling their own output in the system temp directory.
+  for (const key of process.platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR"]) {
+    const previous = process.env[key];
+    process.env[key] = cwd;
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  const ready = Promise.withResolvers();
   const controller = new AbortController();
   const tool = portableBash(cwd, {
     operations: {
       async exec(_command, _dir, { onData, signal }) {
         for (let i = 1; i <= 3000; i++) onData(Buffer.from(`${i}\n`));
+        ready.resolve();
         await new Promise((_, reject) => {
           const fail = () => reject(new Error("aborted"));
           if (signal.aborted) fail();
@@ -168,10 +178,13 @@ test("aborted truncated bash removes the partial private log", async t => {
     },
   });
   const pending = tool.execute("abort-log", { command: "chatty" }, controller.signal);
+  await Promise.race([ready.promise, pending]);
+  const files = await readdir(cwd);
   controller.abort();
   await assert.rejects(pending);
-  const leftover = (await readdir(tmpdir())).filter(name => name.startsWith("autodev3-bash-") && !before.has(name));
-  assert.deepEqual(leftover, []);
+  assert.equal(files.length, 1);
+  assert.match(files[0], /^autodev3-bash-.*\.log$/);
+  assert.deepEqual(await readdir(cwd), []);
 });
 
 test("session bash keeps the output schema and still executes through the trusted tool", posix, async t => {

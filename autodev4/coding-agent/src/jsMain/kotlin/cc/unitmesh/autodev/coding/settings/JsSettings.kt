@@ -96,6 +96,14 @@ class JsSettingsManager(
         manager.update(scope(layer)) { JsonObject(it + fields) }
     }
 
+    fun editPackages(layer: String, edit: (dynamic) -> dynamic) {
+        val ok = manager.editPackages(scope(layer)) { current ->
+            val next = runtimeValue(edit(current.toRuntimeValue()))
+            next as? JsonArray ?: error("packages edit must return an array")
+        }
+        if (!ok) error(manager.latestErrorMessage() ?: "Settings write failed")
+    }
+
     fun errors(): Array<Array<String?>> = manager.drainErrors().map {
         arrayOf(it.scope.name.lowercase(), it.path, it.error.message)
     }.toTypedArray()

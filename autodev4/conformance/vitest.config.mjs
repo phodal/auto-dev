@@ -77,7 +77,12 @@ mapped.set("coding-agent/src/core/messages.ts", path.resolve(project, "coding-ag
 if (process.env.AUTODEV_SUITE === "cacheWarmer") {
   mapped.set("coding-agent/src/core/cache-warmer.ts", path.resolve(project, "coding-agent/js/cache-warmer.mjs"));
 }
-if (["settings", "fileArguments"].includes(process.env.AUTODEV_SUITE)) {
+if (process.env.AUTODEV_SUITE === "packages") {
+  const manager = path.resolve(project, "coding-agent/js/package-manager.mjs");
+  mapped.set("coding-agent/src/core/package-manager.ts", manager);
+  mapped.set("coding-agent/src/utils/git.ts", manager);
+}
+if (["settings", "fileArguments", "packages"].includes(process.env.AUTODEV_SUITE)) {
   for (const unit of ["frontmatter", "text"]) {
     mapped.set("coding-agent/src/utils/" + unit + ".ts", path.resolve(project, "coding-agent/js/resources.mjs"));
   }
@@ -174,6 +179,15 @@ if (["tools", "localTools"].includes(process.env.AUTODEV_SUITE)) {
 }
 const source = name => path.join(packages, name);
 const upstream = process.env.AUTODEV_REFERENCE === "1";
+const schemaTests = path.basename(process.cwd()) === "schema";
+if (schemaTests) {
+  for (const unit of ["compiler", "coerce"]) {
+    mapped.set("schema/src/" + unit + ".ts", path.resolve(project, "conformance/schema-internals.mjs"));
+  }
+  mapped.set("schema/src/shared.ts", path.resolve(project, "schema/js/shared.mjs"));
+  mapped.set("schema/src/index.ts", path.resolve(project, "schema/js/index.mjs"));
+  mapped.set("schema/src/formats/index.ts", path.resolve(project, "schema/js/values.mjs"));
+}
 const trace = process.env.AUTODEV_TRACE;
 const addresses = new Map([
   ["autodev-agent-oracle", path.resolve(process.env.AUTODEV_AGENT_ORACLE ?? packages, "agent/src/index.ts")],
@@ -223,7 +237,8 @@ export default {
     load(id) {
       if (upstream) return;
       const key = path.relative(packages, id.split("?")[0]);
-      if (key.startsWith("agent/src/") || key.startsWith("agent/dist/") || mapped.has(key)) {
+      if (key.startsWith("agent/src/") || key.startsWith("agent/dist/") ||
+          (schemaTests && /^schema\/(src|dist)\//.test(key)) || mapped.has(key)) {
         throw new Error("Refusing to load the original implementation: " + key);
       }
       if (trace && id.startsWith(project) && /\/autodev3-[\w-]+\.mjs$/.test(id)) {

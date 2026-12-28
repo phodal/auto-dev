@@ -256,8 +256,9 @@ export function checkContracts(pi: ExtensionAPI, model: Model, flag: string) {
   const invalid: ExtensionFactory = "nope";
   // @ts-expect-error getFlag may return a string or boolean.
   pi.getFlag("verbose") satisfies boolean;
-  // @ts-expect-error The SDK API has no shell helper.
-  pi.exec("ls", []);
+  pi.exec("ls", [], { timeout: 50 }).then(result => result.code satisfies number);
+  // @ts-expect-error Arguments are passed separately to the host.
+  pi.exec("ls", "-a");
   pi.registerShortcut("ctrl+k", { handler() {} });
   pi.registerMcpServer("docs", { url: "https://mcp.test" });
   // @ts-expect-error Theme discovery is not part of this loader.

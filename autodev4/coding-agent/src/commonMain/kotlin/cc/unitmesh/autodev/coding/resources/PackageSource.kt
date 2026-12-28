@@ -12,8 +12,8 @@ fun interface NpmVersionRange {
 }
 
 data class NpmSemver(
-    val exact: NpmExactVersion = NpmExactVersion(::defaultExactNpmVersion),
-    val range: NpmVersionRange = NpmVersionRange(::defaultNpmVersionRange),
+    val exact: NpmExactVersion = NpmExactVersion(::canonicalPackageVersion),
+    val range: NpmVersionRange = NpmVersionRange(::canonicalPackageRange),
 )
 
 sealed class ParsedPackageSource {
@@ -85,9 +85,6 @@ private data class HostedGit(
 private val npmSpec = Regex("""^(@?[^@]+(?:/[^@]+)?)(?:@(.+))?$""")
 private val protocolUrl = Regex("^(https?|ssh|git)://", RegexOption.IGNORE_CASE)
 private val scpLike = Regex("""^git@([^:]+):(.+)$""")
-private val exactSemver = Regex(
-    """^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$""",
-)
 private val hostedDomains = setOf("github.com", "gist.github.com", "gitlab.com", "bitbucket.org")
 
 fun parsePackageSource(source: String, semver: NpmSemver = NpmSemver()): ParsedPackageSource {
@@ -401,45 +398,4 @@ private fun hexValue(c: Char): Int? = when (c) {
     in 'a'..'f' -> c - 'a' + 10
     in 'A'..'F' -> c - 'A' + 10
     else -> null
-}
-
-internal fun defaultExactNpmVersion(version: String): String? =
-    exactSemver.matchEntire(version.trim())?.value
-
-internal fun defaultNpmVersionRange(range: String): String? {
-    val trimmed = range.trim()
-    if (trimmed.isEmpty()) return null
-    if (defaultExactNpmVersion(trimmed) != null) return trimmed
-    if (trimmed == "*" || trimmed.equals("x", ignoreCase = true)) return trimmed
-    val tokens = trimmed.split(Regex("""\s*\|\|\s*"""))
-    if (tokens.any { it.isEmpty() }) return null
-    return if (tokens.all(::isNpmRangeToken)) trimmed else null
-}
-
-private fun isNpmRangeToken(token: String): Boolean {
-    val hyphen = token.split(Regex("""\s+-\s+"""))
-    if (hyphen.size == 2) return hyphen.all { isNpmPartialVersion(it.trim()) }
-    val parts = token.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
-    return parts.isNotEmpty() && parts.all(::isNpmComparator)
-}
-
-private fun isNpmComparator(part: String): Boolean {
-    val raw = when {
-        part.startsWith(">=") || part.startsWith("<=") -> part.substring(2)
-        part.startsWith(">") || part.startsWith("<") || part.startsWith("=") ||
-            part.startsWith("^") || part.startsWith("~") -> part.substring(1)
-        else -> part
-    }
-    return isNpmPartialVersion(raw)
-}
-
-private fun isNpmPartialVersion(value: String): Boolean {
-    if (value.isEmpty()) return false
-    if (value == "*" || value.equals("x", ignoreCase = true)) return true
-    val core = value.removePrefix("v").removePrefix("V")
-    val pieces = core.split('.')
-    if (pieces.isEmpty() || pieces.size > 3) return false
-    return pieces.all { piece ->
-        piece == "*" || piece.equals("x", ignoreCase = true) || piece.all { it.isDigit() }
-    }
 }

@@ -1,4 +1,11 @@
 // File lists are explicit for partial Pi packages. All tests within each selected file run unchanged.
+// Keep the official JSON Schema corpus separate from the agent behavior count.
+export const schemaSuite = {
+  package: "schema",
+  files: ["builders", "coerce", "coerce-typebox", "conformance", "equal", "shared", "validator"],
+  modules: ["index", "formats/index", "coerce", "compiler", "shared"].map(name => "schema/src/" + name + ".ts"),
+};
+
 export const suites = {
   agent: {
     package: "agent",
@@ -44,6 +51,12 @@ export const suites = {
     package: "ai",
     files: ["faux-provider"],
     modules: ["ai/src/compat.ts"],
+  },
+  packages: {
+    package: "coding-agent",
+    files: ["git-ssh-url", "package-manager-ssh"],
+    modules: ["coding-agent/src/utils/git.ts", "coding-agent/src/core/package-manager.ts",
+      "coding-agent/src/core/settings-manager.ts"],
   },
   settings: {
     package: "coding-agent",

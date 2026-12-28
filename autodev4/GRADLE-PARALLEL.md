@@ -1,6 +1,6 @@
 # AutoDev 4 Gradle 并行提速评估
 
-基线为 `6ebe181af` 的独立 `autodev3` 构建，Gradle 9.8.1、Kotlin 2.5.0、AGP 9.4.1、Node 26.15.1。结论适用于这组版本和任务图。
+基线为 `6ebe181af` 的独立 `autodev3` 构建，Gradle 9.8.1、Kotlin 2.5.0、AGP 9.4.1、Node 26.15.1。结论适用于这组版本和任务图。当前开发目录已改为 `autodev4/`。文末重建历史快照时仍使用当时的目录名。
 
 ## 建议
 
@@ -11,7 +11,7 @@
 
 ## 实测方法和 JVM/CLI 结果
 
-在 Apple Silicon macOS 27.3、16 逻辑核、64 GiB 内存、Xcode 27.3 上，从提交用 `git archive` 提取到 `build/pi-logs/gradle-parallel-study/autodev4`。使用该副本的 wrapper、指定的 Homebrew JDK 21 和 Android SDK。按顺序运行，Gradle 限 2 workers，保留仓库的 Gradle JVM 和 Kotlin daemon 各 4 GiB 堆上限。使用预热的用户级依赖和工具缓存，`/usr/bin/time -p` 记录墙钟秒数。机器同时有主线开发活动，未独占 CPU、I/O 或 daemon，样本量也较小。以下数字是量级和方向，不能外推到冷 CI 或更多 workers。
+在 Apple Silicon macOS 27.3、16 逻辑核、64 GiB 内存、Xcode 27.3 上，从提交用 `git archive` 提取到 `build/pi-logs/gradle-parallel-study/autodev3`。使用该副本的 wrapper、指定的 Homebrew JDK 21 和 Android SDK。按顺序运行，Gradle 限 2 workers，保留仓库的 Gradle JVM 和 Kotlin daemon 各 4 GiB 堆上限。使用预热的用户级依赖和工具缓存，`/usr/bin/time -p` 记录墙钟秒数。机器同时有主线开发活动，未独占 CPU、I/O 或 daemon，样本量也较小。以下数字是量级和方向，不能外推到冷 CI 或更多 workers。
 
 | JVM/CLI 条件 | 墙钟时间 | 证据 |
 |---|---:|---|
@@ -141,5 +141,5 @@ done
 study=build/pi-logs/gradle-parallel-study
 mkdir -p "$study"
 git archive 6ebe181af autodev3 | tar -xf - -C "$study"
-cd "$study/autodev4"
+cd "$study/autodev3"
 ```

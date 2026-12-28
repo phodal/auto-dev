@@ -2,13 +2,13 @@ package cc.unitmesh.autodev.coding
 
 import cc.unitmesh.autodev.agent.*
 import cc.unitmesh.autodev.ai.*
+import cc.unitmesh.autodev.schema.valueToJson
 import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
 import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
-import cc.unitmesh.autodev.coding.usage.combineUsage
 import kotlin.js.json
 import kotlinx.serialization.json.*
 
-/** Supply execution context per invocation. Nested calls share the session's validation, hooks and signal. */
+/** Supply execution context per invocation. Nested calls share session validation and hooks. */
 internal class JsSessionToolRunner(
     private val session: JsAgentSession,
     private val tools: JsSessionTools,
@@ -101,13 +101,20 @@ internal class JsSessionToolRunner(
                 val executeTool = { name: String, arguments: dynamic, options: dynamic ->
                     startPromise {
                         active()
-                        val current = agent.core.signal
-                        check(current != null) { "The parent tool call is no longer active" }
-                        val input = Json.parseToJsonElement(JSON.stringify(arguments ?: json()))
-                        val result = nested.execute(id, name, input, current) { partial ->
-                            if (options?.onUpdate != null) resolve(options.onUpdate(asJs(partial.fields)))
+                        check(agent.core.signal != null) { "The parent tool call is no longer active" }
+                        val child = options?.signal
+                        val linked = when {
+                            child == null || child === signal -> signal
+                            signal == null -> child
+                            else -> js("AbortSignal").any(arrayOf(signal, child))
                         }
-                        agent.values.outcome(result)
+                        agent.values.withToolSignal(linked) { kmp ->
+                            val input = nestedArguments(arguments)
+                            val result = nested.execute(id, name, input, kmp) { partial ->
+                                if (options?.onUpdate != null) resolve(options.onUpdate(asJs(partial.fields)))
+                            }
+                            agent.values.outcome(result)
+                        }
                     }
                 }
                 invoking[id] = executeTool
@@ -143,7 +150,7 @@ internal class JsSessionToolRunner(
         val fields = outcome.result.fields
         val event: dynamic = json(
             "type" to "tool_result", "toolName" to input.call.name, "toolCallId" to input.call.id,
-            "input" to asJs(input.arguments),
+            "input" to agent.values.argumentJs(input.arguments),
             "content" to asJs(fields["content"] ?: JsonArray(emptyList())),
             "details" to (fields["details"]?.let(::asJs) ?: undefined),
             "isError" to outcome.isError,
@@ -168,9 +175,9 @@ internal class JsSessionToolRunner(
         before = { input ->
             var args = input.arguments
             if (listening("tool_call")) {
-                val live = asJs(args)
+                val live = agent.values.argumentJs(args)
                 val response = resolve(runner.emitToolCall(callEvent(input, live, parent)))
-                args = asObject(live)
+                args = agent.values.snapshotArguments(live)
                 if (response?.block == true) {
                     BeforeTool(true, response.reason as? String, response.terminate == true, args)
                 } else {
@@ -202,15 +209,11 @@ internal class JsSessionToolRunner(
         }
     )
 
-    fun withNestedCalls(message: Message): Message {
-        if (message.role != "toolResult") return message
-        val id = message.fields.string("toolCallId") ?: return message
-        val record = nested.takeRecord(id) ?: return message
-        val fields = message.fields.toMutableMap()
-        record.calls?.let { fields["nestedCalls"] = it }
-        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
-        return Message(JsonObject(fields))
-    }
+    fun withNestedCalls(message: Message) = nested.attach(message)
 
     fun clear() = nested.clear()
 }
+
+/** Keep JS-only argument values until schema validation; recording sanitizes a separate copy. */
+private fun nestedArguments(arguments: dynamic): JsonElement =
+    if (arguments == null || arguments === undefined) JsonObject(emptyMap()) else valueToJson(arguments)

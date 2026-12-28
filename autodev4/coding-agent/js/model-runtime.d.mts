@@ -69,16 +69,18 @@ export interface RuntimeApiProviders {
  * an explicitly injected credentials store. modelsStore and apiProviders are used only when
  * the caller injects them.
  */
-export interface CreateModelRuntimeOptions {
+type ModelsStoreOpener = (path: AbsoluteModelsJsonPath) => ModelsStore;
+type StoreOptions =
+  | { modelsStore: ModelsStore; modelsStorePath?: AbsoluteModelsJsonPath | null; openModelsStore?: ModelsStoreOpener }
+  | { modelsStore?: undefined; modelsStorePath?: null; openModelsStore?: ModelsStoreOpener }
+  | { modelsStore?: undefined; modelsStorePath: AbsoluteModelsJsonPath | null; openModelsStore: ModelsStoreOpener };
+
+export type CreateModelRuntimeOptions = StoreOptions & {
   modelsPath?: AbsoluteModelsJsonPath | null;
   /** Optional host capability. No ambient environment or shell is enabled by default. */
   configValues?: ConfigValues;
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
-  modelsStore?: ModelsStore;
-  /** Explicit disk access. An injected store takes precedence over this pair. */
-  modelsStorePath?: AbsoluteModelsJsonPath | null;
-  openModelsStore?: (path: AbsoluteModelsJsonPath) => ModelsStore;
   /** Host-owned providers retained underneath replaceable extension registrations. */
   builtinProviders?: readonly NativeRuntimeProvider[];
   apiProviders?: RuntimeApiProviders;
@@ -86,7 +88,8 @@ export interface CreateModelRuntimeOptions {
 }
 
 /** cwd-bound services. Injected stores stay on the runtime factory and are not returned. */
-export interface CreateAgentSessionServicesOptions {
+export type CreateAgentSessionServicesOptions = StoreOptions & {
+  execCommand?: import("./extensions.mjs").ExecCommand;
   cwd: string;
   agentDir?: string;
   modelRuntime?: ModelRuntime;
@@ -96,10 +99,6 @@ export interface CreateAgentSessionServicesOptions {
   modelsPath?: AbsoluteModelsJsonPath | null;
   allowModelNetwork?: false;
   credentials?: RuntimeCredentialStore;
-  modelsStore?: ModelsStore;
-  /** Explicit disk access. An injected store takes precedence over this pair. */
-  modelsStorePath?: AbsoluteModelsJsonPath | null;
-  openModelsStore?: (path: AbsoluteModelsJsonPath) => ModelsStore;
   apiProviders?: RuntimeApiProviders;
 }
 export interface AgentSessionServices {

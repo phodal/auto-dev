@@ -154,15 +154,23 @@ export interface ReplacedSessionContext extends ExtensionCommandContext {
   sendUserMessage(content: string | (TextContent | ImageContent)[], options?: SendUserMessageOptions): Promise<void>;
 }
 
+/** Options for {@link ExtensionToolContext.executeTool}. */
+export interface ExecuteToolOptions {
+  /** Defaults to the calling tool's signal. */
+  signal?: AbortSignal;
+  /** Receives partial results of the nested tool, in addition to tool_execution_update events. */
+  onUpdate?: (partial: AgentToolResult) => void;
+}
+
 /** Tool handlers can inspect the current session. Host methods own transcript writes. */
 export interface ExtensionToolContext {
   cwd: string; sessionManager: ReadonlySessionManager; model: Model | undefined; thinkingLevel: ThinkingLevel;
   readonly modelRegistry: ModelRegistry;
   getSystemPrompt(): string; getContextUsage(): ContextUsage | undefined;
   signal: AbortSignal | undefined; readonly tools: readonly ToolInfo[];
-  executeTool(name: string, args: unknown, options?: {
-    signal?: AbortSignal; onUpdate?: (partial: AgentToolResult) => void;
-  }): Promise<{ toolCall: unknown; result: AgentToolResult; isError: boolean }>;
+  executeTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise<{
+    toolCall: unknown; result: AgentToolResult; isError: boolean;
+  }>;
 }
 
 export interface ToolDefinition<Schema extends object = object, Details = unknown> {
@@ -197,6 +205,12 @@ export interface CustomMessageInput<T = unknown> {
 export interface SendMessageOptions { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" }
 export interface SendUserMessageOptions { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean }
 export interface UsageRecord { kind: string; provider: string; model: string; usage: Usage; note?: string }
+import type { ExecOptions, ExecResult } from "./exec.mjs";
+export type { ExecOptions, ExecResult } from "./exec.mjs";
+export type ExecCommand = (
+  command: string, args: string[], cwd: string, options?: ExecOptions,
+) => Promise<ExecResult>;
+export type ExecCapability = ExecCommand | { execCommand: ExecCommand };
 export interface ToolInfo {
   name: string; description?: string; parameters: object; exposure: ToolExposure;
   sourceInfo: SourceInfo; promptGuidelines?: string[];
@@ -494,6 +508,7 @@ export interface ExtensionAPI {
   appendUsage(record: UsageRecord): void;
   setSessionName(name: string): void; getSessionName(): string | undefined;
   setLabel(entryId: string, label: string | undefined): void;
+  exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
   getActiveTools(): string[]; getAllTools(): ToolInfo[]; getSettings(): JsonObject;
   registerPendingNamespace(namespace: ToolNamespace, ready: Promise<unknown>): void;
   getPendingNamespaces(): PendingNamespace[];
@@ -526,6 +541,8 @@ export interface ExtensionLoaderOptions {
   cwd?: string; paths?: readonly string[]; factories?: readonly InlineExtension[];
   extensionFactories?: readonly InlineExtension[]; importer?: ExtensionImporter;
   activate?: (path: string, api: ExtensionAPI) => Awaitable<void>; resourceLoader?: NestedResourceLoader;
+  /** Explicit host exec. Missing capability refuses pi.exec; the loader never imports a default runner. */
+  execCommand?: ExecCommand; exec?: ExecCapability;
 }
 
 export interface LoadedExtension {
@@ -555,6 +572,7 @@ export interface ExtensionRuntime {
   setActiveTools: ExtensionAPI["setActiveTools"]; getCommands: ExtensionAPI["getCommands"];
   setModel: ExtensionAPI["setModel"]; getThinkingLevel: ExtensionAPI["getThinkingLevel"];
   setThinkingLevel: ExtensionAPI["setThinkingLevel"];
+  execCommand?: ExecCommand; exec?: ExecCapability; cwd?: string;
   registerProvider: (name: string, config: ProviderConfig, extensionPath?: string) => void;
   registerNativeProvider: (provider: NativeProvider, extensionPath?: string) => void;
   unregisterProvider: (name: string) => void;

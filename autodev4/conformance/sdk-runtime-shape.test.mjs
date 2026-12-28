@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { declaredApiKeys } from "./extension-api-keys.mjs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,13 +9,6 @@ import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs
 
 const model = { provider: "local", id: "demo", api: "test", contextWindow: 4096 };
 const workspace = fileURLToPath(new URL("../../build/", import.meta.url));
-const apiKeys = [
-  "appendEntry", "appendUsage", "events", "getActiveTools", "getAllTools", "getCommands", "getFlag",
-  "getMcpServers", "getPendingNamespaces", "getSessionName", "getSettings", "getThinkingLevel", "on", "onDispose", "registerCommand", "registerEntryRenderer",
-  "registerFlag", "registerMarkdownTransformer", "registerMcpServer", "registerMessageRenderer", "registerPendingNamespace", "registerProvider", "registerShortcut",
-  "registerTool", "registerToolRenderer", "registerVirtualModel", "sendMessage", "sendUserMessage", "setActiveTools", "setFlag",
-  "setLabel", "setModel", "setSessionName", "setThinkingLevel", "unregisterMcpServer", "unregisterProvider", "unregisterVirtualModel",
-];
 const contextKeys = [
   "abort", "cwd", "getContextUsage", "getSystemPrompt", "getSystemPromptOptions", "hasPendingMessages",
   "isIdle", "model", "modelRegistry", "navigateTree", "reload", "scopedModels", "sessionManager", "thinkingLevel", "waitForIdle",
@@ -40,7 +34,7 @@ test("inline factories expose the declared API, loader snapshot and bound sessio
     cwd,
     factories: [pi => {
       api = pi;
-      assert.deepEqual(Object.keys(pi).sort(), apiKeys);
+      assert.deepEqual(Object.keys(pi).sort(), declaredApiKeys);
       assert.deepEqual(Object.keys(pi.events).sort(), ["emit", "on"]);
       assert.equal(typeof pi.events.on("shape", () => {}), "function");
       assert.throws(() => pi.getActiveTools(), /runtime not initialized/);

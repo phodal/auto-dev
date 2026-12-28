@@ -1,5 +1,5 @@
 import type {
-  EventBus, ExtensionFactory, InlineExtension, LoadExtensionsResult,
+  EventBus, ExecCommand, ExtensionFactory, InlineExtension, LoadExtensionsResult,
 } from "./extensions.mjs";
 
 type Awaitable<T> = T | Promise<T>;
@@ -203,12 +203,16 @@ export interface ResourcePackageManagerRequest extends TrustedResourceLoaderOpti
 }
 
 export interface TrustedResourceLoaderCapabilities {
+  /** Grants pi.exec only to extensions loaded by this host. */
+  execCommand?: ExecCommand;
   installPackage?: ResourcePackageInstaller;
   createPackageManager?: (request: ResourcePackageManagerRequest) => ResourcePackageManager;
 }
 
 /** Explicit trusted Node resource loading. cwd and agentDir are required. */
 export interface TrustedResourceLoaderOptions {
+  /** Grants pi.exec only to extensions loaded by this host. */
+  execCommand?: ExecCommand;
   cwd: string;
   agentDir: string;
   settingsManager?: ResourceSettingsManager;

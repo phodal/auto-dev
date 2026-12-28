@@ -55,6 +55,24 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function delayedLock() {
+  let grantLock;
+  const granted = new Promise(resolve => { grantLock = resolve; });
+  let locks = 0;
+  let releases = 0;
+  return {
+    get locks() { return locks; },
+    get releases() { return releases; },
+    grant() { grantLock(); },
+    lockSync() { throw new Error("sync lock unused"); },
+    async lock() {
+      locks += 1;
+      await granted;
+      return async () => { releases += 1; };
+    },
+  };
+}
+
 async function waitFor(predicate, label) {
   const start = Date.now();
   while (!predicate()) {
@@ -280,4 +298,63 @@ test("does not share cached catalogs across different hosts for the same path ke
   assert.equal(two?.models[0].id, "from-b");
   assert.equal((await first.read("one"))?.models[0].id, "from-a");
   assert.equal((await second.read("one"))?.models[0].id, "from-b");
+});
+
+test("does not merge overlapping fromStorage reads that share a path key across backends", async t => {
+  const dir = tempDir(t);
+  const pathKey = join(dir, "shared-key.json");
+  const pathC = join(dir, "backend-c.json");
+  const pathD = join(dir, "backend-d.json");
+  writeFileSync(pathC, JSON.stringify({ one: { models: [model("one", "from-c")] } }));
+  writeFileSync(pathD, JSON.stringify({ one: { models: [model("one", "from-d")] } }));
+  const lockfile = delayedLock();
+  const backendHost = host(lockfile);
+  const first = FileModelsStore.fromStorage(new JsFileAuthBackend(pathC, backendHost), pathKey, { lockfile });
+  const second = FileModelsStore.fromStorage(new JsFileAuthBackend(pathD, backendHost), pathKey, { lockfile });
+  const firstController = new AbortController();
+  const pendingC = first.read("one", { signal: firstController.signal });
+  const pendingD = second.read("one", { signal: new AbortController().signal });
+  await waitFor(() => lockfile.locks >= 1, "cross-backend reload did not request a lock");
+  await delay(20);
+  firstController.abort();
+  await assert.rejects(pendingC, error => error.name === "AbortError");
+  lockfile.grant();
+  assert.equal((await pendingD)?.models[0].id, "from-d");
+  assert.equal((await first.read("one"))?.models[0].id, "from-c");
+  assert.equal((await second.read("one"))?.models[0].id, "from-d");
+  writeFileSync(pathD, JSON.stringify({ one: { models: [model("one", "from-d-fresh")] } }));
+  assert.equal((await second.read("one"))?.models[0].id, "from-d-fresh");
+  assert.equal((await first.read("one"))?.models[0].id, "from-c");
+});
+
+test("keeps concurrent reload coalescing for the same physical models file", async t => {
+  const dir = tempDir(t);
+  const modelsPath = join(dir, "models-store.json");
+  writeFileSync(modelsPath, JSON.stringify({ one: { models: [model("one", "shared-file")] } }));
+  const fileLock = delayedLock();
+  const first = new FileModelsStore(modelsPath, { lockfile: fileLock });
+  const second = new FileModelsStore(modelsPath, { lockfile: fileLock });
+  const pendingFirst = first.read("one");
+  const pendingSecond = second.read("one");
+  await waitFor(() => fileLock.locks === 1, "same-file reload did not request the lock");
+  await delay(20);
+  assert.equal(fileLock.locks, 1);
+  fileLock.grant();
+  assert.equal((await pendingFirst)?.models[0].id, "shared-file");
+  assert.equal((await pendingSecond)?.models[0].id, "shared-file");
+  assert.equal(fileLock.locks, 1);
+
+  const backendLock = delayedLock();
+  const backend = new JsFileAuthBackend(modelsPath, host(backendLock));
+  const left = FileModelsStore.fromStorage(backend, modelsPath, { lockfile: backendLock });
+  const right = FileModelsStore.fromStorage(backend, modelsPath, { lockfile: backendLock });
+  const pendingLeft = left.read("one");
+  const pendingRight = right.read("one");
+  await waitFor(() => backendLock.locks === 1, "same-backend reload did not request the lock");
+  await delay(20);
+  assert.equal(backendLock.locks, 1);
+  backendLock.grant();
+  assert.equal((await pendingLeft)?.models[0].id, "shared-file");
+  assert.equal((await pendingRight)?.models[0].id, "shared-file");
+  assert.equal(backendLock.locks, 1);
 });

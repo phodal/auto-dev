@@ -7,8 +7,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -127,6 +130,204 @@ class NestedToolCallsTest {
         val cost = total.getValue("cost").jsonObject
         assertEquals(0.025, cost.getValue("total").jsonPrimitive.double, 1e-10)
         assertEquals(JsonPrimitive(false), cost["totalFromProvider"])
+    }
+
+    @Test fun sequentialHolderSerializesConcurrentExclusiveLeaves() = runTest {
+        suspend fun overlap(
+            sequential: Boolean,
+            middleMode: ExecutionMode,
+            leafMode: ExecutionMode
+        ): Boolean {
+            lateinit var calls: NestedToolCallRunner
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var started = 0
+            fun leaf(name: String) = AgentTool(ToolDeclaration(name, "", empty), leafMode) { _, _, _, _ ->
+                if (++started == 1) {
+                    entered.complete(Unit)
+                    release.await()
+                }
+                ToolResult.text(name)
+            }
+            val middle = AgentTool(ToolDeclaration("middle", "", empty), middleMode) { id, _, _, _ ->
+                coroutineScope {
+                    val first = async { calls.execute(id, "leafA") }
+                    val second = async { calls.execute(id, "leafB") }
+                    first.await()
+                    second.await()
+                }
+                ToolResult.text("middle")
+            }
+            calls = runner(middle, leaf("leafA"), leaf("leafB"), sequential = sequential)
+            val run = async { calls.execute("root", "middle") }
+            entered.await()
+            yield()
+            val jumped = started > 1
+            release.complete(Unit)
+            run.await()
+            return jumped
+        }
+        assertFalse(overlap(false, ExecutionMode.SEQUENTIAL, ExecutionMode.SEQUENTIAL))
+        assertFalse(overlap(true, ExecutionMode.PARALLEL, ExecutionMode.SEQUENTIAL))
+        assertFalse(overlap(false, ExecutionMode.PARALLEL, ExecutionMode.SEQUENTIAL))
+        assertTrue(overlap(false, ExecutionMode.SEQUENTIAL, ExecutionMode.PARALLEL))
+        assertFalse(overlap(true, ExecutionMode.SEQUENTIAL, ExecutionMode.PARALLEL))
+    }
+
+    @Test fun exclusiveCousinsAndReentrantDescendantsDoNotOverlapOrDeadlock() = runTest {
+        lateinit var calls: NestedToolCallRunner
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var started = 0
+        fun leaf(name: String) = AgentTool(ToolDeclaration(name, "", empty), ExecutionMode.SEQUENTIAL) { _, _, _, _ ->
+            if (++started == 1) {
+                entered.complete(Unit)
+                release.await()
+            }
+            ToolResult.text(name)
+        }
+        fun branch(name: String, leaf: String) = AgentTool(ToolDeclaration(name, "", empty)) { id, _, _, _ ->
+            calls.execute(id, leaf)
+            ToolResult.text(name)
+        }
+        val middle = AgentTool(ToolDeclaration("middle", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            coroutineScope {
+                val first = async { calls.execute(id, "branchA") }
+                val second = async { calls.execute(id, "branchB") }
+                first.await()
+                second.await()
+            }
+            ToolResult.text("middle")
+        }
+        calls = runner(middle, branch("branchA", "leafA"), branch("branchB", "leafB"), leaf("leafA"), leaf("leafB"))
+        val cousins = async { calls.execute("root", "middle") }
+        entered.await()
+        yield()
+        assertEquals(1, started)
+        release.complete(Unit)
+        cousins.await()
+
+        val nested = AgentTool(ToolDeclaration("nested", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            calls.execute(id, "leafA")
+            ToolResult.text("nested")
+        }
+        val throughParallel = AgentTool(ToolDeclaration("through", "", empty)) { id, _, _, _ ->
+            calls.execute(id, "nested")
+            ToolResult.text("through")
+        }
+        val holder = AgentTool(ToolDeclaration("holder", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            calls.execute(id, "through")
+            ToolResult.text("holder")
+        }
+        started = 0
+        calls = runner(holder, throughParallel, nested, leaf("leafA"))
+        assertEquals("holder", calls.execute("root", "holder").message().text)
+        assertEquals(1, started)
+    }
+
+    @Test fun abortedWaitersFinishWithoutReleasingOrJoiningTheHolder() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val started = mutableListOf<String>()
+        val ended = mutableListOf<String>()
+        val leaf = AgentTool(ToolDeclaration("leaf", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            started.add(id)
+            entered.complete(Unit)
+            release.await()
+            ToolResult.text(id)
+        }
+        val calls = runner(leaf) { _, event ->
+            if (event is AgentEvent.ToolEnd) ended.add(event.outcome.call.id)
+        }
+        val holder = async { calls.execute("root", "leaf") }
+        entered.await()
+        val signal = AbortSignal()
+        var flagged = false
+        val waiting = async { calls.execute("root", "leaf", signal = signal) }
+        val external = async { calls.execute("root", "leaf", signal = AbortSignal { flagged }) }
+        yield()
+        val aborted = AbortSignal().apply { abort() }
+        val early = withTimeout(1_000) { calls.execute("root", "leaf", signal = aborted) }
+        signal.abort()
+        flagged = true
+        val results = withTimeout(1_000) { listOf(early, waiting.await(), external.await()) }
+        for (result in results) {
+            assertTrue(result.isError)
+            assertEquals("Operation aborted", result.message().text)
+        }
+        assertEquals(listOf("root/2", "root/3", "root/4"), ended.sorted())
+        assertFalse(holder.isCompleted)
+        val next = async { calls.execute("root", "leaf") }
+        yield()
+        assertEquals(listOf("root/1"), started)
+        release.complete(Unit)
+        assertEquals("root/1", holder.await().message().text)
+        assertEquals("root/5", next.await().message().text)
+        val snapshot = assertNotNull(calls.takeRecord("root")?.calls)
+        assertEquals(JsonPrimitive(true), snapshot["complete"])
+        assertEquals(listOf("ok", "error", "error", "error", "ok"), snapshot.objects("calls").map { it.string("status") })
+    }
+
+    @Test fun cancellingAWaitingExclusiveSiblingReleasesOnlyTheWaiter() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var started = 0
+        val leaf = AgentTool(ToolDeclaration("leaf", "", empty), ExecutionMode.SEQUENTIAL) { _, _, _, _ ->
+            started++
+            if (started == 1) {
+                entered.complete(Unit)
+                release.await()
+            }
+            ToolResult.text("leaf")
+        }
+        lateinit var calls: NestedToolCallRunner
+        val middle = AgentTool(ToolDeclaration("middle", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            coroutineScope {
+                val first = async { calls.execute(id, "leaf") }
+                entered.await()
+                val second = async { calls.execute(id, "leaf") }
+                yield()
+                second.cancelAndJoin()
+                release.complete(Unit)
+                first.await()
+            }
+            ToolResult.text("middle")
+        }
+        calls = runner(middle, leaf)
+        assertEquals("middle", calls.execute("root", "middle").message().text)
+        assertEquals(1, started)
+        assertEquals("leaf", calls.execute("root", "leaf").message().text)
+        assertEquals(2, started)
+    }
+
+    @Test fun waitingExclusiveSiblingStillPassesThroughHooks() = runTest {
+        val seen = mutableListOf<String>()
+        val leaf = AgentTool(ToolDeclaration("leaf", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            ToolResult.text(id)
+        }
+        lateinit var calls: NestedToolCallRunner
+        val middle = AgentTool(ToolDeclaration("middle", "", empty), ExecutionMode.SEQUENTIAL) { id, _, _, _ ->
+            val text = coroutineScope {
+                val first = async { calls.execute(id, "leaf") }
+                val second = async { calls.execute(id, "leaf") }
+                first.await().message().text + "|" + second.await().message().text
+            }
+            ToolResult.text(text)
+        }
+        calls = runner(middle, leaf, hooks = {
+            ToolHooks(before = { input ->
+                if (input.call.name != "leaf") null
+                else {
+                    seen.add(input.call.id)
+                    if (seen.size == 1) BeforeTool(block = true, reason = "no") else null
+                }
+            })
+        })
+        val text = calls.execute("root", "middle").message().text
+        assertTrue(text.contains("no"))
+        assertEquals(setOf("root/1/1", "root/1/2"), seen.toSet())
+        assertEquals(2, seen.size)
+        assertTrue(text.contains("root/1/1") != text.contains("root/1/2"))
     }
 
     @Test fun serializationAppliesAcrossRootsOnlyWhenRequested() = runTest {

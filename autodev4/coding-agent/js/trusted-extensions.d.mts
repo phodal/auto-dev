@@ -1,7 +1,9 @@
-import type { EventBus, ExtensionRuntime, LoadExtensionsResult } from "./extensions.mjs";
+import type { EventBus, ExecCommand, ExtensionRuntime, LoadExtensionsResult } from "./extensions.mjs";
 
 /** Options for explicit trusted Node directory loading. Empty objects are valid. */
 export interface TrustedExtensionLoadOptions {
+  /** Grants pi.exec only to extensions loaded by this host. */
+  execCommand?: ExecCommand;
   eventBus?: EventBus;
   runtime?: ExtensionRuntime;
   importer?: (source: string) => Promise<{ default: unknown }>;
