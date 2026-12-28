@@ -21,7 +21,8 @@ internal fun gitCheckoutMatches(
         if (!target.startsWith("refs/")) return false
         val resolved = resolveGitRef(read, target) ?: return false
         if (!gitCommitHash(ref) && gitRefEquals(target, ref)) return true
-        resolved
+        // A symbolic HEAD may name a loose annotated tag rather than its target commit.
+        if (target.startsWith("refs/tags/")) peelTag(resolved, readObject) ?: resolved else resolved
     } else gitSha(head) ?: return false
     if (gitCommitHash(ref)) return headSha.startsWith(ref, ignoreCase = true)
     val name = if (ref.startsWith("refs/")) ref else "refs/tags/$ref"

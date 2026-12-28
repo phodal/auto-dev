@@ -218,4 +218,75 @@ class GitCheckoutTest {
         for (value in invalid) assertFalse(gitCheckoutMatches("v2", files) { value })
         assertTrue(gitCheckoutMatches(V2, files) { error("direct pins need no objects") })
     }
+
+    @Test
+    fun symbolicAnnotatedHeadMatchesPeeledCommitId() {
+        // In-memory loose refs only. Tag-object ids are not a pin target here.
+        val files = checkout(
+            mapOf(
+                "HEAD" to "ref: refs/tags/v2\n",
+                "refs/tags/v2" to TAG,
+            ),
+        )
+        val peeled = objects(mapOf(TAG to annotatedTag(V2, "v2")))
+        assertTrue(gitCheckoutMatches("v2", files, peeled))
+        assertTrue(gitCheckoutMatches(V2, files, peeled))
+        assertTrue(gitCheckoutMatches(V2.take(12), files, peeled))
+        assertFalse(gitCheckoutMatches(V1, files, peeled))
+        assertFalse(gitCheckoutMatches(V2, files))
+        assertFalse(gitCheckoutMatches(TAG, files, peeled))
+    }
+
+    @Test
+    fun packedSymbolicAnnotatedTagMatchesPeeledCommitId() {
+        // packed-refs without a peel line still needs the loose tag object.
+        val unpeeled = checkout(
+            mapOf(
+                "HEAD" to "ref: refs/tags/v2\n",
+                "packed-refs" to "$TAG refs/tags/v2\n",
+            ),
+        )
+        val peeledObjects = objects(mapOf(TAG to annotatedTag(V2, "v2")))
+        assertTrue(gitCheckoutMatches(V2, unpeeled, peeledObjects))
+        assertTrue(gitCheckoutMatches(V2.take(7), unpeeled, peeledObjects))
+        assertFalse(gitCheckoutMatches(TAG, unpeeled, peeledObjects))
+        assertFalse(gitCheckoutMatches(V2, unpeeled))
+
+        val peeledPacked = checkout(
+            mapOf(
+                "HEAD" to "ref: refs/tags/v2\n",
+                "packed-refs" to "# pack-refs with: peeled fully-peeled sorted\n$TAG refs/tags/v2\n^$V2\n",
+            ),
+        )
+        assertTrue(gitCheckoutMatches(V2, peeledPacked) { null })
+        assertTrue(gitCheckoutMatches(V2.take(12), peeledPacked) { null })
+        assertFalse(gitCheckoutMatches(TAG, peeledPacked) { null })
+    }
+
+    @Test
+    fun peeledCommitPinKeepsBranchDetachedAndNamePriority() {
+        // Direct commit pins stay matched when object reads return null.
+        val branched = checkout(
+            mapOf(
+                "HEAD" to "ref: refs/heads/main",
+                "refs/heads/main" to V2,
+                "refs/tags/v2" to TAG,
+            ),
+        )
+        assertTrue(gitCheckoutMatches("main", branched) { error("branch name pins need no objects") })
+        assertTrue(gitCheckoutMatches(V2.take(12), branched) { error("branch pins need no objects") })
+
+        val detached = checkout(mapOf("HEAD" to V2, "refs/tags/v2" to TAG))
+        assertTrue(gitCheckoutMatches(V2, detached) { error("detached pins need no objects") })
+        assertFalse(gitCheckoutMatches(TAG, detached, objects(mapOf(TAG to annotatedTag(V2, "v2")))))
+
+        val lightweight = checkout(
+            mapOf(
+                "HEAD" to "ref: refs/tags/v2\n",
+                "refs/tags/v2" to V2,
+            ),
+        )
+        assertTrue(gitCheckoutMatches("v2", lightweight) { error("tag name pins need no objects") })
+        assertTrue(gitCheckoutMatches(V2, lightweight) { null })
+    }
 }
