@@ -113,11 +113,11 @@ class JsCompiledValidator internal constructor(
     }
 
     fun convertOnly(value: dynamic): dynamic =
-        graft(value, jsonToValue(compiled.convertOnly(valueToJson(value))))
+        graft(value, jsonToValue(compiled.convertOnly(valueToJson(value, literals))))
 
     fun coerce(value: dynamic): dynamic {
         requireCoerce()
-        return graft(value, jsonToValue(compiled.coerce(valueToJson(value))))
+        return graft(value, jsonToValue(compiled.coerce(valueToJson(value, literals))))
     }
 
     fun parse(value: dynamic): dynamic {
@@ -333,7 +333,7 @@ private fun childPointer(parent: String, key: String): String {
     return if (parent == "#") "#/$escaped" else "$parent/$escaped"
 }
 
-fun valueToJson(value: dynamic): JsonElement = convertValue(value, js("new WeakMap()"))
+fun valueToJson(value: dynamic, literals: dynamic = null): JsonElement = convertValue(value, js("new WeakMap()"), literals)
 
 private fun convertValue(value: dynamic, seen: dynamic, literals: dynamic = null): JsonElement {
     if (value === undefined) return JsonUnquotedLiteral("undefined")

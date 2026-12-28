@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compile as piCompile } from "../../build/pi-reference/packages/schema/src/index.ts";
+import { jsCompileSchema } from "../schema/build/dist/js/developmentLibrary/autodev3-schema.mjs";
 import { compile as kotlinCompile } from "../schema/js/validator.mjs";
 
 function compare(schema, value) {
@@ -67,4 +68,15 @@ test("Infinity, -0, non-finite diagnostics, error order and truncation match Pi"
   compare({ enum: [nan, inf, nz] }, 1);
   compare({ const: { n: nan, i: inf, z: nz } }, {});
   compare({ enum: many }, 99);
+});
+
+test("coerce and convertOnly preserve schema literals for identical input objects", () => {
+  const payload = new Uint8Array([1, 2, 3]);
+  const schema = { const: payload };
+  const pi = piCompile(schema, { coerce: true });
+  const kt = kotlinCompile(schema, { coerce: true });
+  const kernel = jsCompileSchema(schema, { coerce: true });
+
+  assert.deepEqual(kernel.convertOnly(payload), payload);
+  assert.deepEqual(kt.coerce(payload), pi.coerce(payload));
 });

@@ -371,8 +371,12 @@ internal class ToolSchema(
     // The same $ref can resolve a $dynamicRef differently under two callers, so the
     // memo key keeps the effective dynamic scope. Cycle detection stays on the
     // reference itself: a growing scope would miss a mutual revisit and recurse.
+    private class InputIdentity(private val value: JsonElement) {
+        override fun equals(other: Any?): Boolean = other is InputIdentity && value === other.value
+        override fun hashCode(): Int = value.hashCode()
+    }
     private data class Location(
-        val reference: String, val value: JsonElement, val path: String, val depth: Int, val base: String,
+        val reference: String, val value: InputIdentity, val path: String, val depth: Int, val base: String,
         val scope: List<String>,
     )
     private val validations = mutableMapOf<Location, List<SchemaViolation>>()
@@ -678,8 +682,8 @@ internal class ToolSchema(
         rule["const"]?.let { if (!value.same(it)) push("const", "expected ${it.diagnosticLiteral()}") }
         when (value) {
             is JsonObject -> if (value.isBytesValue()) {
-                // Pi checks a sole bytes type, but only the string form has byte diagnostics.
-                if (types.singleOrNull() == "bytes") {
+                // Type arrays use the generic schema diagnostic for byte-length failures.
+                if ("bytes" in types) {
                     val length = value.bytesLength()
                     if (rule["type"] is JsonArray) {
                         if (length < (rule["minLength"]?.number() ?: 0.0) ||
@@ -844,7 +848,7 @@ internal class ToolSchema(
         }
         rule[REF]?.let {
             val ref = it.jsonPrimitive.content
-            out += validations.getOrPut(Location(ref, value, path, depth, b, dynamicScope())) {
+            out += validations.getOrPut(Location(ref, InputIdentity(value), path, depth, b, dynamicScope())) {
                 followRef(ref, value, path, depth, b) { schema, schemaBase -> check(schema, schemaBase = schemaBase) }
             }
         }

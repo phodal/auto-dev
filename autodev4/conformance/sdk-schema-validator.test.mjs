@@ -162,11 +162,15 @@ test("coerce identity, clone, parse and validate match Pi", () => {
   compareValue(schema, { count: "42", tags: "a" });
 });
 
-test("byte length bounds follow Pi's single type and union semantics", () => {
-  for (const type of ["bytes", ["bytes"], ["bytes", "null"]]) {
+test("byte length bounds apply to bytes alternatives in type arrays", () => {
+  for (const type of ["bytes", ["bytes"]]) {
     compareValue({ type, minLength: 2 }, new Uint8Array(1));
     compareValue({ type, maxLength: 4 }, new Uint8Array(5));
   }
+  const union = kotlinCompile({ type: ["bytes", "null"], minLength: 2, maxLength: 4 });
+  assert.equal(union.check(new Uint8Array(1)), false);
+  assert.equal(union.check(new Uint8Array(5)), false);
+  assert.equal(union.check(null), true);
 });
 
 test("JS bigint, undefined, bytes, NaN and required undefined match Pi", () => {

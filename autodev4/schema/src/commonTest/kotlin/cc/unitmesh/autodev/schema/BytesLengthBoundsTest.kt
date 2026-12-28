@@ -47,13 +47,12 @@ class BytesLengthBoundsTest {
     }
 
     @Test
-    fun bytesNullUnionKeepsPiLengthRuleAndStringsStayBounded() {
-        // Pi applies minLength/maxLength to bytes only when type is solely "bytes".
+    fun bytesNullUnionAppliesLengthBoundsAndStringsStayBounded() {
         val union = compiled("""{"type":["bytes","null"],"maxLength":4,"minLength":2}""")
         assertTrue(union.check(JsonNull))
         assertTrue(union.check(bytes(4)))
-        assertTrue(union.check(bytes(5)))
-        assertTrue(union.check(bytes(1)))
+        assertFalse(union.check(bytes(5)))
+        assertFalse(union.check(bytes(1)))
 
         val text = compiled("""{"type":["string","null"],"maxLength":4,"minLength":2}""")
         assertTrue(text.check(JsonNull))
