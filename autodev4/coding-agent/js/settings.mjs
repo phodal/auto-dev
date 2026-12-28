@@ -248,7 +248,7 @@ export class SettingsManager {
     if (typeof this.#core.editPackages !== "function") {
       throw new Error("Compiled Kotlin JsSettingsManager.editPackages is required");
     }
-    this.#core.editPackages(scope, edit);
+    return this.#core.editPackages(scope, edit);
   }
 }
 

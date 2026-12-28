@@ -399,16 +399,22 @@ private fun numberLiteral(number: Double): JsonElement = when {
     else -> JsonPrimitive(number)
 }
 
-fun jsonToValue(element: JsonElement): dynamic = when (element) {
+fun jsonToValue(element: JsonElement): dynamic = jsonToValue(element, js("new Map()"))
+
+private fun jsonToValue(element: JsonElement, memo: dynamic): dynamic = when (element) {
     JsonNull -> null
     is JsonArray -> {
+        if (memo.has(element) as Boolean) return memo.get(element)
         val out = js("[]")
-        for (item in element) out.push(jsonToValue(item))
+        memo.set(element, out)
+        for (item in element) out.push(jsonToValue(item, memo))
         out
     }
     is JsonObject -> if (isBytesJson(element)) bytesFromJson(element) else {
+        if (memo.has(element) as Boolean) return memo.get(element)
         val out = js("({})")
-        for ((key, item) in element) defineValue(out, key, jsonToValue(item))
+        memo.set(element, out)
+        for ((key, item) in element) defineValue(out, key, jsonToValue(item, memo))
         out
     }
     is JsonPrimitive -> primitiveToValue(element)
@@ -439,27 +445,50 @@ private fun bytesFromJson(element: JsonObject): dynamic {
 private fun isBytes(value: dynamic): Boolean =
     js("(function(v){ return typeof Uint8Array === 'function' && v instanceof Uint8Array; })")(value) as Boolean
 
-private fun graft(original: dynamic, decoded: dynamic): dynamic {
-    if (sameValue(original, decoded)) return original
+private fun graft(original: dynamic, decoded: dynamic): dynamic =
+    graft(original, decoded, js("new WeakMap()"), js("new WeakMap()"))
+
+private fun graft(original: dynamic, decoded: dynamic, memo: dynamic, equalMemo: dynamic): dynamic {
+    if ((isPlainArray(original) || isPlainObject(original)) &&
+        (isPlainArray(decoded) || isPlainObject(decoded))) {
+        var rights = memo.get(original)
+        if (rights == undefined) {
+            rights = js("new WeakMap()")
+            memo.set(original, rights)
+        }
+        if (rights.has(decoded) as Boolean) return rights.get(decoded)
+        if (sameValue(original, decoded, equalMemo)) {
+            rights.set(decoded, original)
+            return original
+        }
+        val pending = if (isPlainArray(decoded)) js("[]") else js("({})")
+        rights.set(decoded, pending)
+        val result = graftContainer(original, decoded, pending, memo, equalMemo)
+        rights.set(decoded, result)
+        return result
+    }
+    if (sameValue(original, decoded, equalMemo)) return original
+    return decoded
+}
+
+private fun graftContainer(original: dynamic, decoded: dynamic, out: dynamic, memo: dynamic, equalMemo: dynamic): dynamic {
     if (isPlainArray(original) && isPlainArray(decoded)) {
-        val out = js("[]")
         val length = decoded.length as Int
         var same = (original.length as Int) == length
         for (index in 0 until length) {
-            val next = graft(original[index], decoded[index])
+            val next = graft(original[index], decoded[index], memo, equalMemo)
             out.push(next)
             if (next !== original[index]) same = false
         }
         return if (same) original else out
     }
     if (isPlainObject(original) && isPlainObject(decoded)) {
-        val out = js("({})")
         val keys = js("Object").keys(decoded)
         val originalKeys = js("Object").keys(original)
         var same = (keys.length as Int) == (originalKeys.length as Int)
         for (index in 0 until keys.length as Int) {
             val key = keys[index] as String
-            val next = graft(original[key], decoded[key])
+            val next = graft(original[key], decoded[key], memo, equalMemo)
             defineValue(out, key, next)
             if (!(js("Object").hasOwn(original, key) as Boolean) || next !== original[key]) same = false
         }
@@ -469,6 +498,10 @@ private fun graft(original: dynamic, decoded: dynamic): dynamic {
 }
 
 private fun sameValue(left: dynamic, right: dynamic): Boolean {
+    return sameValue(left, right, js("new WeakMap()"))
+}
+
+private fun sameValue(left: dynamic, right: dynamic, memo: dynamic): Boolean {
     if (js("Object.is")(left, right) as Boolean) return true
     if (isBytes(left) && isBytes(right)) {
         if ((left.length as Int) != (right.length as Int)) return false
@@ -477,16 +510,38 @@ private fun sameValue(left: dynamic, right: dynamic): Boolean {
     }
     if (isPlainArray(left) && isPlainArray(right)) {
         if ((left.length as Int) != (right.length as Int)) return false
-        for (index in 0 until left.length as Int) if (!sameValue(left[index], right[index])) return false
+        var rights = memo.get(left)
+        if (rights != undefined && rights.has(right) as Boolean) return rights.get(right) as Boolean
+        if (rights == undefined) {
+            rights = js("new WeakMap()")
+            memo.set(left, rights)
+        }
+        val pairMemo: dynamic = rights
+        pairMemo.set(right, true)
+        for (index in 0 until left.length as Int) if (!sameValue(left[index], right[index], memo)) {
+            pairMemo.set(right, false)
+            return false
+        }
         return true
     }
     if (isPlainObject(left) && isPlainObject(right)) {
         val leftKeys = js("Object").keys(left)
         val rightKeys = js("Object").keys(right)
         if ((leftKeys.length as Int) != (rightKeys.length as Int)) return false
+        var rights = memo.get(left)
+        if (rights != undefined && rights.has(right) as Boolean) return rights.get(right) as Boolean
+        if (rights == undefined) {
+            rights = js("new WeakMap()")
+            memo.set(left, rights)
+        }
+        val pairMemo: dynamic = rights
+        pairMemo.set(right, true)
         for (index in 0 until leftKeys.length as Int) {
             val key = leftKeys[index] as String
-            if (!(js("Object").hasOwn(right, key) as Boolean) || !sameValue(left[key], right[key])) return false
+            if (!(js("Object").hasOwn(right, key) as Boolean) || !sameValue(left[key], right[key], memo)) {
+                pairMemo.set(right, false)
+                return false
+            }
         }
         return true
     }

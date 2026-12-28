@@ -2,11 +2,14 @@ package cc.unitmesh.autodev.schema
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class CompiledSchemaTest {
@@ -207,6 +210,21 @@ class CompiledSchemaTest {
         assertFalse(compiled("""{"uniqueItems":true}""").check(json("[1.0,1.00,1]")))
         assertTrue(compiled("""{"const":1}""").check(json("1.0")))
         assertTrue(compiled("""{"type":"integer"}""").check(json("1.0")))
+    }
+
+    @Test
+    fun memoizesContainsChecksForDistinctEqualObjectsByIdentity() {
+        val values = JsonArray(List(1024) { JsonObject(mapOf("v" to JsonPrimitive(1))) })
+        val schema = compiled("""{"type":"array","contains":{"type":"object","properties":{"v":{"type":"number"}}}}""")
+        assertTrue(schema.check(values))
+    }
+
+    @Test
+    fun identityHashesAreStableForRepeatedLookups() {
+        val first = JsonObject(mapOf("v" to JsonPrimitive(1)))
+        val second = JsonObject(mapOf("v" to JsonPrimitive(1)))
+        assertNotEquals(identityHash(first), identityHash(second))
+        assertEquals(identityHash(first), identityHash(first))
     }
 
     @Test

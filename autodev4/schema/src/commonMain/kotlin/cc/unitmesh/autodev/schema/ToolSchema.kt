@@ -373,7 +373,7 @@ internal class ToolSchema(
     // reference itself: a growing scope would miss a mutual revisit and recurse.
     private class InputIdentity(private val value: JsonElement) {
         override fun equals(other: Any?): Boolean = other is InputIdentity && value === other.value
-        override fun hashCode(): Int = value.hashCode()
+        override fun hashCode(): Int = identityHash(value)
     }
     private data class Location(
         val reference: String, val value: InputIdentity, val path: String, val depth: Int, val base: String,
