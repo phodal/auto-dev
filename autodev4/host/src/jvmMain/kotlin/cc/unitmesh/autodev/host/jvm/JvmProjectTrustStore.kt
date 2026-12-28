@@ -16,10 +16,10 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
-import java.nio.file.attribute.BasicFileAttributes
+import java.util.UUID
 
 private const val TRUST_STORE_MAX_BYTES = 1024 * 1024
-private const val TRUST_LOCK_ATTEMPTS = 100
+private const val TRUST_LOCK_ATTEMPTS = 400
 
 /**
  * Optional JVM host store for agentDir/trust.json.
@@ -117,24 +117,30 @@ class JvmProjectTrustStore(
             try {
                 Files.createDirectory(lockPath)
             } catch (busy: FileAlreadyExistsException) {
-                if (attempt == TRUST_LOCK_ATTEMPTS - 1 || !Files.isDirectory(lockPath, NOFOLLOW_LINKS)) throw busy
+                // The owner can release the lock between mkdir and this check. Retry instead of failing closed.
+                if (attempt == TRUST_LOCK_ATTEMPTS - 1) throw busy
                 Thread.sleep(10)
                 return@repeat
             }
-            val identity = lockIdentity()
+            val owner = lockPath.resolve("owner")
+            val token = UUID.randomUUID().toString()
+            var published = false
             try {
+                Files.writeString(owner, token)
+                published = true
                 return block()
             } finally {
-                if (Files.isDirectory(lockPath, NOFOLLOW_LINKS) && lockIdentity() == identity) {
-                    Files.delete(lockPath)
+                // A failed owner write never published this lock, so release the directory we created.
+                val recorded = if (!published) null else runCatching {
+                    if (Files.isRegularFile(owner, NOFOLLOW_LINKS)) Files.readString(owner) else null
+                }.getOrNull()
+                if (!published || recorded == token) {
+                    Files.deleteIfExists(owner)
+                    Files.deleteIfExists(lockPath)
                 }
             }
         }
         error("Trust store remained locked")
-    }
-
-    private fun lockIdentity(): Any? {
-        return Files.readAttributes(lockPath, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
     }
 }
 

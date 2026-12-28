@@ -45,6 +45,7 @@ export AUTODEV3_API_KEY=...   # if the endpoint requires a key
 | `--workspace PATH` | Project directory. Defaults to the current directory |
 | `--state-dir PATH` | Session journals and receipts. Defaults to `~/.autodev3/sessions` |
 | `--session ID` | Create or reopen a named session |
+| `--store files` or `--store sqlite` | Session storage. Defaults to `files` (`SessionDirectory`). `sqlite` uses the atomic SQLite backend |
 | `--allow-write` | Enable `edit` and `write` inside the workspace |
 | `--allow-shell` | Enable local Bash with the current user's OS permissions |
 | `--no-resources` | Skip project skills and prompt templates |
@@ -104,7 +105,12 @@ Older `mpp-*` entry points remain in the repository so existing products keep wo
 | `ai` | Model descriptors, content blocks, tool declarations, transcripts, streaming, stop reasons |
 | `agent` | Stateless loop, tool batches, hooks, and the stateful Agent |
 | `coding-agent` | AgentSession, session tree, compaction, project resources, built-in tools |
+| `durable` | Single-writer leases, fencing tokens, and atomic DurableStore commits |
+| `storage-sqlite` | JVM SQLite backend for DurableStore, receipts, and leases |
+| `storage-postgres` | JVM PostgreSQL backend for DurableStore, leases, memos, and documents |
 | `host` | Session ownership, execution location, authorization, receipts, plugin lifecycle |
+| `gateway` | Ktor session API, snapshot/delta watch, submit, steer, and follow-up |
+| `worker` | Remote execution plane. Authorization and receipts stay on the host |
 | `cli` | JVM executable `autodev3`, including prompt mode and `acp` |
 
 Local workspace, Bash, search, and session directories currently live in `host` JVM sources. Node file and process tools live in `coding-agent` JS sources.
@@ -125,8 +131,9 @@ Run these commands from `autodev4/`, using this directory's Wrapper. The reposit
 JVM tests and CLI install:
 
 ```sh
-./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest \
-  :host:jvmTest :cli:test :cli:installDist
+./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
+  :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
+  :cli:test :cli:installDist
 ```
 
 `:cli:test` currently has no test sources (`NO-SOURCE`). `:host:installCli` copies the same distribution to `host/build/install/autodev3`.
@@ -163,7 +170,7 @@ node autodev4/conformance/run.mjs --no-build
 
 These suites use fixtures or local fakes. Passing them does not mean a live model, a physical device, or a JetBrains client has been accepted.
 
-Existing GitHub workflows still target the older `mpp-*` project. The `autodev4/` build runs independently.
+The AutoDev 4 GitHub workflow runs this directory's Gradle tests, including the durable, gateway, and worker modules. Older `mpp-*` workflows remain separate.
 
 ## Acceptance
 

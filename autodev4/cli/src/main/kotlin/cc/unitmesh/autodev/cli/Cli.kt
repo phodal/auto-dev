@@ -37,6 +37,11 @@ internal class Arguments(args: List<String>, input: InputStream) {
     val home: Path get() = values["--state-dir"]?.let { Path.of(it) }
         ?: Path.of(System.getProperty("user.home"), ".autodev3", "sessions")
     val session: String by lazy { values["--session"] ?: Uuid.generateV7().toString() }
+    val storage get() = when (values["--store"] ?: "files") {
+        "files" -> cc.unitmesh.autodev.host.jvm.SessionStorage.FILES
+        "sqlite" -> cc.unitmesh.autodev.host.jvm.SessionStorage.SQLITE
+        else -> throw IllegalArgumentException(label("invalidOption"))
+    }
     val contextWindow: Int?
     val reserveTokens: Int?
     val keepRecentTokens: Int?
@@ -57,7 +62,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     break
                 }
                 "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command",
-                "--context-window", "--reserve-tokens", "--keep-recent-tokens" -> {
+                "--context-window", "--reserve-tokens", "--keep-recent-tokens", "--store" -> {
                     val value = args.getOrNull(index++)
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
@@ -74,6 +79,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
         if (commandMode) {
             require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
             require(!projectContext && "--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
+                "--store" !in values &&
                 "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values) {
                 label("offlineSession")
             }
