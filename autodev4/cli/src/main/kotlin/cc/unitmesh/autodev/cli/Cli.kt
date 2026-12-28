@@ -50,6 +50,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
         if ("--allow-write" in flags) add(Effect.WRITE)
         if ("--allow-shell" in flags) add(Effect.PROCESS)
     }
+    val codeMode get() = "--code-mode" in flags
 
     init {
         var index = if (acp) 1 else 0
@@ -67,7 +68,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
                 }
-                "--allow-write", "--allow-shell", "--json", "--no-resources", "--project-context", "--list-commands" ->
+                "--allow-write", "--allow-shell", "--json", "--no-resources", "--project-context", "--list-commands", "--code-mode" ->
                     require(flags.add(key)) { label("invalidOption") }
                 else -> throw IllegalArgumentException(label("invalidOption"))
             }

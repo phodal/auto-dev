@@ -13,6 +13,9 @@ import cc.unitmesh.autodev.coding.NavigationOptions
 import cc.unitmesh.autodev.coding.NavigationResult
 import cc.unitmesh.autodev.coding.BoundaryDecision
 import cc.unitmesh.autodev.coding.SessionHooks
+import cc.unitmesh.autodev.coding.nested.AgentNestedToolCallHost
+import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
+import cc.unitmesh.autodev.coding.usage.combineUsage
 import cc.unitmesh.autodev.coding.compaction.CompactionResult
 import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.compaction.Summarizer
@@ -90,6 +93,7 @@ class ExecutionHost(
     automaticCompaction: CompactionSettings? = null,
     private val durable: DurableRuntime? = null,
     private val executionEnv: ExecutionEnv? = null,
+    nestedCalls: NestedToolCallRunner? = null,
 ) {
     private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
         val attempt = Attempt(sessionId, Uuid.generateV7().toString())
@@ -132,6 +136,7 @@ class ExecutionHost(
     private val loader = PluginLoader(
         binding, pluginGrants, registrations.map { it.tool.name }.toSet(), virtualKey, pluginError
     )
+    private val registeredEffects = MutableStateFlow(registrations.associate { it.tool.name to it.effect })
     private val fixedTools = registrations.map { registration ->
         persistTool(
             registration,
@@ -198,16 +203,20 @@ class ExecutionHost(
             throw failure
         }
     }
+    internal val toolHooks: ToolHooks =
+        if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
+        else hooks.withPlugins { installed.value.interceptors }
+
     private val session: AgentSession = AgentSession(
         manager,
         LoopConfig(
             model, routedStream, thinkingLevel, options = options,
-            hooks = if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
-                else hooks.withPlugins { installed.value.interceptors },
+            hooks = toolHooks,
             prepareRequest = { context, _, _, signal ->
                 prepareVirtual(context, signal)
             },
-            finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null }
+            finishTurn = { _, signal -> if (signal.aborted) TurnAction.END else null },
+            prepareToolResult = { message -> attachNestedCalls(message) }
         ),
         tools = fixedTools,
         systemPrompt = systemPrompt,
@@ -220,6 +229,11 @@ class ExecutionHost(
         lookupModel = if (virtualKey == null) null else ::lookupApproved
     )
 
+    private val nested = nestedCalls ?: NestedToolCallRunner(AgentNestedToolCallHost(
+        context = { AgentContext(session.state.messages, session.state.tools) },
+        getTools = { session.state.tools }
+    ))
+
     init {
         if (pluginGrants.isNotEmpty()) session.subscribe { event, signal ->
             // Plugin observers wait on the attempt signal so stop can release a hung delivery.
@@ -228,6 +242,9 @@ class ExecutionHost(
             for (listener in installed.value.listeners.liveSnapshot()) signal.awaitObserver { listener(event) }
         }
     }
+
+    val nestedCalls: NestedToolCallRunner get() = nested
+    fun effectOf(name: String): Effect? = registeredEffects.value[name]
 
     /** Stage the complete graph in isolation. An active attempt keeps its original tools and subscriptions. */
     suspend fun reloadPlugins(plugins: List<HostPlugin>): PluginHandle =
@@ -279,7 +296,19 @@ class ExecutionHost(
                 },
             )
         })
+        registeredEffects.value = (registrations.associate { it.tool.name to it.effect } +
+            next.tools.associate { it.tool.name to it.effect })
         return installed.value.also { installed.value = next }
+    }
+
+    private fun attachNestedCalls(message: Message): Message {
+        if (message.role != "toolResult") return message
+        val id = message.fields.string("toolCallId") ?: return message
+        val record = nested.takeRecord(id) ?: return message
+        val fields = message.fields.toMutableMap()
+        record.calls?.let { fields["nestedCalls"] = it }
+        record.usage?.let { fields["usage"] = combineUsage(fields["usage"] as? JsonObject, it) }
+        return Message(JsonObject(fields))
     }
 
     val state: AgentState get() = session.state
@@ -749,6 +778,7 @@ class ExecutionHost(
                         }
                         active = null
                         observed.value = null
+                        nested.clear()
                         durable?.let { runtime ->
                             if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
                             else runtime.store.commit(runtime.lease) {

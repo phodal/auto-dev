@@ -41,6 +41,11 @@ jobs:
         run: |
           echo "sdk.dir=${ANDROID_SDK_ROOT:-$ANDROID_HOME}" > local.properties
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: autodev4/.node-version
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -53,4 +58,5 @@ jobs:
         run: |
           ./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
             :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
-            :cli:test :cli:installDist :host:compileKotlinJs :host:testAndroidHostTest
+            :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
+            :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest

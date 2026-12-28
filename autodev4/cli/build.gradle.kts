@@ -32,5 +32,19 @@ application {
     applicationName = "autodev3"
     mainClass.set("cc.unitmesh.autodev.cli.CliKt")
 }
-distributions.main { contents { from(rootProject.file("NOTICE.md")) } }
-tasks.named<JavaExec>("run") { standardInput = System.`in` }
+distributions.main {
+    contents {
+        from(rootProject.file("NOTICE.md"))
+        from(project(":codemode").layout.projectDirectory.dir("sidecar")) {
+            into("codemode")
+        }
+    }
+}
+tasks.named<JavaExec>("run") {
+    standardInput = System.`in`
+    dependsOn(":codemode:installCodemodeSidecar")
+    environment("AUTODEV3_CODEMODE_HOME", project(":codemode").layout.projectDirectory.dir("sidecar").asFile.absolutePath)
+}
+listOf("installDist", "distZip", "distTar").forEach { taskName ->
+    tasks.named(taskName) { dependsOn(":codemode:installCodemodeSidecar") }
+}

@@ -3,6 +3,7 @@ plugins { kotlin("multiplatform") }
 kotlin.sourceSets.commonMain.get().dependencies {
     api(project(":coding-agent"))
     api(project(":durable"))
+    api(project(":codemode"))
 }
 kotlin.sourceSets.jvmMain.get().dependencies {
     api(project(":storage-sqlite"))
@@ -14,4 +15,12 @@ tasks.register<Sync>("installCli") {
     dependsOn(":cli:installDist")
     from(project(":cli").layout.buildDirectory.dir("install/autodev3"))
     into(layout.buildDirectory.dir("install/autodev3"))
+}
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    dependsOn(":codemode:installCodemodeSidecar")
+    systemProperty(
+        "autodev3.codemode.home",
+        project(":codemode").layout.projectDirectory.dir("sidecar").asFile.absolutePath
+    )
 }

@@ -1,0 +1,12 @@
+{
+  "name": "autodev3-codemode-sidecar",
+  "version": "3.0.0",
+  "private": true,
+  "description": "QuickJS WASM sidecar for AutoDev 3 Code Mode. Guest scripts have no filesystem or network.",
+  "type": "module",
+  "main": "sidecar.mjs",
+  "license": "MPL-2.0",
+  "dependencies": {
+    "quickjs-wasi": "3.6.2"
+  }
+}

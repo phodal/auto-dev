@@ -13,4 +13,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "autodev3"
-include("schema", "ai", "agent", "coding-agent", "durable", "storage-sqlite", "storage-postgres", "host", "gateway", "worker", "cli")
+include("schema", "ai", "agent", "coding-agent", "codemode", "durable", "storage-sqlite", "storage-postgres", "host", "gateway", "worker", "cli")

@@ -19,7 +19,11 @@ val builtinContributions = mapOf(
     "bash" to ToolPromptContribution("Execute bash commands (ls, grep, find, etc.)"),
     "grep" to ToolPromptContribution("Search file contents for patterns (respects .gitignore)"),
     "find" to ToolPromptContribution("Find files by glob pattern (respects .gitignore)"),
-    "ls" to ToolPromptContribution("List directory contents")
+    "ls" to ToolPromptContribution("List directory contents"),
+    "codemode" to ToolPromptContribution(
+        "Run a sandboxed script that calls the tools this session currently allows",
+        listOf("Use codemode when several read-only lookups can be combined in one script.")
+    )
 )
 
 internal const val READ_DESCRIPTION = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). " +

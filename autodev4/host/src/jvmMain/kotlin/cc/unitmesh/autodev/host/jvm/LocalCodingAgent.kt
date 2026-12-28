@@ -7,12 +7,19 @@ import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
 import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.coding.SessionHooks
+import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
 import cc.unitmesh.autodev.coding.prompt.PromptContextFile
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
+import cc.unitmesh.autodev.codemode.CODEMODE_TOOL
+import cc.unitmesh.autodev.codemode.CodeModeBroker
+import cc.unitmesh.autodev.codemode.CodeModePolicy
+import cc.unitmesh.autodev.codemode.createCodemodeTool
+import cc.unitmesh.autodev.codemode.jvm.JvmCodeModeEngines
+import cc.unitmesh.autodev.codemode.jvm.QuickJsCodeModeEngine
 import cc.unitmesh.autodev.host.*
 import cc.unitmesh.autodev.host.plugins.HostModelTarget
 import cc.unitmesh.autodev.host.plugins.PluginGrant
@@ -95,7 +102,8 @@ class LocalCodingAgent private constructor(
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
-    val diagnostics: List<ResourceDiagnostic>
+    val diagnostics: List<ResourceDiagnostic>,
+    private val codeModeEngine: QuickJsCodeModeEngine? = null
 ) : AutoCloseable {
     val sessionId get() = runtime.binding.sessionId
 
@@ -114,9 +122,12 @@ class LocalCodingAgent private constructor(
     override fun close() {
         runtime.close()
         directory.close()
+        codeModeEngine?.close()
     }
 
     companion object {
+        internal var codeModeEngineFactory: () -> QuickJsCodeModeEngine = { QuickJsCodeModeEngine() }
+
         fun open(
             workspace: Path,
             sessionHome: Path,
@@ -141,6 +152,7 @@ class LocalCodingAgent private constructor(
             loadProjectContext: Boolean = false,
             storage: SessionStorage = SessionStorage.FILES,
             executionEnvFactory: ExecutionEnvFactory = LocalJvmExecutionEnvFactory,
+            codeMode: Boolean = false,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -178,13 +190,43 @@ class LocalCodingAgent private constructor(
                     }
                 }
             }
+            var engine: QuickJsCodeModeEngine? = null
             try {
-                val host = ExecutionHost(
-                    binding, directory.manager, model, stream, toolsFrom(executionEnv, effects), authorizer,
+                engine = if (codeMode) codeModeEngineFactory() else null
+                lateinit var host: ExecutionHost
+                val policy = CodeModePolicy(
+                    allowed = { name -> host.effectOf(name) == Effect.READ && name != CODEMODE_TOOL },
+                    denyReason = { name ->
+                        when {
+                            name == CODEMODE_TOOL -> "Code Mode cannot invoke codemode from a guest script"
+                            host.effectOf(name) == null -> "Tool $name not found"
+                            else -> "Code Mode Phase 1 rejects non-read tool $name"
+                        }
+                    }
+                )
+                val nested = if (!codeMode) null else NestedToolCallRunner(
+                    CodeModeBroker.nestedHost(
+                        { host.state.tools },
+                        { host.state.messages },
+                        policy,
+                        hooks = { host.toolHooks }
+                    )
+                )
+                val registrations = toolsFrom(executionEnv, effects).toMutableList()
+                if (codeMode) {
+                    val broker = CodeModeBroker(checkNotNull(nested), { host.state.tools }, policy)
+                    registrations += Registration(
+                        createCodemodeTool(broker, JvmCodeModeEngines(checkNotNull(engine))),
+                        Effect.READ,
+                        "1"
+                    )
+                }
+                host = ExecutionHost(
+                    binding, directory.manager, model, stream, registrations, authorizer,
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
                     compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
-                    sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
-                    durable = directory.durable, executionEnv = executionEnv,
+                    sessionHooks = sessionHooks, pluginGrants = pluginGrants, nestedCalls = nested,
+                    modelTargets = modelTargets, durable = directory.durable, executionEnv = executionEnv,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
@@ -203,10 +245,12 @@ class LocalCodingAgent private constructor(
                 )
                 return LocalCodingAgent(
                     host, directory, directory.durable, resources, skills.skills, prompts.templates,
-                    skills.diagnostics + prompts.diagnostics
+                    skills.diagnostics + prompts.diagnostics,
+                    engine
                 )
             } catch (e: Throwable) {
                 directory.close()
+                engine?.close()
                 throw e
             }
         }

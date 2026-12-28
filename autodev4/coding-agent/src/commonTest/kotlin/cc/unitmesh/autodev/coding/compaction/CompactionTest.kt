@@ -109,12 +109,15 @@ class CompactionTest {
         s.appendMessage(obj("""{"role":"assistant","content":[
             {"type":"toolCall","name":"read","arguments":{"path":"e"}}]}"""))
         s.appendMessage(obj("""{"role":"toolResult","nestedCalls":{"calls":[
-            {"name":"edit","arguments":{"path":"a"}},{"name":"write","arguments":{"path":"c"}},
-            {"name":"read","argumentsBytes":40000}]}}"""))
+            {"name":"edit","status":"ok","arguments":{"path":"a"}},
+            {"name":"write","status":"ok","arguments":{"path":"c"}},
+            {"name":"write","status":"error","arguments":{"path":"denied"}},
+            {"name":"read","status":"ok","argumentsBytes":40000}]}}"""))
         s.appendMessage(Message.user("next").fields)
         val p = assertNotNull(prepareCompaction(s.getBranch(), small))
         assertEquals("prior", p.previousSummary)
         assertEquals(CompactionDetails(listOf("b", "e"), listOf("a", "c", "d")), computeFileLists(p.fileOps))
+        assertFalse(computeFileLists(p.fileOps).modifiedFiles.contains("denied"))
         assertFalse(serializeConversation(p.messagesToSummarize).contains("prior"))
     }
 
