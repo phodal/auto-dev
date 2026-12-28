@@ -91,6 +91,7 @@ private fun JsonElement.matches(type: String): Boolean = when (type) {
 }
 
 private fun JsonElement.same(other: JsonElement): Boolean {
+    if (nonFiniteName() == "NaN") return false
     if (this === other) return true
     if (this is JsonArray && other is JsonArray) {
         return size == other.size && indices.all { this[it].same(other[it]) }
@@ -111,6 +112,23 @@ private fun JsonElement.same(other: JsonElement): Boolean {
     val right = other.number()
     if (left != null && right != null) return left == right
     return false
+}
+
+private fun JsonArray.matchesEnum(value: JsonElement): Boolean {
+    if (value.nonFiniteName() != "NaN") return any(value::same)
+    // Pi scans up to eight primitive entries with ===. Its Set path uses SameValueZero.
+    return (size > 8 || any { it !is JsonPrimitive }) && any { it.nonFiniteName() == "NaN" }
+}
+
+// JSON.stringify normalizes special numbers in diagnostics without changing the checked value.
+private fun JsonElement.diagnosticLiteral(): JsonElement = when (this) {
+    is JsonArray -> JsonArray(map { it.diagnosticLiteral() })
+    is JsonObject -> JsonObject(mapValues { it.value.diagnosticLiteral() })
+    is JsonPrimitive -> when {
+        nonFiniteName() != null -> JsonNull
+        !isString && content == "-0" -> JsonPrimitive(0)
+        else -> this
+    }
 }
 
 private fun JsonElement.schemaBoolean(): Boolean? =
@@ -648,15 +666,16 @@ internal class ToolSchema(
                 if (n > it) push("max$keyword", "expected at most ${it.toInt()} $unit")
             }
         }
-        rule["const"]?.let { if (!value.same(it)) push("const", "expected $it") }
         (rule["enum"] as? JsonArray)?.let { values ->
-            if (values.none(value::same)) {
+            if (!values.matchesEnum(value)) {
                 val limit = 20
-                val options = if (values.size <= limit) values.toString() else
-                    JsonArray(values.take(limit)).toString().dropLast(1) + ", ... and ${values.size - limit} more]"
+                val listed = JsonArray(values.take(limit)).diagnosticLiteral().toString()
+                val options = if (values.size <= limit) listed else
+                    listed.dropLast(1) + ", ... and ${values.size - limit} more]"
                 push("enum", "expected one of $options")
             }
         }
+        rule["const"]?.let { if (!value.same(it)) push("const", "expected ${it.diagnosticLiteral()}") }
         when (value) {
             is JsonObject -> if (value.isBytesValue()) {
                 // Pi checks a sole bytes type, but only the string form has byte diagnostics.
@@ -780,15 +799,20 @@ internal class ToolSchema(
                 rule["multipleOf"]?.let { divisor ->
                     if (!bigintMultipleOf(digits, divisor)) push("multipleOf", "expected a multiple of $divisor")
                 }
-            } ?: value.number()?.let { number ->
-                fun bound(key: String, op: String, accepts: (Double) -> Boolean) {
-                    rule[key]?.number()?.let { if (!accepts(it)) push(key, "expected $op ${rule[key]}") }
+            } ?: value.doubleOrNull?.let { number ->
+                var bounded = false
+                fun bound(key: String, op: String, fails: (Double) -> Boolean) {
+                    rule[key]?.number()?.let {
+                        bounded = true
+                        if (fails(it)) push(key, "expected $op ${rule[key]}")
+                    }
                 }
-                bound("minimum", ">=") { number >= it }
-                bound("maximum", "<=") { number <= it }
-                bound("exclusiveMinimum", ">") { number > it }
-                bound("exclusiveMaximum", "<") { number < it }
-                bound("multipleOf", "a multiple of") { isMultipleOf(number, it) }
+                bound("minimum", ">=") { number < it }
+                bound("maximum", "<=") { number > it }
+                bound("exclusiveMinimum", ">") { number <= it }
+                bound("exclusiveMaximum", "<") { number >= it }
+                bound("multipleOf", "a multiple of") { !number.isFinite() || !isMultipleOf(number, it) }
+                if (bounded && !number.isFinite() && out.isEmpty()) push("schema", "invalid")
             }
         }
         for (branch in (rule["allOf"] as? JsonArray).orEmpty()) out += check(branch)

@@ -24,8 +24,9 @@ private val BOUND_KEYS = setOf("minimum", "maximum", "exclusiveMinimum", "exclus
 fun jsCompileSchema(schema: dynamic, options: dynamic = undefined): JsCompiledValidator {
     val opts = if (options == null || options === undefined) null else options
     val draft = stringOption(opts, "draft") ?: "2020-12"
-    val document = schemaToJson(schema, draft = draft)
-    val remotes = schemaMap(opts, draft)
+    val literals = js("new WeakMap()")
+    val document = SchemaWalk(draft == "7", DEFAULT_BASE, "#", literals).convert(schema, "#", SchemaKind.SCHEMA)
+    val remotes = schemaMap(opts, draft, literals)
     val patterns = JsHeldPatterns()
     patterns.bind(document, draft == "7")
     for (remote in remotes.values) patterns.bind(remote, draft == "7")
@@ -37,7 +38,7 @@ fun jsCompileSchema(schema: dynamic, options: dynamic = undefined): JsCompiledVa
         unresolvedRefs = stringOption(opts, "unresolvedRefs") ?: "throw",
         matches = { pattern, input -> jsMatches(patterns, pattern, input) },
     )
-    return JsCompiledValidator(compiled, opts != null && opts.coerce == true, document)
+    return JsCompiledValidator(compiled, opts != null && opts.coerce == true, document, literals)
 }
 
 // Cache only primitive checks. A validator must never retain another caller's schema or callbacks.
@@ -67,8 +68,8 @@ private fun typeOnlyValue(value: dynamic): JsonElement = when {
     else -> emptyObjectValue
 }
 
-private fun checkFor(type: String?, compiled: CompiledSchema): (dynamic) -> Boolean {
-    if (type == null) return { compiled.check(valueToJson(it)) }
+private fun checkFor(type: String?, compiled: CompiledSchema, literals: dynamic): (dynamic) -> Boolean {
+    if (type == null) return { compiled.check(convertValue(it, js("new WeakMap()"), literals)) }
     return typeChecks.getOrPut(type) {
         val primitive = CompiledSchema(JsonObject(mapOf("type" to JsonPrimitive(type))))
         val check: (dynamic) -> Boolean = { primitive.check(typeOnlyValue(it)) }
@@ -81,13 +82,14 @@ class JsCompiledValidator internal constructor(
     private val compiled: CompiledSchema,
     private val coercing: Boolean,
     document: JsonElement,
+    private val literals: dynamic,
 ) {
     private val type = bareType(document)
-    val check: (dynamic) -> Boolean = checkFor(type, compiled)
+    val check: (dynamic) -> Boolean = checkFor(type, compiled, literals)
 
     fun errors(value: dynamic): dynamic {
         val out = js("[]")
-        val input = if (type != null) typeOnlyValue(value) else valueToJson(value)
+        val input = if (type != null) typeOnlyValue(value) else convertValue(value, js("new WeakMap()"), literals)
         for (item in compiled.errors(input)) {
             val error = js("({})")
             error.path = item.path
@@ -134,18 +136,15 @@ private fun stringOption(options: dynamic, name: String): String? {
     return if (value == null || value === undefined) null else value as? String
 }
 
-private fun schemaMap(options: dynamic, draft: String): Map<String, JsonElement> {
+private fun schemaMap(options: dynamic, draft: String, literals: dynamic): Map<String, JsonElement> {
     val source = options?.schemas
     if (source == null || source === undefined) return emptyMap()
     val out = linkedMapOf<String, JsonElement>()
     val keys = js("Object").keys(source)
     for (index in 0 until keys.length as Int) {
         val key = keys[index] as String
-        out[key] = schemaToJson(
-            source[key],
-            draft = draft,
-            base = documentOf(resolveUri(key, DEFAULT_BASE)),
-        )
+        val base = documentOf(resolveUri(key, DEFAULT_BASE))
+        out[key] = SchemaWalk(draft == "7", base, "#", literals).convert(source[key], "#", SchemaKind.SCHEMA)
     }
     return out
 }
@@ -205,6 +204,7 @@ private class SchemaWalk(
     val draft7: Boolean,
     var base: String,
     var resourcePointer: String,
+    private val literals: dynamic = null,
 ) {
     private val stack = mutableListOf<SchemaVisit>()
     private val seen = js("new WeakMap()")
@@ -223,6 +223,7 @@ private class SchemaWalk(
     }
 
     private fun convertContainer(value: dynamic, pointer: String, kind: SchemaKind): JsonElement {
+        if (kind == SchemaKind.DATA && literals?.has(value) == true) return literals.get(value).unsafeCast<JsonElement>()
         for (visit in stack) {
             if (visit.value === value) return autoRef(visit)
         }
@@ -239,7 +240,7 @@ private class SchemaWalk(
         stack.add(visit)
         if (node) seen.set(value, visit)
         try {
-            return if (array) {
+            val result = if (array) {
                 val itemKind = if (kind == SchemaKind.LIST || kind == SchemaKind.SCHEMA) SchemaKind.SCHEMA else SchemaKind.DATA
                 buildJsonArray {
                     val length = value.length as Int
@@ -268,6 +269,8 @@ private class SchemaWalk(
                     }
                 }
             }
+            if (kind == SchemaKind.DATA) literals?.set(value, result)
+            return result
         } finally {
             stack.removeAt(stack.lastIndex)
             base = savedBase
@@ -332,7 +335,7 @@ private fun childPointer(parent: String, key: String): String {
 
 fun valueToJson(value: dynamic): JsonElement = convertValue(value, js("new WeakMap()"))
 
-private fun convertValue(value: dynamic, seen: dynamic): JsonElement {
+private fun convertValue(value: dynamic, seen: dynamic, literals: dynamic = null): JsonElement {
     if (value === undefined) return JsonUnquotedLiteral("undefined")
     if (value === null) return JsonNull
     if (isBytes(value)) return bytesToJson(value)
@@ -343,11 +346,11 @@ private fun convertValue(value: dynamic, seen: dynamic): JsonElement {
         "bigint" -> JsonUnquotedLiteral(js("String")(value).unsafeCast<String>() + "n")
         "undefined" -> JsonUnquotedLiteral("undefined")
         "symbol", "function" -> JsonUnquotedLiteral(jsTypeOf(value))
-        else -> valueContainer(value, seen)
+        else -> valueContainer(value, seen, literals)
     }
 }
 
-private fun valueContainer(value: dynamic, seen: dynamic): JsonElement {
+private fun valueContainer(value: dynamic, seen: dynamic, literals: dynamic): JsonElement {
     // A pending visit is a cycle. A completed visit is a shared, acyclic value.
     if (seen.has(value) as Boolean) {
         val cached = seen.get(value)
@@ -360,7 +363,7 @@ private fun valueContainer(value: dynamic, seen: dynamic): JsonElement {
             val length = value.length as Int
             for (index in 0 until length) {
                 val own = js("Object").hasOwn(value, index.toString()) as Boolean
-                add(if (own) convertValue(value[index], seen) else JsonUnquotedLiteral("undefined"))
+                add(if (own) convertValue(value[index], seen, literals) else JsonUnquotedLiteral("undefined"))
             }
         }
     } else {
@@ -368,12 +371,16 @@ private fun valueContainer(value: dynamic, seen: dynamic): JsonElement {
             val keys = enumerableKeys(value)
             for (index in 0 until keys.length as Int) {
                 val key = keys[index] as String
-                put(key, convertValue(value[key], seen))
+                put(key, convertValue(value[key], seen, literals))
             }
         }
     }
-    seen.set(value, result)
-    return result
+    // Pi tests reference identity before descending into objects containing NaN.
+    // Reuse the literal only while its snapshot still matches the supplied data.
+    val original = literals?.get(value) as? JsonElement
+    val snapshot = if (original != null && original == result) original else result
+    seen.set(value, snapshot)
+    return snapshot
 }
 
 private fun bytesToJson(value: dynamic): JsonObject = buildJsonObject {
