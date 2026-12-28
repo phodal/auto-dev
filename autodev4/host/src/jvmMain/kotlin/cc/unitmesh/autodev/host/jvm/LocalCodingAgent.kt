@@ -53,9 +53,12 @@ private class LocalResources(root: Path) : ResourceSource {
 }
 
 /** This host registration is explicit. Enabling local process execution grants a trusted shell. */
-fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
-    val files = JvmFileOperations(root)
-    val search = JvmSearchOperations(root)
+fun localTools(root: Path, effects: Set<Effect>): List<Registration> =
+    toolsFrom(LocalJvmExecutionEnv(root), effects)
+
+fun toolsFrom(env: ExecutionEnv, effects: Set<Effect>): List<Registration> {
+    val files = env.files
+    val search = env.search
     return buildList {
         if (Effect.READ in effects) {
             add(Registration(createReadTool(files, JvmImagePixelCodec()), Effect.READ, "1"))
@@ -68,14 +71,27 @@ fun localTools(root: Path, effects: Set<Effect>): List<Registration> {
             add(Registration(createWriteTool(files), Effect.WRITE, "1"))
         }
         if (Effect.PROCESS in effects) {
-            add(Registration(createBashTool(JvmProcessOperations(root)), Effect.PROCESS, "1"))
+            val process = checkNotNull(env.process) { "Execution target ${env.target} has no process operations" }
+            add(Registration(createBashTool(process), Effect.PROCESS, "1"))
         }
     }
 }
 
+enum class SessionStorage { FILES, SQLITE }
+
+private class OpenedSession(
+    val manager: cc.unitmesh.autodev.coding.session.SessionManager,
+    val receipts: ReceiptStore,
+    val durable: DurableRuntime? = null,
+    private val closeSession: () -> Unit,
+) : AutoCloseable {
+    override fun close() = closeSession()
+}
+
 class LocalCodingAgent private constructor(
     val runtime: ExecutionHost,
-    private val directory: SessionDirectory,
+    private val directory: OpenedSession,
+    private val durableRuntime: DurableRuntime? = null,
     private val resources: ResourceLoader,
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
@@ -123,6 +139,8 @@ class LocalCodingAgent private constructor(
             thinkingLevel: String = "off",
             automaticCompaction: CompactionSettings? = null,
             loadProjectContext: Boolean = false,
+            storage: SessionStorage = SessionStorage.FILES,
+            executionEnvFactory: ExecutionEnvFactory = LocalJvmExecutionEnvFactory,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
@@ -130,18 +148,43 @@ class LocalCodingAgent private constructor(
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
+            val executionEnv = kotlinx.coroutines.runBlocking { executionEnvFactory.create(binding) }
             val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
             val readResources = loadProjectResources && Effect.READ in effects
             val skills = resources.loadSkills(includeDefaults = readResources)
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
-            val directory = SessionDirectory.open(sessionHome, binding, createIfMissing)
+            val directory = when (storage) {
+                SessionStorage.FILES -> {
+                    require(!java.nio.file.Files.isRegularFile(sessionHome.resolve("autodev.sqlite")) ||
+                        kotlinx.coroutines.runBlocking {
+                            cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore.open(sessionHome.resolve("autodev.sqlite")).use {
+                                it.load(binding.sessionId) == null
+                            }
+                        }) { "Session already exists in the SQLite backend" }
+                    SessionDirectory.open(sessionHome, binding, createIfMissing).let { opened ->
+                        OpenedSession(opened.manager, opened.receipts, closeSession = opened::close)
+                    }
+                }
+                SessionStorage.SQLITE -> openSqliteSession(sessionHome, binding, createIfMissing).let { (store, opened) ->
+                    OpenedSession(
+                        opened.manager, opened.receipts, DurableRuntime(opened.store, opened.lease),
+                    ) {
+                        try {
+                            opened.close()
+                        } finally {
+                            store.close()
+                        }
+                    }
+                }
+            }
             try {
                 val host = ExecutionHost(
-                    binding, directory.manager, model, stream, localTools(root, effects), authorizer,
+                    binding, directory.manager, model, stream, toolsFrom(executionEnv, effects), authorizer,
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
                     compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, modelTargets = modelTargets,
+                    durable = directory.durable, executionEnv = executionEnv,
                     systemSections = { state ->
                         buildSystemPromptSections(BuildSystemPromptOptions(
                             cwd = binding.workspace,
@@ -159,7 +202,8 @@ class LocalCodingAgent private constructor(
                     }
                 )
                 return LocalCodingAgent(
-                    host, directory, resources, skills.skills, prompts.templates, skills.diagnostics + prompts.diagnostics
+                    host, directory, directory.durable, resources, skills.skills, prompts.templates,
+                    skills.diagnostics + prompts.diagnostics
                 )
             } catch (e: Throwable) {
                 directory.close()

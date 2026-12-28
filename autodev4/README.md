@@ -47,6 +47,7 @@ export AUTODEV3_API_KEY=...   # required for mistral-conversations, pi-messages,
 | `--workspace PATH` | Project directory. Defaults to the current directory |
 | `--state-dir PATH` | Session journals and receipts. Defaults to `~/.autodev3/sessions` |
 | `--session ID` | Create or reopen a named session |
+| `--store files` or `--store sqlite` | Session storage. Defaults to `files` (`SessionDirectory`). `sqlite` uses the atomic SQLite backend |
 | `--allow-write` | Enable `edit` and `write` inside the workspace |
 | `--allow-shell` | Enable local Bash with the current user's OS permissions |
 | `--env-file PATH` | Read model settings and credentials only from the named file |
@@ -176,7 +177,12 @@ For each run the host fixes the principal, session, execution target, and tool v
 | `ai` | Model descriptors, transcripts, streaming, HTTP transports |
 | `agent` | Stateless loop, tool batches, hooks, and the stateful Agent |
 | `coding-agent` | AgentSession, session tree, compaction, project resources, built-in tools |
-| `host` | Session ownership, authorization, receipts, plugin lifecycle |
+| `durable` | Single-writer leases, fencing tokens, and atomic DurableStore commits |
+| `storage-sqlite` | JVM SQLite backend for DurableStore, receipts, and leases |
+| `storage-postgres` | JVM PostgreSQL backend for DurableStore, leases, memos, and documents |
+| `host` | Session ownership, execution location, authorization, receipts, plugin lifecycle |
+| `gateway` | Ktor session API, snapshot/delta watch, submit, steer, and follow-up |
+| `worker` | Remote execution plane. Authorization and receipts stay on the host |
 | `cli` | JVM executable `autodev3`, including prompt mode, offline `--command`, and `acp` |
 
 ## Platforms
@@ -205,8 +211,16 @@ Run these from `autodev4/` with this directory's Wrapper.
 | Android SDK | Platform 37 for Android targets and the full build |
 
 ```sh
-./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest \
-  :host:jvmTest :cli:test :cli:installDist
+./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
+  :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
+  :cli:test :cli:installDist
+```
+
+`:host:installCli` copies the same distribution to `host/build/install/autodev3`.
+
+JS development libraries:
+
+```sh
 ./gradlew jsNodeDevelopmentLibraryDistribution
 ```
 
@@ -219,6 +233,8 @@ node --test --test-timeout=60000 conformance/*.test.mjs
 ```
 
 These suites use fixtures or local fakes. Passing them does not mean a live paid model, a physical device, or a JetBrains client has been accepted.
+
+The AutoDev 4 GitHub workflow also tests the durable, gateway, and worker modules. Older `mpp-*` workflows remain separate.
 
 ## Acceptance
 

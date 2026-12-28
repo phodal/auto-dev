@@ -191,13 +191,19 @@ class JvmProjectTrustStoreTest {
     @Test
     fun concurrentWritesKeepEveryDecisionAndValidJson() = fixture { tempDir, agentDir, _ ->
         val store = JvmProjectTrustStore(agentDir)
+        val failures = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
         val workers = (0 until 16).map { index ->
             thread {
-                val dir = Files.createDirectories(tempDir.resolve("p$index"))
-                store.set(dir, index % 2 == 0)
+                try {
+                    val dir = Files.createDirectories(tempDir.resolve("p$index"))
+                    store.set(dir, index % 2 == 0)
+                } catch (failure: Throwable) {
+                    failures += failure
+                }
             }
         }
         workers.forEach { it.join() }
+        failures.firstOrNull()?.let { throw it }
         val saved = decodeProjectTrustStore(Files.readString(agentDir.resolve("trust.json")))
         assertEquals(16, saved.size)
         for (index in 0 until 16) {

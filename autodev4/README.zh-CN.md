@@ -58,7 +58,8 @@ CLI 和 ACP 只会读取显式指定的配置文件。传入 `--env-file` 时，
 - 默认只向模型开放 `read`、`ls`、`find`、`grep`。普通 CLI 加 `--allow-write` 会在此次进程中开放 `edit` 和 `write`。重开同一会话时重新计算授权。
 - `--allow-shell` 允许 Bash 以本机当前用户身份运行。命令可访问工作区外的文件和网络，也能直接写入。只对受信任务启用。本地文件工具的路径校验无法限制外部进程。
 - ACP 由 `"$AUTODEV3_BIN" acp --workspace "$repo"` 启动。写入和进程须同时满足启动开关与客户端逐次批准。工作区在启动时绑定，不接受客户端转交的 MCP 服务。标准输出只发送协议帧。
-- `--session` 省略时新建会话，编号写入标准错误。会话目录默认在 `~/.autodev3/sessions`，用 `--state-dir` 可指定工作区外的目录。日志、工具结果和回执可能包含源码，需保护这些文件。互斥锁阻止同一会话被多个进程同时改写。执行中断留下未知结果时，先核对外部变更。
+- `--session` 省略时新建会话，编号写入标准错误。会话目录默认在 `~/.autodev3/sessions`，用 `--state-dir` 可指定工作区外的目录。`--store files` 为默认文件后端，`--store sqlite` 使用原子 SQLite 存储。日志、工具结果和回执可能包含源码，需保护这些文件。互斥锁或租约阻止同一会话被多个进程同时改写。执行中断留下未知结果时，先核对外部变更。
+- `:durable`、`:storage-sqlite`、`:storage-postgres`、`:gateway` 和 `:worker` 提供可恢复会话、Postgres 后端、多端 snapshot/delta 订阅和远端执行面。本地 CLI 默认行为保持不变。
 - 项目可放置 `.autodev3/skills/<name>/SKILL.md` 和 `.autodev3/prompts/*.md`。用 `/skill:<name>` 或 `/<模板名>` 显式调用。对陌生项目可加 `--no-resources`。
 - `--json` 输出完整 JSONL 事件，可能包含文件内容。单个 `-` 从标准输入读取提示。ACP 支持取消和关闭会话，取消后迟到的审批对下一次运行无效。
 - `--project-context` 允许把根目录的 AGENTS / CLAUDE 指令与项目系统提示交给模型，不能与 `--no-resources` 同用。默认不发送这些文件。
