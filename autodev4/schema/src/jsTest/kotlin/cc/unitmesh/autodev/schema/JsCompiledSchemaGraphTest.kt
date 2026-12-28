@@ -27,6 +27,17 @@ class JsCompiledSchemaGraphTest {
     }
 
     @Test
+    fun bareTypeChecksDoNotExpandSharedGraphs() {
+        var shared = js("({ leaf: 'value' })")
+        repeat(24) {
+            shared = js("({ left: shared, right: shared })")
+        }
+        val validator = jsCompileSchema(js("({ type: 'object' })"))
+
+        if (!validator.check(shared)) error("Expected an object")
+    }
+
+    @Test
     fun coerceGraftsSharedSubgraphsOnce() {
         var shared = js("({ leaf: 'unchanged' })")
         repeat(18) {
