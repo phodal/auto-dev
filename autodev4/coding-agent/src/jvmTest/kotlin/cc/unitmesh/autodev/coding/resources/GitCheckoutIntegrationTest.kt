@@ -43,7 +43,9 @@ class GitCheckoutIntegrationTest {
     }
 
     private fun git(root: Path, vararg args: String): String {
-        val process = ProcessBuilder(listOf("git", "-C", root.toString()) + args).start()
+        val process = ProcessBuilder(
+            listOf("git", "-C", root.toString(), "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false") + args,
+        ).start()
         val output = process.inputStream.readBytes().decodeToString()
         val error = process.errorStream.readBytes().decodeToString()
         check(process.waitFor() == 0) { "git ${args.joinToString(" ")} failed: $error" }
