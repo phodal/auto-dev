@@ -12,7 +12,7 @@ local.properties
 **/bin/**
 *.class
 *.jar
-!autodev4/gradle/wrapper/gradle-wrapper.jar
+!/gradle/wrapper/gradle-wrapper.jar
 *.klib
 
 # Node outputs and package manager caches
@@ -43,3 +43,9 @@ __pycache__/
 .venv/
 coverage/
 .playwright-mcp/
+
+# Kotlin/JS compares these locks even in a fully offline build.
+!/kotlin-js-store/package-lock.json
+!/kotlin-js-store/wasm/package-lock.json
+!/codemode/sidecar/package-lock.json
+/codemode/sidecar/node_modules/

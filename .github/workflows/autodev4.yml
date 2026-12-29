@@ -1,20 +1,8 @@
 name: AutoDev 4
 on:
   pull_request:
-    paths:
-      - 'autodev4/**'
-      - 'gradlew'
-      - 'gradlew.bat'
-      - 'docs/test-scripts/autodev4-agent-check.sh'
-      - '.github/workflows/autodev4.yml'
   push:
     branches: [ autodev4 ]
-    paths:
-      - 'autodev4/**'
-      - 'gradlew'
-      - 'gradlew.bat'
-      - 'docs/test-scripts/autodev4-agent-check.sh'
-      - '.github/workflows/autodev4.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -24,9 +12,6 @@ jobs:
   test:
     name: Test AutoDev 4
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: autodev4
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,7 +35,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version-file: autodev4/.node-version
+          node-version-file: .node-version
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4

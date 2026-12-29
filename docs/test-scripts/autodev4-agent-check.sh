@@ -7,7 +7,7 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/autodev4-check.XXXXXXXX")
 echo "临时构建目录为 $out" >&2
 
 # Include new sources as well as edited tracked files. Never traverse links or copy a workspace wholesale.
-git ls-files -z -co --exclude-standard -- autodev4 | python3 -c '
+git ls-files -z -co --exclude-standard | python3 -c '
 import os, shutil, sys
 from pathlib import Path
 
@@ -17,15 +17,14 @@ fixed = {
     "settings.gradle.kts", "gradlew", "gradlew.bat", "gradle/libs.versions.toml",
     "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
     "cli/src/main/resources/autodev3-cli.properties",
-    "conformance/package.json", "conformance/npm-shrinkwrap.json",
+    "conformance/check-durable-baseline.py", "conformance/package.json", "conformance/npm-shrinkwrap.json",
     "kotlin-js-store/package-lock.json", "kotlin-js-store/wasm/package-lock.json",
     "codemode/sidecar/package.json", "codemode/sidecar/package-lock.json", "codemode/sidecar/sidecar.mjs",
 }
 modules = {"ai", "agent", "coding-agent", "schema", "host", "cli", "codemode", "durable",
            "storage-sqlite", "storage-postgres", "gateway", "worker"}
 
-def allowed(file):
-    name = file.relative_to("autodev4")
+def allowed(name):
     if str(name) in fixed:
         return True
     if any(p.startswith(".") or p in ("node_modules", "build") for p in name.parts):
@@ -53,12 +52,12 @@ for entry in set(sys.stdin.buffer.read().split(b"\0")) - {b""}:
     shutil.copy2(file, dest)
 ' "$out"
 
-test -x "$out/autodev4/gradlew"
+test -x "$out/gradlew"
 if [ "${1:-}" = "--snapshot-only" ]; then
   printf '%s\n' "$out"
   exit 0
 fi
-cd "$out/autodev4"
+cd "$out"
 if [ "$#" -eq 0 ]; then
   set -- :host:jvmTest :cli:test
 fi

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "autodev4/cli/build/install/autodev3/bin/autodev3"
+CLI = ROOT / "cli/build/install/autodev3/bin/autodev3"
 
 
 def main():
