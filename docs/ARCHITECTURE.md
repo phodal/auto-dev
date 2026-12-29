@@ -44,6 +44,8 @@ flowchart TD
 
 `coding-agent` 的 `FileOperations`、`ProcessOperations`、`SearchOperations` 是端口。JVM 由 `host` 的 `JvmWorkspace` 等实现，Node 由 `coding-agent` 的 JS 源集实现。未注册进程端口时不发布 bash。
 
+Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫秒无输出时释放被后台后代持有的管道。输出回调仍在等待时，主进程关闭不会将工具操作标记为成功。取消、超时或输出回调异常仍会在 POSIX 系统上终止原进程组。正常完成时保留显式启动的后台进程。已脱离原进程组的后代及 Windows 后代进程树不受此保证覆盖。
+
 ## 模块与不变量
 
 | 模块 | 承担的责任 | 不变量 |

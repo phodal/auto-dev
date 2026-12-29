@@ -48,6 +48,7 @@ internal suspend fun runLocalChild(
     val closed = CompletableDeferred<Int?>()
     context.checkActive()
     val child = host.spawn(executable, args, settings)
+    var completed = false
     var settled = false
     var exited = false
     var exitStatus: Int? = null
@@ -138,19 +139,23 @@ internal suspend fun runLocalChild(
         }
         dropStdio(child)
         val code = closed.await()
+        context.checkActive()
         // close may never fire if a descendant still holds the original pipe write ends.
         try { child.unref() } catch (_: dynamic) {}
+        // Keep this assignment adjacent to return, with no intervening suspension.
+        completed = true
         return@coroutineScope code
     } finally {
         idleJob?.cancel()
-        if (!closed.isCompleted) {
-            // A shell may already have exited while descendants still own its pipes.
+        if (!completed) {
+            // Child close does not complete an operation while its output consumer is suspended.
+            // On cancellation or consumer failure, descendants must still be terminated.
             val pid = child.pid as? Int
             try {
                 if (group && pid != null) host.process.kill(-pid, "SIGKILL")
                 else if (pid != null) child.kill("SIGKILL")
             } catch (_: dynamic) {
-                child.kill("SIGKILL")
+                try { child.kill("SIGKILL") } catch (_: dynamic) {}
             }
             dropStdio(child)
             withContext(NonCancellable) { closed.await() }

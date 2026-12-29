@@ -184,14 +184,25 @@ test("large output is drained with bounded head and tail while updates suspend",
 test("timeout and abort stop shell descendants, including during a pending update", posix, async t => {
   const cwd = await workspace(t);
   const tool = tools.createBashTool(cwd, { trustedShell: true });
-  const command = "(sleep 0.5; touch survived) & printf ready; wait";
-  await assert.rejects(tool.execute("timeout", { command, timeout: 0.1 }), /timed out/);
+  for (const name of ["timeout", "abort"]) {
+    t.after(async () => {
+      try {
+        const pid = Number(await fs.readFile(join(cwd, name + ".pid"), "utf8"));
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      } catch {}
+    });
+  }
+  // Allow the side effect only after rejection, independent of timer delays under load.
+  const command = name => "(while [ ! -e release ]; do sleep 0.01; done; touch survived) & " +
+    `echo $! > ${name}.pid; printf ready; wait`;
+  await assert.rejects(tool.execute("timeout", { command: command("timeout"), timeout: 0.1 }), /timed out/);
   const controller = new AbortController();
-  await assert.rejects(tool.execute("abort", { command }, controller.signal, () => {
+  await assert.rejects(tool.execute("abort", { command: command("abort") }, controller.signal, () => {
     controller.abort();
     return new Promise(() => {});
   }), /Operation aborted/);
-  await delay(650);
+  await fs.writeFile(join(cwd, "release"), "go");
+  await delay(100);
   await assert.rejects(fs.stat(join(cwd, "survived")), { code: "ENOENT" });
   const result = await tool.execute("next", { command: "printf done" });
   assert.equal(result.structuredContent.output, "done");
