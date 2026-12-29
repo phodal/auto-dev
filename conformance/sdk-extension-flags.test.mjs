@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   JsExtensionLoader, jsCreateExtensionRuntime, jsLoadExtensionFromFactory,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof JsExtensionLoader !== "function" || typeof jsLoadExtensionFromFactory !== "function") {
   throw new Error("Compiled Kotlin extension loader is required");

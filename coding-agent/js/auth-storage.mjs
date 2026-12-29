@@ -1,4 +1,4 @@
-import { JsAuthStorage, JsMemoryAuthBackend } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsAuthStorage, JsMemoryAuthBackend } from "../../js-sdk/runtime/coding-agent.mjs";
 
 // The default store never opens a file, inherits environment variables or runs commands.
 export class AuthStorage extends JsAuthStorage {

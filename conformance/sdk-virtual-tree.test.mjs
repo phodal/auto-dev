@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   JsAgentSession, JsModelRuntime,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 import { ModelRuntime } from "../coding-agent/js/model-runtime.mjs";
 import { createAgentSession } from "../coding-agent/js/trusted-local.mjs";
 import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { JsModelRuntime } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsModelRuntime } from "../js-sdk/runtime/coding-agent.mjs";
 import { ModelRuntime } from "../coding-agent/js/model-runtime.mjs";
 import { findInitialModel } from "../coding-agent/js/model-resolver.mjs";
 

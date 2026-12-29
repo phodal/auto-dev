@@ -1,4 +1,4 @@
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 export const COMPACTION_SUMMARY_PREFIX = sdk.jsCompactionSummaryPrefix.get();
 export const COMPACTION_SUMMARY_SUFFIX = sdk.jsCompactionSummarySuffix.get();

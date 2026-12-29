@@ -70,7 +70,8 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 
 ```mermaid
 flowchart TD
-  CLI[cli] --> Host[host]
+  SDK[js-sdk · JS 发行包] --> Host[host]
+  CLI[cli] --> Host
   Gateway[gateway] --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
@@ -85,6 +86,8 @@ flowchart TD
   Agent --> AI[ai]
   Agent --> Schema[schema]
 ```
+
+`js-sdk` 只负责 JavaScript 发行。它从 `host` 的依赖图一次链接 Kotlin/JS，所有手写入口共享同一份标准库、协程和模型状态。Node 和浏览器共用会话工厂，只有 Node 入口安装文件会话宿主。构建与使用方式见 [JavaScript SDK](JS-SDK.md)。
 
 底层模块不反向依赖 Host、CLI 或传输协议。`worker` 的测试另外依赖 SQLite。`host:installCli` 是发行物复制任务，兼容早期安装路径，不参与运行时依赖。
 

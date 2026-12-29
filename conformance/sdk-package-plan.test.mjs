@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import { resolvePath } from "../coding-agent/js/paths.mjs";
 
 if (typeof kotlin.JsDefaultPackageManager !== "function") {

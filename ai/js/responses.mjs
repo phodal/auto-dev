@@ -2,7 +2,7 @@ import { fetchClient } from "./http.mjs";
 import {
   JsResponsesEventDecoder, jsResponsesPrompt, jsResponsesStream, jsResponsesTools, jsResponsesToolSupport,
   jsResponsesGrammar, jsResponsesGrammarInput, jsResponsesToolInput, jsResponsesStrictSchema, jsResponsesStrict,
-} from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+} from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 
 export {

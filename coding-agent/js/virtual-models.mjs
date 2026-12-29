@@ -1,4 +1,4 @@
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 function required(name) {
   const value = sdk[name];

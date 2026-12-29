@@ -1,4 +1,4 @@
-import { JsUuidV7 } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { JsUuidV7 } from "../../js-sdk/runtime/ai.mjs";
 
 const generator = new JsUuidV7();
 

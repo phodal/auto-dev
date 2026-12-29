@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createAgentSession } from "../coding-agent/js/index.mjs";
-import { JsAgentSession } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsAgentSession } from "../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof JsAgentSession !== "function") {
   throw new Error("Compiled Kotlin AgentSession is required");

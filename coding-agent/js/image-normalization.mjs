@@ -1,8 +1,8 @@
-import { JsImageProcessor, jsFormatDimensionNote } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsImageProcessor, jsFormatDimensionNote } from "../../js-sdk/runtime/coding-agent.mjs";
 
 export { jsFormatDimensionNote as formatDimensionNote };
 export { jsDetectSupportedImageMimeType as detectSupportedImageMimeType }
-  from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+  from "../../js-sdk/runtime/coding-agent.mjs";
 
 export function createImageProcessor({ photon } = {}) {
   const kernel = new JsImageProcessor(photon);

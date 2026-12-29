@@ -3,4 +3,4 @@ export {
   jsIsValidThinkingLevel as isValidThinkingLevel,
   jsNormalizeSessionName as normalizeSessionName,
   jsBuildInitialMessage as buildInitialMessage,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../../js-sdk/runtime/coding-agent.mjs";

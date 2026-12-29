@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import * as buffer from "node:buffer";
 import { StringDecoder } from "node:string_decoder";
 import { constants as osConstants } from "node:os";
-import { jsExecCommand } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { jsExecCommand } from "../../js-sdk/runtime/coding-agent.mjs";
 
 // Each capability captures a single host. No registration changes another session's executor.
 export function createExecCommand(host) {

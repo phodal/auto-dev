@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { ExtensionRunner, createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 import {
   JsModelRuntime, jsSessionInMemory,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 
 const workspace = fileURLToPath(new URL("../build/", import.meta.url));
 

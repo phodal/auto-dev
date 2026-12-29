@@ -11,7 +11,7 @@ import {
   createBashTool as portableBash, createLocalBashOperations as portableOperations,
 } from "../coding-agent/js/process.mjs";
 import { createBashTool as trustedBash, createLocalBashOperations } from "../coding-agent/js/trusted-local.mjs";
-import { jsCreateLocalBashOperations } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { jsCreateLocalBashOperations } from "../js-sdk/runtime/coding-agent.mjs";
 
 const workspaceRoot = fileURLToPath(new URL("../build/child-pipes/", import.meta.url));
 const posix = { skip: process.platform === "win32", timeout: 8000 };

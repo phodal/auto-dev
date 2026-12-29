@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { compile as piCompile } from "../build/pi-reference/packages/schema/src/index.ts";
-import { jsCompileSchema } from "../schema/build/dist/js/developmentLibrary/autodev3-schema.mjs";
+import { jsCompileSchema } from "../js-sdk/runtime/schema.mjs";
 import { compile as kotlinCompile } from "../schema/js/validator.mjs";
 
 function compare(schema, value) {

@@ -1,1 +1,1 @@
-export { jsToJsonEvent as toJsonEvent } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+export { jsToJsonEvent as toJsonEvent } from "../../js-sdk/runtime/coding-agent.mjs";

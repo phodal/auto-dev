@@ -1,4 +1,4 @@
-import * as kotlin from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../../js-sdk/runtime/coding-agent.mjs";
 
 const KotlinRuntimeCredentials = kotlin.JsRuntimeCredentials;
 if (typeof KotlinRuntimeCredentials !== "function") {

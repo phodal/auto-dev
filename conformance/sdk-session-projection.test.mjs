@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JsAgentSession } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsAgentSession } from "../js-sdk/runtime/coding-agent.mjs";
 import { createAgentSession } from "../coding-agent/js/index.mjs";
 import { SessionManager } from "../coding-agent/js/session.mjs";
 import { SettingsManager } from "../coding-agent/js/settings.mjs";

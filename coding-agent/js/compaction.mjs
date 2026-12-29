@@ -1,4 +1,4 @@
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 export const DEFAULT_COMPACTION_SETTINGS = sdk.jsDefaultCompactionSettings.get();
 export const SUMMARIZATION_SYSTEM_PROMPT = sdk.jsSummarizationSystemPrompt.get();

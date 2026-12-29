@@ -2,12 +2,12 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { JsPaths } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsPaths } from "../../js-sdk/runtime/coding-agent.mjs";
 
 export {
   jsIsLocalPath as isLocalPath,
   jsNormalizeWindowsShellPath as normalizeWindowsShellPath,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../../js-sdk/runtime/coding-agent.mjs";
 
 export const nodePaths = new JsPaths({
   path,

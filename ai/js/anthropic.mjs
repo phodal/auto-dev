@@ -1,4 +1,4 @@
-import { jsAnthropicStream, jsSafeRetryDiagnostic } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsAnthropicStream, jsSafeRetryDiagnostic } from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 import { request } from "./http.mjs";
 

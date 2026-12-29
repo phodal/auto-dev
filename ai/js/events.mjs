@@ -1,4 +1,4 @@
-import { JsEventStream } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { JsEventStream } from "../../js-sdk/runtime/ai.mjs";
 export class EventStream extends JsEventStream {
   [Symbol.asyncIterator]() { return this; }
 }

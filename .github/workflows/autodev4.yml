@@ -78,9 +78,10 @@ jobs:
       - name: Verify architecture boundaries
         run: node --test conformance/architecture.test.mjs conformance/order-checks.test.mjs
 
-      - name: Build and verify local Node process lifecycle
+      - name: Build and verify the JavaScript SDK and local Node process lifecycle
         run: |
-          ./gradlew :coding-agent:jsNodeDevelopmentLibraryDistribution
+          ./gradlew :js-sdk:assembleSdk
+          node --test conformance/sdk-distribution.mjs
           node --test conformance/process.test.mjs conformance/sdk-child-pipes.test.mjs
 
       - name: Install ACP test client

@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   JsDefaultResourceLoader, jsCreateAgentSessionServices,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 import { createExecCommand, execCommand } from "../coding-agent/js/exec.mjs";
 import { createAgentSessionServices } from "../coding-agent/js/runtime.mjs";
 import { DefaultResourceLoader } from "../coding-agent/js/trusted-resources.mjs";

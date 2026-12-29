@@ -1,0 +1,35 @@
+{
+  "name": "@unit-mesh/autodev-sdk",
+  "version": "4.0.0-SNAPSHOT",
+  "type": "module",
+  "engines": { "node": ">=26.15.1" },
+  "exports": {
+    ".": {
+      "browser": { "types": "./coding-agent/js/browser.d.mts", "default": "./coding-agent/js/browser.mjs" },
+      "node": { "types": "./coding-agent/js/node.d.mts", "default": "./coding-agent/js/node.mjs" },
+      "types": "./coding-agent/js/core.d.mts",
+      "default": "./coding-agent/js/core.mjs"
+    },
+    "./agent": { "types": "./agent/js/index.d.mts", "default": "./agent/js/index.mjs" },
+    "./schema": { "types": "./schema/js/index.d.mts", "default": "./schema/js/index.mjs" },
+    "./core": { "types": "./coding-agent/js/core.d.mts", "default": "./coding-agent/js/core.mjs" },
+    "./node": { "types": "./coding-agent/js/node.d.mts", "default": "./coding-agent/js/node.mjs" },
+    "./browser": { "types": "./coding-agent/js/browser.d.mts", "default": "./coding-agent/js/browser.mjs" },
+    "./host": {
+      "browser": { "types": "./host/js/browser.d.mts", "default": "./host/js/browser.mjs" },
+      "node": { "types": "./host/js/index.d.mts", "default": "./host/js/index.mjs" },
+      "types": "./host/js/browser.d.mts",
+      "default": "./host/js/browser.mjs"
+    },
+    "./extensions": {
+      "browser": { "types": "./coding-agent/js/extensions-browser.d.mts", "default": "./coding-agent/js/extensions-browser.mjs" },
+      "node": { "types": "./coding-agent/js/extensions.d.mts", "default": "./coding-agent/js/extensions.mjs" },
+      "types": "./coding-agent/js/extensions-browser.d.mts",
+      "default": "./coding-agent/js/extensions-browser.mjs"
+    },
+    "./runtime": { "types": "./coding-agent/js/runtime.d.mts", "default": "./coding-agent/js/runtime.mjs" },
+    "./model-runtime": { "types": "./coding-agent/js/model-runtime.d.mts", "default": "./coding-agent/js/model-runtime.mjs" },
+    "./trusted-local": { "types": "./coding-agent/js/trusted-local.d.mts", "default": "./coding-agent/js/trusted-local.mjs" },
+    "./package.json": "./package.json"
+  }
+}

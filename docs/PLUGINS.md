@@ -4,7 +4,7 @@ KMP `ExecutionHost` 在进程内加载受信插件。`PluginGrant` 在创建时�
 
 只加载你信任的插件。类加载隔离和模块边界只限制发现范围。JS 模块在 Node 中以当前用户权限运行，Java 扩展拥有当前进程权限。CLI 帮助也会提醒这一点。
 
-以下命令均从仓库根目录执行。CLI 发行物在 `cli/build/install/autodev3`，命令名仍是 `autodev3`。模型配置仍用 `AUTODEV3_MODEL`、`AUTODEV3_BASE_URL`、`AUTODEV3_API`、`AUTODEV3_API_KEY`。JS 宿主入口是 [`host/js/index.mjs`](../host/js/index.mjs)。SDK 显式加载器是 [`coding-agent/js/extensions.mjs`](../coding-agent/js/extensions.mjs)。Pi 风格发现入口是 [`coding-agent/js/trusted-extensions.mjs`](../coding-agent/js/trusted-extensions.mjs)。
+以下命令均从仓库根目录执行。CLI 发行物在 `cli/build/install/autodev3`，命令名仍是 `autodev3`。模型配置仍用 `AUTODEV3_MODEL`、`AUTODEV3_BASE_URL`、`AUTODEV3_API`、`AUTODEV3_API_KEY`。浏览器通过 [JS SDK](JS-SDK.md) 的 `browser` 条件使用宿主提供的导入器。Node 宿主入口是 [`host/js/index.mjs`](../host/js/index.mjs)。SDK 显式加载器是 [`coding-agent/js/extensions.mjs`](../coding-agent/js/extensions.mjs)。Pi 风格发现入口是 [`coding-agent/js/trusted-extensions.mjs`](../coding-agent/js/trusted-extensions.mjs)。
 
 ## 入口
 

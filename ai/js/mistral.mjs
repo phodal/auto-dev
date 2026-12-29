@@ -1,4 +1,4 @@
-import { jsMistralStream } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsMistralStream } from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 import { fetchClient } from "./http.mjs";
 

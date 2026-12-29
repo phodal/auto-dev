@@ -1,16 +1,16 @@
 import { constants, copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, parse, resolve } from "node:path";
 import {
-  JsAgentSessionRuntime, JsModelRuntime, jsApplyProviderRegistrations, jsInitializeSelection,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
-import { createAgentSession, SessionManager } from "./index.mjs";
-import { findInitialModel } from "./model-resolver.mjs";
-import { getBranchSelection } from "./virtual-models.mjs";
+  JsAgentSessionRuntime,
+} from "../../js-sdk/runtime/coding-agent.mjs";
+import { createAgentSession } from "./node.mjs";
+import { SessionManager } from "./session.mjs";
+export { sessionModelOptions } from "./session-model-options.mjs";
 import { pathsEqual, resolvePath } from "./paths.mjs";
 export {
   JsCacheWarmer as CacheWarmer, jsFormatCacheWarmingStatus as formatCacheWarmingStatus,
   jsFormatCacheWarmingUsage as formatCacheWarmingUsage,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../../js-sdk/runtime/coding-agent.mjs";
 
 export class SessionImportFileNotFoundError extends Error {
   constructor(filePath) {
@@ -84,7 +84,7 @@ export async function createAgentSessionRuntime(factory, options) {
 
 // Thin host adapter. Kotlin owns injection, diagnostics, cwd binding and cleanup.
 export async function createAgentSessionServices(options = {}) {
-  const compiled = await import("../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
+  const compiled = await import("../../js-sdk/runtime/coding-agent.mjs");
   if (typeof compiled.jsCreateAgentSessionServices !== "function") {
     throw new Error("Compiled Kotlin jsCreateAgentSessionServices is required");
   }
@@ -110,37 +110,6 @@ export async function createAgentSessionServices(options = {}) {
     loadPromptTemplates: request => resources.loadPromptTemplates({ ...request, homeDir: request.agentDir }),
     createResourceLoader: loaderOptions => extensions.createExtensionResourceLoader(loaderOptions),
   });
-}
-
-export async function sessionModelOptions(options, manager) {
-  if (options.agent) return options;
-  const { modelRuntime, settingsManager: settings } = options;
-  const pending = !options.model && options.resourceLoader?.getExtensions?.()?.runtime;
-  const localModels = !modelRuntime && (pending?.pendingProviderRegistrations?.length ||
-    pending?.pendingNativeProviderRegistrations?.length || pending?.pendingVirtualModelRegistrations?.length)
-    ? new JsModelRuntime({ streamFn: options.streamFn }) : undefined;
-  const runtime = modelRuntime ?? localModels;
-  if (!options.model && !runtime) return options;
-  if (pending && typeof jsApplyProviderRegistrations !== "function") {
-    throw new Error("Compiled Kotlin jsApplyProviderRegistrations is required");
-  }
-  const registrationErrors = pending ? jsApplyProviderRegistrations(runtime, pending) : [];
-  let { model, modelFallbackMessage } = options;
-  if (!model && runtime) {
-    const history = manager.buildSessionContext();
-    const isContinuing = history.messages.length > 0;
-    const selected = await findInitialModel({
-      modelRuntime: runtime, scopedModels: [], isContinuing,
-      sessionModel: isContinuing ? getBranchSelection(manager.getBranch(), (p, id) => runtime.getModel(p, id)) : undefined,
-      defaultProvider: settings?.getDefaultProvider?.(), defaultModelId: settings?.getDefaultModel?.(),
-    });
-    model = selected.model;
-    modelFallbackMessage = selected.fallbackMessage;
-  }
-  const thinkingLevel = jsInitializeSelection(manager, model, options.thinkingLevel,
-    model && settings?.getModelThinkingLevel?.(model.provider, model.id), settings?.getDefaultThinkingLevel?.());
-  return { ...options, model, thinkingLevel, modelFallbackMessage, localModels, registrationErrors,
-    customStream: options.streamFn != null, streamFn: options.streamFn ?? modelRuntime?.streamSimple?.bind(modelRuntime) };
 }
 
 export async function createAgentSessionFromServices({ services, ...options }) {

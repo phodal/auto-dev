@@ -1,4 +1,4 @@
-import * as kotlin from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof kotlin.JsExtensionLoader !== "function" || typeof kotlin.JsExtensionDiscovery !== "function") {
   throw new Error("Compiled Kotlin coding-agent SDK is required");

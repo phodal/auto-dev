@@ -1,8 +1,8 @@
 import { stream as raw, streamSimple as simple } from "./responses.mjs";
-import { jsCodexCompressedBody } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsCodexCompressedBody } from "../../js-sdk/runtime/ai.mjs";
 export {
   closeOpenAICodexWebSocketSessions, getOpenAICodexWebSocketDebugStats, resetOpenAICodexWebSocketDebugStats,
-} from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+} from "../../js-sdk/runtime/ai.mjs";
 
 // The host provides credentials for each request. Neither the host environment nor a login store is consulted.
 function checkModel(model) {

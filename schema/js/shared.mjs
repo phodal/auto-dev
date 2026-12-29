@@ -1,1 +1,1 @@
-export { jsSharedRegexCount as sharedRegexCount } from "../build/dist/js/developmentLibrary/autodev3-schema.mjs";
+export { jsSharedRegexCount as sharedRegexCount } from "../../js-sdk/runtime/schema.mjs";

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JsSessionResourceLoader } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsSessionResourceLoader } from "../js-sdk/runtime/coding-agent.mjs";
 import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 import { resolvePath } from "../coding-agent/js/paths.mjs";
 import { loadPromptTemplates, loadSkills } from "../coding-agent/js/resources.mjs";

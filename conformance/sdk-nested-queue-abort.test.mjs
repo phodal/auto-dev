@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { JsNestedToolCallRunner } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsNestedToolCallRunner } from "../js-sdk/runtime/coding-agent.mjs";
 import { loader, open, streamOf, text, tool } from "./session-tool-fixture.mjs";
 
 async function within(promise, ms, label) {

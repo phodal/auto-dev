@@ -7,4 +7,4 @@ export {
   jsClampMaxTokensToContext as clampMaxTokensToContext,
   jsResolveSamplingParams as resolveSamplingParams,
   jsBuildBaseOptions as buildBaseOptions,
-} from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+} from "../../js-sdk/runtime/ai.mjs";
