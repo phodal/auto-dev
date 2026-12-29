@@ -19,7 +19,11 @@ CONTRACTS = {
             "aParkedUnsafeTaskSurvivesRecoveryAndWakesAtItsDeadline",
             "allAndAnyJoinsWakeInsideTheChildsCompletionCommit",
         ],
-        "durable.MemoryDurableStoreTest": ["expiredLeaseCanBeTakenOverAndTheOldWriterIsFenced"],
+        "durable.MemoryDurableStoreTest": [
+            "expiredLeaseCanBeTakenOverAndTheOldWriterIsFenced",
+            "journalSeqsStayContiguousPerRowAcrossSelectionOnlyCommit",
+            "submissionInsideCommitSeesOwnWritesAndRollsBackOnFailure",
+        ],
     },
     "storage-sqlite": {"storage.sqlite.SqliteDurableStoreTest": [
         "receiptUnknownAndConflictSurviveRestart", "expiredLeaseAllowsHandoff",
@@ -30,10 +34,27 @@ CONTRACTS = {
     "host": {
         "host.jvm.SqliteSessionTest": ["killedProcessReplaysReadAndDoesNotRepeatWriteOrProcess"],
         "host.jvm.SessionDirectoryTest": ["unstartedClaimCanBeReleasedAndUnknownIntentsSurviveRestart"],
-        "host.DurableRecoveryTest": ["requestIdReturnsTheOriginalSubmissionWithoutASecondRun"],
+        "host.DurableRecoveryTest": [
+            "requestIdReturnsTheOriginalSubmissionWithoutASecondRun",
+            "completedRequestRetainsItsAttemptAndAnswerAfterNextTurn",
+            "aCancelledOwnerCannotBeRevivedByTheHostFinallyBlock",
+            "retryOfStoppedPromptRetainsItsAbortedResultAndUnsentInput",
+            "retryOfAnUnknownWriteOutcomeIsRefusedWithoutADurableEffect",
+            "unknownWriteCannotBeRetriedWithAFreshCallId",
+            "staleSubmissionReadCannotReplaceAnAlreadyCommittedAnswer",
+            "legacyPendingWithJournaledWorkCannotInventANewAttempt",
+            "concurrentPromptsWithDifferentRequestIdsOnTheSameHostOnlyAcceptOneSubmission",
+            "legacyCompletedSubmissionWithoutResultFieldsIsRejectedOnRetry",
+            "repeatedPromptAfterCancellationReturnsTheSameCancelledResultWithoutReRunningTheModel",
+        ],
+        "host.jvm.SqliteEffectCrashTest": [
+            "crashBeforeEffectKeepsClaimUnknown", "crashAfterEffectDoesNotRepeatTheWrite",
+            "lostResponseReplaysCommittedSubmissionAcrossProcesses",
+        ],
     },
     "gateway": {"gateway.GatewayTest": [
         "submitIsIdempotentForTheSameRequestId", "lateJoinWatchSendsSnapshotThenDeltaAndReconnectsFromAfterSeq",
+        "reconnectRepairsSelectionEvenWithoutANewJournalEntry", "lastEventIdRepairsSelectionAndReplaysOnlyUnseenEntries",
     ]},
     "worker": {"worker.WorkerProcessTest": [
         "duplicateLiveInvocationIsRejectedAndCannotHideTheFirstCancellationTarget",

@@ -1,9 +1,11 @@
 package cc.unitmesh.autodev.storage.postgres
 
+import cc.unitmesh.autodev.durable.DocumentRef
 import cc.unitmesh.autodev.durable.DurableBinding
 import cc.unitmesh.autodev.durable.DurableReceipt
 import cc.unitmesh.autodev.durable.MemoKey
 import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
 import cc.unitmesh.autodev.durable.TaskStatus
@@ -16,9 +18,13 @@ import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+private const val LEASE_T0: Long = 1_700_000_000_000
+private const val LEASE_MILLIS: Long = 30_000
 
 class PostgresContractTest {
     @Test fun schemaDeclaresLeaseJournalReceiptMemoAndTaskTables() {
@@ -28,55 +34,121 @@ class PostgresContractTest {
         }
         assertTrue(ddl.contains("fencing_token"))
         assertTrue(ddl.contains("lease_owner"))
-        assertTrue(PostgresDurableStore::class.java.interfaces.any { it.simpleName == "DurableStore" } ||
-            DurableStoreName)
+        assertTrue(
+            cc.unitmesh.autodev.durable.DurableStore::class.java.isAssignableFrom(PostgresDurableStore::class.java)
+        )
     }
 
     @Test fun livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured() = runTest {
         val url = System.getenv("AUTODEV_POSTGRES_URL").orEmpty()
         assumeTrue("Set AUTODEV_POSTGRES_URL to run the live PostgreSQL contract", url.isNotBlank())
-        PostgresDurableStore.open(url).use { store ->
-            val sessionId = "pg-sess-${System.nanoTime()}"
-            val binding = DurableBinding("owner", sessionId, "local", "/workspace")
-            val header = buildJsonObject {
-                put("type", "session")
-                put("id", sessionId)
-                put("version", 3)
-                put("cwd", "/workspace")
-            }
-            val first = store.acquire(sessionId, "writer-a", 30_000)
-            store.bind(first, binding, header)
-            store.commit(first) {
-                appendEntry(buildJsonObject {
-                    put("type", "custom")
-                    put("id", "root")
-                    put("parentId", JsonNull)
-                    put("customType", "note")
-                })
+        val sessionId = "pg-sess-${System.nanoTime()}"
+        val binding = DurableBinding("owner", sessionId, "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", sessionId)
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val noteEntry = buildJsonObject {
+            put("type", "custom")
+            put("id", "root")
+            put("parentId", JsonNull)
+            put("customType", "note")
+        }
+        val intent = buildJsonObject { put("tool", "edit") }
+        val memoValue = buildJsonObject { put("allow", true) }
+        val submission = buildJsonObject {
+            put("requestId", "req-1")
+            put("attemptId", "attempt-1")
+            put("text", "hello")
+        }
+        val document = buildJsonObject { put("body", "spec") }
+        val documentRef = DocumentRef("spec", sessionId, "doc-1")
+        val taskId = "tool-c1"
+        var now = LEASE_T0
+
+        PostgresDurableStore.open(url) { now }.use { writerA ->
+            val first = writerA.acquire(sessionId, "writer-a", LEASE_MILLIS)
+            writerA.bind(first, binding, header)
+            writerA.commit(first) {
+                appendEntry(noteEntry)
                 select("root")
-                putUnknownReceipt(DurableReceipt("durable", "c1", "sig", buildJsonObject { put("tool", "edit") }))
+                putUnknownReceipt(DurableReceipt("durable", "c1", "sig", intent))
                 putTask(
                     TaskRecord(
-                        "tool-c1", sessionId, TaskKind.TOOL_CALL, replay = ReplayPolicy.AT_MOST_ONCE,
-                        checkpoint = buildJsonObject { put("call", "c1") }, status = TaskStatus.RUNNING,
+                        taskId, sessionId, TaskKind.TOOL_CALL, replay = ReplayPolicy.AT_MOST_ONCE,
+                        checkpoint = buildJsonObject { put("call", "c1") }, status = TaskStatus.REQUESTED,
                     )
                 )
-                putMemo(MemoKey("tool-c1", "approve"), buildJsonObject { put("allow", true) })
-                recordSubmission("req-1", buildJsonObject { put("text", "hello") })
+                putMemo(MemoKey(taskId, "approve"), memoValue)
+                putDocument(documentRef, document)
+                recordSubmission("req-1", submission)
             }
-            assertEquals("root", store.load(sessionId)!!.leafId)
-            assertNull(store.lookupReceipt(sessionId, "durable", "c1")!!.result)
-            assertNotNull(store.getMemo(sessionId, MemoKey("tool-c1", "approve")))
-            assertEquals("hello", store.findSubmission(sessionId, "req-1")!!["text"]!!.let { (it as JsonPrimitive).content })
-            first.release()
-            val second = store.acquire(sessionId, "writer-b", 30_000)
-            assertFailsWith<IllegalStateException> {
-                store.commit(first) { select("root") }
+            val runnerA = StoreTaskRunner(writerA) { now }
+            assertEquals(taskId, runnerA.claim(first, taskId)?.id)
+
+            PostgresDurableStore.open(url) { now }.use { writerB ->
+                assertFailsWith<IllegalStateException> {
+                    writerB.acquire(sessionId, "writer-b", LEASE_MILLIS)
+                }
+                now = LEASE_T0 + LEASE_MILLIS + 1
+                val second = writerB.acquire(sessionId, "writer-b", LEASE_MILLIS)
+                assertTrue(second.token.value > first.token.value)
+
+                val dataBefore = assertNotNull(writerB.load(sessionId))
+                val cursorBefore = writerB.cursor(sessionId)
+                val staleMemo = MemoKey(taskId, "stale")
+                assertFailsWith<IllegalStateException> {
+                    writerA.commit(first) {
+                        appendEntry(
+                            buildJsonObject {
+                                put("type", "custom")
+                                put("id", "late")
+                                put("parentId", "root")
+                                put("customType", "stale-write")
+                            }
+                        )
+                        putMemo(staleMemo, buildJsonObject { put("rejected", true) })
+                    }
+                }
+                assertEquals(dataBefore, writerB.load(sessionId))
+                assertEquals(cursorBefore, writerB.cursor(sessionId))
+                assertNull(writerB.getMemo(sessionId, staleMemo))
+                assertFalse(first.renew())
+
+                val runnerB = StoreTaskRunner(writerB) { now }
+                runnerB.resumeUnfinished(second)
+                assertEquals(TaskStatus.INTERRUPTED, writerB.lookupTask(sessionId, taskId)?.status)
+                val receipt = assertNotNull(writerB.lookupReceipt(sessionId, "durable", "c1"))
+                assertEquals("sig", receipt.signature)
+                assertNull(receipt.result)
+                assertTrue(writerB.unfinishedTasks(sessionId).isEmpty())
+
+                assertNull(runnerB.claim(second, taskId))
+                assertEquals(submission, writerB.findSubmission(sessionId, "req-1"))
+                writerB.commit(second) { recordSubmission("req-1", submission) }
+                assertEquals(1, writerB.readEntries(sessionId).size)
+                second.release()
             }
-            second.release()
+        }
+
+        PostgresDurableStore.open(url) { now }.use { reopened ->
+            val snapshot = assertNotNull(reopened.load(sessionId))
+            assertEquals(binding, snapshot.binding)
+            assertEquals(header, snapshot.header)
+            assertEquals("root", snapshot.leafId)
+            assertEquals(listOf(noteEntry), snapshot.entries)
+            val reopenedTask = assertNotNull(reopened.lookupTask(sessionId, taskId))
+            assertEquals(TaskStatus.INTERRUPTED, reopenedTask.status)
+            assertEquals(ReplayPolicy.AT_MOST_ONCE, reopenedTask.replay)
+            assertEquals("c1", (reopenedTask.checkpoint["call"] as JsonPrimitive).content)
+            val receipt = assertNotNull(reopened.lookupReceipt(sessionId, "durable", "c1"))
+            assertEquals(intent, receipt.intent)
+            assertNull(receipt.result)
+            assertEquals(memoValue, reopened.getMemo(sessionId, MemoKey(taskId, "approve")))
+            assertEquals(document, reopened.readDocument(sessionId, documentRef))
+            assertEquals(submission, reopened.findSubmission(sessionId, "req-1"))
         }
     }
 }
-
-private val DurableStoreName =
-    cc.unitmesh.autodev.durable.DurableStore::class.java.isAssignableFrom(PostgresDurableStore::class.java)

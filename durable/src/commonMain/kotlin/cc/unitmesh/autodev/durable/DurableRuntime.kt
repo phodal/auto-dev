@@ -95,8 +95,8 @@ interface DurableTaskCoordinator : DurableTaskRunner, HookMemoStore, DocumentSto
     suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false)
 }
 
-data class ConversationSnapshot(val seq: Long, val view: JsonObject)
-data class ViewDelta(val seq: Long, val ops: List<JsonObject>)
+data class ConversationSnapshot(val seq: Long, val view: JsonObject, val revision: Long = seq)
+data class ViewDelta(val seq: Long, val ops: List<JsonObject>, val revision: Long = seq)
 
 fun replayPolicyFor(effectName: String): ReplayPolicy =
     if (effectName == "READ") ReplayPolicy.SAFE else ReplayPolicy.AT_MOST_ONCE

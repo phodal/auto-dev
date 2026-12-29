@@ -74,12 +74,6 @@ data class RunResult(
     val pendingSteering: List<Message> = emptyList(), val pendingFollowUps: List<Message> = emptyList()
 )
 
-private sealed interface PromptAcceptance {
-    data object Fresh : PromptAcceptance
-    data class Completed(val requestId: String) : PromptAcceptance
-    data class Pending(val requestId: String, val stored: JsonObject) : PromptAcceptance
-}
-
 /** A host session has a fixed principal, target, model adapter, and set of registered capabilities. */
 class ExecutionHost(
     val binding: ExecutionBinding,
@@ -104,8 +98,15 @@ class ExecutionHost(
     private val executionEnv: ExecutionEnv? = null,
     nestedCalls: NestedToolCallRunner? = null,
 ) {
-    private class Active(sessionId: String, val acceptsMessages: Boolean = true) {
-        val attempt = Attempt(sessionId, Uuid.generateV7().toString())
+    private class Active(
+        sessionId: String,
+        val acceptsMessages: Boolean = true,
+        val submission: DurableSubmission? = null,
+        attemptId: String? = null,
+    ) {
+        val attempt = Attempt(sessionId, attemptId ?: Uuid.generateV7().toString())
+        var returned: List<Message>? = null
+        fun result(aborted: Boolean = signal.aborted) = RunResult(attempt, returned.orEmpty(), aborted, steering, followUps)
         val signal = AbortSignal()
         val done = CompletableDeferred<Unit>()
         var steering = emptyList<Message>()
@@ -365,77 +366,73 @@ class ExecutionHost(
     }
 
     suspend fun prompt(text: String, requestId: String? = null): RunResult {
+        if (durable == null) return freshPrompt(text)
+        return withSubmissionSlot {
+            if (requestId == null) freshPrompt(text) else submit(durable, text, requestId)
+        }
+    }
+
+    private suspend fun freshPrompt(text: String): RunResult {
         awaitBackgroundCompactionIfNeeded(estimateTokens(Message.user(text).fields))
-        val accepted = submissions.withLock {
-            if (requestId != null && durable != null) {
-                durable.store.findSubmission(binding.sessionId, requestId)?.let { stored ->
-                    when (stored.string("status")) {
-                        "completed" -> return@withLock PromptAcceptance.Completed(requestId)
-                        "pending" -> return@withLock PromptAcceptance.Pending(requestId, stored)
-                    }
+        return execute(Active(binding.sessionId), text)
+    }
+
+    private suspend fun withSubmissionSlot(block: suspend () -> RunResult): RunResult {
+        if (!submissions.tryLock()) throw SubmissionConflict("A prompt is already active")
+        try {
+            return block()
+        } finally {
+            submissions.unlock()
+        }
+    }
+
+    private suspend fun submit(runtime: DurableRuntime, text: String, requestId: String): RunResult {
+        if (requestId.isBlank()) throw SubmissionConflict("Empty request id")
+        val stored = runtime.store.findSubmission(binding.sessionId, requestId)
+        if (stored != null) {
+            if (stored.string("requestId") != requestId || stored.string("text") != text) {
+                throw SubmissionConflict("Request id already bound to different input")
+            }
+            when (stored.string("status")) {
+                "completed" -> return stored.submissionResult(binding.sessionId)
+                "cancelled" -> return stored.submissionResult(binding.sessionId).also {
+                    if (!it.aborted) throw SubmissionConflict("Original submission result is not cancelled")
                 }
+                "pending" -> Unit
+                else -> throw SubmissionConflict("Interrupted submission requires reconciliation")
             }
-            rejectIfBusy()
-            if (requestId != null && durable != null) {
-                durable.store.commit(durable.lease) {
-                    recordSubmission(requestId, pendingSubmission(requestId, text))
-                }
-            }
-            PromptAcceptance.Fresh
         }
-        return when (accepted) {
-            is PromptAcceptance.Completed ->
-                RunResult(Attempt(binding.sessionId, accepted.requestId), sessionHistory(), aborted = false)
-            is PromptAcceptance.Pending -> finishPendingSubmission(accepted.requestId, accepted.stored)
-            PromptAcceptance.Fresh -> completeSubmission(text, requestId)
+        awaitBackgroundCompactionIfNeeded(estimateTokens(Message.user(text).fields))
+        val leaf = if (stored == null) session.manager.leafId else stored.string("leafId")
+        val submission = DurableSubmission(requestId, text, leaf, stored)
+        val previous = if (stored == null) emptyList() else submittedMessages(submission)
+        val attemptId = stored?.string("attemptId")
+        // A legacy pending marker at the unchanged leaf predates dispatch. Never invent an id for journaled work.
+        if (stored != null && attemptId.isNullOrBlank() && (previous.isNotEmpty() || session.manager.leafId != leaf ||
+                runtime.store.unfinishedTasks(binding.sessionId).isNotEmpty() || runtime.store.listReceipts(binding.sessionId).isNotEmpty())) {
+            throw SubmissionConflict("Cannot identify the original attempt. Reconcile the session journal.")
+        }
+        val run = Active(binding.sessionId, submission = submission, attemptId = attemptId?.takeIf { it.isNotBlank() })
+        if (stored == null) return execute(run, text)
+        val task = runtime.store.lookupTask(binding.sessionId, run.attempt.id)
+        if (task?.status?.terminal == true) throw SubmissionConflict("Original submission result unavailable")
+        return when {
+            previous.isEmpty() -> execute(run, text, recover = true)
+            selectedTailNeedsResume() -> execute(run, null, recover = true, previous = previous)
+            else -> execute(run, null, recover = true, previous = previous, settled = true)
         }
     }
 
-    private suspend fun finishPendingSubmission(requestId: String, stored: JsonObject): RunResult {
-        val text = stored.string("text") ?: error("Pending submission is missing its text")
-        val acceptedLeaf = stored.string("leafId")
-        val result = when {
-            !submissionReachedJournal(text, acceptedLeaf) -> {
-                rejectIfBusy()
-                execute(Active(binding.sessionId), text)
-            }
-            selectedTailNeedsResume() -> resume()
-            else -> RunResult(Attempt(binding.sessionId, requestId), sessionHistory(), aborted = false)
+    // Only the accepted branch can prove which input and results are already durable.
+    private fun submittedMessages(submission: DurableSubmission): List<Message> {
+        val branch = session.manager.getBranch()
+        val start = if (submission.leaf == null) 0 else branch.indexOfFirst { it.string("id") == submission.leaf } + 1
+        if (submission.leaf != null && start == 0) throw SubmissionConflict("Submitted branch is no longer selected")
+        val messages = branch.drop(start).mapNotNull { (it["message"] as? JsonObject)?.let(::Message) }
+        if (messages.isNotEmpty() && messages.filter { it.role == "user" }.singleOrNull()?.text != submission.text) {
+            throw SubmissionConflict("Cannot identify the original submission in this branch")
         }
-        durable?.store?.commit(durable.lease) {
-            recordSubmission(requestId, buildJsonObject {
-                put("requestId", requestId)
-                put("text", text)
-                put("status", "completed")
-            })
-        }
-        return result
-    }
-
-    private suspend fun completeSubmission(text: String, requestId: String?): RunResult {
-        val result = execute(Active(binding.sessionId), text)
-        if (requestId != null && durable != null) {
-            durable.store.commit(durable.lease) {
-                recordSubmission(requestId, buildJsonObject {
-                    put("requestId", requestId)
-                    put("text", text)
-                    put("status", "completed")
-                })
-            }
-        }
-        return result
-    }
-
-    private fun pendingSubmission(requestId: String, text: String) = buildJsonObject {
-        put("requestId", requestId)
-        put("text", text)
-        put("status", "pending")
-        session.manager.leafId?.let { put("leafId", it) }
-    }
-
-    private suspend fun rejectIfBusy() = control.withLock {
-        check(!closed && !closeScheduled) { "Session is closed" }
-        check(active == null && replacement == null) { "A prompt is already active" }
+        return messages
     }
 
     private fun selectedTailNeedsResume(): Boolean {
@@ -449,19 +446,16 @@ class ExecutionHost(
         return last.stopReason != StopReason.STOP
     }
 
-    private fun submissionReachedJournal(text: String, acceptedLeaf: String?): Boolean {
-        val branch = session.manager.getBranch()
-        val start = if (acceptedLeaf == null) 0 else branch.indexOfFirst { it.string("id") == acceptedLeaf } + 1
-        if (acceptedLeaf != null && start == 0) return false
-        return branch.drop(start.coerceAtLeast(0)).any { entry ->
-            val message = entry["message"] as? JsonObject ?: return@any false
-            message.string("role") == "user" && Message(message).text == text
+    suspend fun resume(): RunResult = withSubmissionSlot {
+        val pending = durable?.store?.readDocument(binding.sessionId, activeSubmission(binding.sessionId))
+        if (pending == null) {
+            awaitBackgroundCompactionIfNeeded()
+            execute(Active(binding.sessionId), null, recover = true)
+        } else {
+            val text = pending.string("text") ?: throw SubmissionConflict("Missing pending input")
+            val id = pending.string("requestId") ?: throw SubmissionConflict("Missing pending request id")
+            submit(checkNotNull(durable), text, id)
         }
-    }
-
-    suspend fun resume(): RunResult {
-        awaitBackgroundCompactionIfNeeded()
-        return execute(Active(binding.sessionId), null, recover = true)
     }
 
     /** Wait for a deferred background compaction. Tests use this before closing the host. */
@@ -471,6 +465,16 @@ class ExecutionHost(
     }
 
     private fun sessionHistory() = session.manager.buildSessionContext().messages.map(::Message)
+
+    // Intent arguments have already passed preparation, validation and host hooks.
+    private suspend fun refuseUnknownOutcome(tool: String, args: JsonObject) {
+        val runtime = durable ?: return
+        if (runtime.store.listReceipts(binding.sessionId).any {
+                it.result == null && it.intent.string("tool") == tool && it.intent["arguments"] == args
+            }) {
+            throw ToolExecutionRefused("Operation outcome unknown. Reconcile the previous $tool invocation before retrying.")
+        }
+    }
 
     private suspend fun recoverInterruptedTurn(signal: AbortSignal) {
         val runtime = durable ?: return
@@ -568,6 +572,10 @@ class ExecutionHost(
         val runtime = durable ?: return tool
         return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
             val owner = currentCoroutineContext()[DurableToolOwner]?.taskId ?: observed.value?.id
+            // A write whose earlier invocation has an unknown outcome must not run again under a new id.
+            if (registration.effect != Effect.READ) {
+                refuseUnknownOutcome(registration.tool.name, args)
+            }
             runtime.runner.enqueue(
                 runtime.lease,
                 TaskRecord(
@@ -718,13 +726,19 @@ class ExecutionHost(
         }
     }
 
-    private suspend fun execute(run: Active, text: String?, recover: Boolean = false): RunResult {
-        val messages = own(run, recover) {
-            if (recover) recoverInterruptedTurn(it.signal)
-            if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
+    private suspend fun execute(
+        run: Active, text: String?, recover: Boolean = false, previous: List<Message> = emptyList(), settled: Boolean = false,
+    ): RunResult {
+        own(run, recover) {
+            if (recover && !settled && text == null) recoverInterruptedTurn(it.signal)
+            run.returned = when {
+                settled -> previous
+                text == null -> previous + session.resume(it.signal)
+                else -> session.prompt(text, it.signal)
+            }
         }
         launchDeferredBackgroundCompaction()
-        return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
+        return run.result()
     }
 
     private suspend fun <T> own(run: Active, recover: Boolean = false, block: suspend (Active) -> T): T {
@@ -736,9 +750,23 @@ class ExecutionHost(
             observed.value = run.attempt
         }
         var completion = TaskStatus.COMPLETED
+        var started = false
         try {
             if (recover) durable?.runner?.resumeUnfinished(durable.lease)
             durable?.store?.commit(durable.lease) {
+                val ref = activeSubmission(binding.sessionId)
+                val pending = document(ref)
+                if (pending != null && (pending != run.submission?.observed || pending.string("attemptId") != run.attempt.id)) {
+                    throw SubmissionConflict("Resume the pending submission before starting another prompt")
+                }
+                val current = task(run.attempt.id)
+                check(current == null || (recover && current.status == TaskStatus.REQUESTED)) { "Attempt is already settled" }
+                run.submission?.let {
+                    if (submission(it.id) != it.observed) throw SubmissionConflict("Submission changed during acceptance")
+                    val accepted = it.record(run.attempt, "pending")
+                    recordSubmission(it.id, accepted)
+                    putDocument(ref, accepted)
+                }
                 putTask(
                     TaskRecord(
                         id = run.attempt.id,
@@ -750,6 +778,7 @@ class ExecutionHost(
                     )
                 )
             }
+            started = true
             return block(run)
         } catch (failure: Throwable) {
             completion = TaskStatus.INTERRUPTED
@@ -767,20 +796,31 @@ class ExecutionHost(
                         active = null
                         observed.value = null
                         nested.clear()
-                        durable?.let { runtime ->
+                        if (started) durable?.let { runtime ->
                             if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
-                            else runtime.store.commit(runtime.lease) {
-                                putTask(
-                                    TaskRecord(
-                                        id = run.attempt.id,
-                                        sessionId = binding.sessionId,
-                                        kind = TaskKind.EXTENSION,
-                                        replay = ReplayPolicy.SAFE,
-                                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
-                                        status = completion,
-                                    )
-                                )
+                            val cancelled = runtime.store.commit(runtime.lease) {
+                                val current = checkNotNull(task(run.attempt.id))
+                                val cancelled = current.status == TaskStatus.CANCELLED
+                                if (current.status == TaskStatus.RUNNING) putTask(current.copy(status = completion))
+                                run.submission?.let {
+                                    val accepted = it.record(run.attempt, "pending")
+                                    if (document(activeSubmission(binding.sessionId)) != accepted || submission(it.id) != accepted) {
+                                        throw SubmissionConflict("Submission ownership changed during execution")
+                                    }
+                                    val succeeded = current.status == TaskStatus.RUNNING && completion == TaskStatus.COMPLETED
+                                    // A cancelled attempt keeps its cancelled status and still persists the first result.
+                                    val result = if (succeeded || cancelled) run.result(cancelled || run.signal.aborted) else null
+                                    val status = when {
+                                        cancelled -> "cancelled"
+                                        result != null -> "completed"
+                                        else -> "interrupted"
+                                    }
+                                    recordSubmission(it.id, it.record(run.attempt, status, result))
+                                    putDocument(activeSubmission(binding.sessionId), null)
+                                }
+                                cancelled
                             }
+                            if (cancelled) run.signal.abort()
                         }
                         pending?.let { pending = null; schedule(it) }
                     }

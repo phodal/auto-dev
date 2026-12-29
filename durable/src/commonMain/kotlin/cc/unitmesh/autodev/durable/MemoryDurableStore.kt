@@ -18,8 +18,8 @@ class MemoryDurableStore(
         var leaseOwner: String? = null
         var leaseExpiresAt: Long = 0
         var leaseTtl: Long = 0
+        // The journal is append-only, so a row's seq is always its 1-based index.
         val entries = mutableListOf<JsonObject>()
-        val entrySeqs = mutableListOf<Long>()
         val ids = mutableSetOf<String>()
         val receipts = mutableMapOf<Pair<String, String>, DurableReceipt>()
         val tasks = mutableMapOf<String, TaskRecord>()
@@ -93,7 +93,7 @@ class MemoryDurableStore(
         check(!closed) { "Durable store is closed" }
         val session = sessions[sessionId] ?: return@withLock null
         if (session.binding == null || session.header == null) return@withLock null
-        SessionCursor(session.seq, session.leafId, session.entrySeqs.lastOrNull() ?: 0)
+        SessionCursor(session.seq, session.leafId, session.entries.size.toLong())
     }
 
     override suspend fun load(sessionId: String): DurableSnapshot? = mutex.withLock {
@@ -102,7 +102,7 @@ class MemoryDurableStore(
         val binding = session.binding ?: return@withLock null
         DurableSnapshot(
             binding, checkNotNull(session.header), session.entries.toList(), session.leafId, session.seq,
-            session.entrySeqs.lastOrNull() ?: 0,
+            session.entries.size.toLong(),
         )
     }
 
@@ -110,7 +110,7 @@ class MemoryDurableStore(
         check(!closed) { "Durable store is closed" }
         val session = sessions[sessionId] ?: return@withLock emptyList()
         session.entries.mapIndexedNotNull { index, entry ->
-            val seq = session.entrySeqs.getOrElse(index) { index + 1L }
+            val seq = index + 1L
             if (seq > fromSeq) StoredEntry(seq, entry) else null
         }
     }
@@ -136,7 +136,8 @@ class MemoryDurableStore(
         checkNotNull(session.binding) { "Session is not bound" }
         val transaction = DurableTransaction()
         val value = transaction.collect(
-            lease.sessionId, session.tasks::get, { session.activeTasks() }, session.documents::get, block,
+            lease.sessionId, session.tasks::get, { session.activeTasks() }, session.documents::get,
+            session.submissions::get, block,
         )
         apply(session, lease.sessionId, transaction)
         value
@@ -160,7 +161,6 @@ class MemoryDurableStore(
             nextIds.add(validateJournalEntry(sessionId, entry, nextIds::contains))
             nextEntries.add(entry)
         }
-        val nextSeqs = session.entrySeqs.toMutableList()
         val nextReceipts = session.receipts.toMutableMap()
         for (mutation in transaction.receipts) applyReceipt(nextReceipts, mutation)
         val nextLeaf = if (transaction.selected) transaction.leafId else session.leafId
@@ -171,13 +171,6 @@ class MemoryDurableStore(
         session.ids.addAll(nextIds)
         session.entries.clear()
         session.entries.addAll(nextEntries)
-        val appended = nextEntries.size - session.entrySeqs.size
-        if (appended > 0) {
-            val commitSeq = session.seq + 1
-            repeat(appended) { nextSeqs.add(commitSeq) }
-        }
-        session.entrySeqs.clear()
-        session.entrySeqs.addAll(nextSeqs)
         session.receipts.clear()
         session.receipts.putAll(nextReceipts)
         session.leafId = nextLeaf

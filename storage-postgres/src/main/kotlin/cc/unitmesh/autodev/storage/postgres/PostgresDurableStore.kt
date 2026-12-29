@@ -234,6 +234,7 @@ class PostgresDurableStore private constructor(
                 { readTask(lease.sessionId, it) },
                 { readActiveTasks(lease.sessionId) },
                 { readDocumentRow(lease.sessionId, it) },
+                { readSubmission(lease.sessionId, it) },
                 block,
             )
             apply(lease, transaction)
@@ -262,8 +263,11 @@ class PostgresDurableStore private constructor(
         }
 
     override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = exclusive {
-        readJson("SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?", sessionId, requestId)
+        readSubmission(sessionId, requestId)
     }
+
+    private fun readSubmission(sessionId: String, requestId: String): JsonObject? =
+        readJson("SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?", sessionId, requestId)
 
     override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = exclusive {
         connection.prepareStatement(

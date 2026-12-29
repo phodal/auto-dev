@@ -83,3 +83,26 @@ node --test --test-timeout=60000 conformance/architecture.test.mjs conformance/a
 数据库用例未配置连接时，修复前提前返回，XML 错误显示通过。修复后以 JUnit assumption 标记跳过。真实数据库验证连续运行两次，第二次复用 Gradle 配置缓存，临时库中的 `submissions` 行数从 1 增至 2。Gradle 只把是否启用真实数据库作为测试输入，启用时禁用测试结果缓存和增量跳过。`--require-postgres` 会拒绝缺报告和跳过，不会启动数据库或补跑测试。
 
 本次还构建了五个 JVM 模块及 CLI 发行物。模型为本地受控夹具，真实数据库、真实 JVM/Shell 子进程与内存后端分开记录。本次未运行付费模型、移动真机或跨机器 Worker。模拟器构建有 Kotlin/Native 链接警告，执行结果以 XML 为准。
+
+## B 阶段故障恢复验收
+
+本节更新上面的 A 阶段历史基线。`ExecutionHost` 会把提交、原始 attempt 和活动指针一起写入事务，结束时核对归属再保存该次 `RunResult`。`completed` 和 `cancelled` 的同一输入可重放，忙时重复提交或复用 ID 传入不同文本返回冲突。不能核对的已执行旧记录需要人工处理。旧版仅写入 pending、分支未前进且没有任务或回执痕迹的情况仍可首次派发。
+
+| 场景 | 本地证据与当前保证 |
+|---|---|
+| 写入前、写入后回执落盘前硬退出 | `SqliteEffectCrashTest` 的子 JVM 在两种边界用 `halt(137)` 退出。父进程换租约、重建 Host，外部计数分别保持 0 次和 1 次。两种情况下都只知道已占用操作，均保留 Unknown |
+| 提交成功后响应丢失 | `lostResponseReplaysCommittedSubmissionAcrossProcesses` 与 `completedRequestRetainsItsAttemptAndAnswerAfterNextTurn` 核对原 attempt、原结果和模型调用次数。`staleSubmissionReadCannotReplaceAnAlreadyCommittedAnswer` 验证读取后另一事务先提交的交错 |
+| 取消及迟到完成 | `aCancelledOwnerCannotBeRevivedByTheHostFinallyBlock` 和 `repeatedPromptAfterCancellationReturnsTheSameCancelledResultWithoutReRunningTheModel` 核对 CANCELLED、aborted 以及返回值。独立 Worker 的测试分开检查取消 HTTP 204、PID 退出与迟到文件 |
+| 过期接管 | PostgreSQL 17 使用两个连接、可控时钟和新 fencing token。旧写者不能写入，新连接读回同一会话的 journal、回执、任务、memo、文档和提交。CI 启动临时数据库，检查脚本拒绝跳过 |
+| SSE 断线 | `Last-Event-ID` 为 `journalSeq:revision`，优先于查询参数。`seq` 按行递增，`revision` 按会话修改递增。先读高水位再取未见行。只有选择变化仍发送 selection，旧的纯数字 ID 和 `afterSeq` 会重新发送当前选择。越界回到快照 |
+| 恢复时文件已变、空检查伪成功 | [真实文件夹具](conformance/fixtures/checks/README.md) 在临时目录实测两项失败、修复后两项通过、空脚本退出 0。B 只建立输入和基准，证据关联与验证投影由后续阶段验收 |
+
+未知写入和进程调用按同一会话的持久化工具名与最终参数核对。换 Host、换 call ID 或显式补全相同默认值都不能再次执行，参数不同的操作仍可正常执行。无法推断语义等价的任意不同 Shell 命令。未实现冷节点自动重建或跨机器 Worker 结果核对。Worker 的运行中去重仍限进程内。
+
+```sh
+# 需要 PATH 中的 PostgreSQL 17 工具，或 Homebrew postgresql@17。脚本启动临时回环实例并在退出时清理。
+bash docs/test-scripts/autodev4-postgres-check.sh
+python3 conformance/check-durable-baseline.py --require-postgres
+```
+
+本地 macOS arm64 运行 12 模块 JVM 测试，XML 发现 962 项，全部通过。关键契约 35 项均已发现并执行。Host 和 Durable 在 Android Host、JS Node、Wasm Node、iOS arm64 模拟器各执行 119 项，Code Mode 另有 6 项 JS Node 测试。不同目标重复执行共享用例。Node 全量 1,043 项和 Chrome 3 项通过。Pi 固定版本主组、Schema、补充组分别通过 2,514、8,746、666 项，分别跳过 4、2、5 项。模型夹具与真实模型分开验证，`docs/test-scripts/autodev4-deepseek-smoke.py` 使用 DeepSeek Flash 完成读写、Shell、SQLite 跨 JVM 重开和凭据检查。未运行移动真机及跨机器 Worker。

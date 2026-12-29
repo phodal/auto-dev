@@ -70,6 +70,7 @@ class DurableTransaction {
         val task: (String) -> TaskRecord?,
         val active: () -> List<TaskRecord>,
         val document: (DocumentRef) -> JsonObject?,
+        val submission: (String) -> JsonObject?,
     )
 
     private var readers: Readers? = null
@@ -81,9 +82,18 @@ class DurableTransaction {
         active: () -> List<TaskRecord>,
         document: (DocumentRef) -> JsonObject?,
         block: DurableTransaction.() -> T,
+    ): T = collect(sessionId, task, active, document, { error("Store lacks transactional submission reads") }, block)
+
+    fun <T> collect(
+        sessionId: String,
+        task: (String) -> TaskRecord?,
+        active: () -> List<TaskRecord>,
+        document: (DocumentRef) -> JsonObject?,
+        submission: (String) -> JsonObject?,
+        block: DurableTransaction.() -> T,
     ): T {
         check(readers == null)
-        readers = Readers(task, active, document)
+        readers = Readers(task, active, document, submission)
         try {
             val result = block()
             require(tasks.all { it.sessionId == sessionId }) { "Task belongs to another session" }
@@ -110,6 +120,13 @@ class DurableTransaction {
         val source = checkNotNull(readers)
         val pending = documents.lastOrNull { it.first == ref }
         return if (pending == null) source.document(ref) else pending.second
+    }
+
+    /** Reads a stored submission inside the fenced commit, including this transaction's own writes. */
+    fun submission(requestId: String): JsonObject? {
+        val source = checkNotNull(readers)
+        val pending = submissions.lastOrNull { it.first == requestId }
+        return if (pending == null) source.submission(requestId) else pending.second
     }
 
     val entries = mutableListOf<JsonObject>()
