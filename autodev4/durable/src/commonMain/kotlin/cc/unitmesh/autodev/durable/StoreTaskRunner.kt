@@ -33,6 +33,15 @@ class StoreTaskRunner(
         current.copy(status = TaskStatus.RUNNING).also(::putTask)
     }
 
+    /** Insert a new pending phase without resurrecting an existing terminal or running task. */
+    suspend fun enqueue(lease: SessionLease, task: TaskRecord): TaskRecord = store.commit(lease) {
+        require(task.status == TaskStatus.REQUESTED) { "Enqueued tasks must be REQUESTED" }
+        val existing = task(task.id)
+        if (existing != null) return@commit existing
+        putTask(task)
+        task
+    }
+
     override suspend fun checkpoint(lease: SessionLease, taskId: String, checkpoint: JsonObject) = store.commit(lease) {
         val current = task(taskId) ?: return@commit
         if (current.status == TaskStatus.RUNNING || current.status == TaskStatus.REQUESTED) {
@@ -85,11 +94,25 @@ class StoreTaskRunner(
         }
     }
 
-    suspend fun complete(lease: SessionLease, taskId: String, outcome: JsonObject) = store.commit(lease) {
+    suspend fun complete(
+        lease: SessionLease,
+        taskId: String,
+        outcome: JsonObject,
+        after: DurableTransaction.() -> Unit = {},
+    ) = store.commit(lease) {
         val current = running(taskId)
         val open = activeTasks()
         putTask(current.copy(status = TaskStatus.COMPLETING, checkpoint = outcome))
+        after()
         settleOwners(open)
+    }
+
+    /** Record an in-flight failure only when the task is still owned by this execution. */
+    suspend fun interrupt(lease: SessionLease, taskId: String, outcome: JsonObject): Boolean = store.commit(lease) {
+        val current = task(taskId) ?: return@commit false
+        if (current.status.terminal || current.status == TaskStatus.COMPLETING) return@commit false
+        putTask(current.copy(status = TaskStatus.INTERRUPTED, checkpoint = outcome, wait = null))
+        true
     }
 
     suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false) = store.commit(lease) {

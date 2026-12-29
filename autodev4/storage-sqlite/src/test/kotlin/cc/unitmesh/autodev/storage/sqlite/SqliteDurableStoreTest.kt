@@ -2,6 +2,12 @@ package cc.unitmesh.autodev.storage.sqlite
 
 import cc.unitmesh.autodev.durable.DurableBinding
 import cc.unitmesh.autodev.durable.DurableReceipt
+import cc.unitmesh.autodev.durable.JoinPolicy
+import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.TaskKind
+import cc.unitmesh.autodev.durable.TaskRecord
+import cc.unitmesh.autodev.durable.TaskStatus
+import cc.unitmesh.autodev.durable.TaskWait
 import cc.unitmesh.autodev.durable.requiredText
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
@@ -139,6 +145,47 @@ class SqliteDurableStoreTest {
                 assertFailsWith<IllegalStateException> {
                     store.commit(first) { appendEntry(entry("stale", null)) }
                 }
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun parkedTaskWaitsRoundTripAcrossReopen() = runTest {
+        val dir = Files.createTempDirectory("autodev-sqlite-waits-")
+        val path = dir.resolve("autodev.sqlite")
+        try {
+            SqliteDurableStore.open(path).use { store ->
+                val lease = store.acquire("sess1", "writer-a")
+                store.bind(lease, binding, header)
+                store.commit(lease) {
+                    putTask(
+                        TaskRecord(
+                            "join", "sess1", TaskKind.EXTENSION, replay = ReplayPolicy.SAFE,
+                            checkpoint = buildJsonObject { put("phase", "join") }, status = TaskStatus.WAITING,
+                            wait = TaskWait.Children(setOf("left", "right"), JoinPolicy.ALL),
+                        )
+                    )
+                    putTask(
+                        TaskRecord(
+                            "timer", "sess1", TaskKind.EXTENSION, replay = ReplayPolicy.SAFE,
+                            checkpoint = buildJsonObject { put("phase", "timer") }, status = TaskStatus.SLEEPING,
+                            wait = TaskWait.Sleep(untilMillis = 4_200, signal = "wake"),
+                        )
+                    )
+                }
+                lease.release()
+            }
+            SqliteDurableStore.open(path).use { reopened ->
+                val join = checkNotNull(reopened.lookupTask("sess1", "join"))
+                assertEquals(TaskStatus.WAITING, join.status)
+                assertEquals(TaskWait.Children(setOf("left", "right"), JoinPolicy.ALL), join.wait)
+                assertEquals("join", join.checkpoint["phase"]!!.let { (it as JsonPrimitive).content })
+
+                val timer = checkNotNull(reopened.lookupTask("sess1", "timer"))
+                assertEquals(TaskStatus.SLEEPING, timer.status)
+                assertEquals(TaskWait.Sleep(4_200, "wake"), timer.wait)
+                assertEquals("timer", timer.checkpoint["phase"]!!.let { (it as JsonPrimitive).content })
             }
         } finally {
             dir.toFile().deleteRecursively()
