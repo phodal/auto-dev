@@ -2,7 +2,7 @@
 
 ## 决策
 
-以 Kotlin Multiplatform 重写 Pi 的执行模型。`autodev4/` 有自己的 Gradle Wrapper、版本目录、构建图、测试和 CLI。KMP 模块与 JVM 模块独立构建，不导入旧的 `mpp-core`、Koog、DevIns、界面或测试。旧版产品入口保留。各端可以在新内核通过行为验收后独立切换。实际覆盖范围见[验收记录](CONFORMANCE.md)。
+仓库只维护独立 AutoDev 4 Runtime，以 Kotlin Multiplatform 实现 Pi 的执行模型。`autodev4/` 集中维护唯一的 Gradle Wrapper、版本目录、构建图、测试和 CLI，根目录 Wrapper 直接转发。旧 IDEA 插件、`mpp-*`、`xiuper-*`、旧应用及其构建和发布入口均已移除。旧源码通过 Git 历史访问，用户机器上的配置与会话保持原样。实际覆盖范围见[验收记录](CONFORMANCE.md)。
 
 对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](NOTICE.md)。核心逻辑由本仓库的 Kotlin 实现。JS 入口按 Pi 的命名组合导出，缺产物时直接失败。
 
@@ -29,7 +29,7 @@ flowchart TD
 
 ## KMP 边界
 
-五个共享模块都声明 JVM、Android、iOS、JS 和 Wasm。`cli` 只构建 JVM 17。`expect`/`actual` 目前只用于 `platformChatTransport()` 与 `supportedPluginFormats()`。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
+七个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。五个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
 
 | 层 | 共享实现 | 平台实现 | 当前缺口 |
 |---|---|---|---|
@@ -37,6 +37,8 @@ flowchart TD
 | `ai` | 协议适配、transcript、SSE 解码 | JVM 用 JDK HTTP，Android / iOS 用各自 HTTP，JS 与 Wasm 用 Fetch | Codex WebSocket 工厂只在 JVM 与 JS。未注入连接池时只走 SSE |
 | `agent` | 无状态循环、工具批次、有状态 Agent | JS 适配 Promise、异步迭代器和默认可选流函数 | 原生宿主必须显式注入 `ModelStream` |
 | `coding-agent` | 会话树、压缩、工具端口、系统提示 | JS 提供 Node 文件与进程、会话文件宿主和 Pi 风格扩展 | Wasm / Android / iOS 没有本机工作区实现 |
+| `codemode` | 代码执行端口与工具桥接 | JVM 注入 QuickJS WASM sidecar | 其他平台显式报告当前引擎不可用 |
+| `durable` | 日志、租约、回执与恢复契约 | JDBC 后端独立置于 JVM 模块 | 原生和浏览器持久化后端需由宿主实现 |
 | `host` | 绑定、授权、回执、插件图 | JVM 提供磁盘工作区、会话锁和 JAR，JS 提供 ESM 装载 | Android / iOS / Wasm 只能装内置插件，也没有本地 CLI |
 | `cli` | 无 | JVM 终端与 ACP stdio | 协议类型留在这一层 |
 
@@ -50,6 +52,7 @@ flowchart TD
 | `ai` | 模型描述、内容块、工具声明、上下文、流式响应和结束原因 | 系统消息重放得到有效提示和工具列表。模型输入从 transcript 派生。凭据由调用方按请求提供 |
 | `agent` | 无状态循环、工具批次、钩子和有状态 Agent | Agent 持有队列和正在运行的状态。工具执行只认结构化 toolCall。任意文本不触发工具或结束任务 |
 | `coding-agent` | AgentSession、会话树、压缩、项目资源、内置工具端口 | 工作区和进程操作通过可替换端口执行。按父节点恢复分支。从磁盘恢复的历史不重新执行写入 |
+| `codemode` | 代码执行契约、工具桥接与 QuickJS WASM 引擎适配 | 代码调用工具仍经过会话与宿主授权，未实现的平台显式失败 |
 | `durable` | 单写者租约、fencing token 和原子提交接口 | 过期或被接管的 writer 不能提交。一次提交中的日志、分支选择和回执要么全部可见，要么全部不可见 |
 | `storage-sqlite` | JVM SQLite 实现的 DurableStore | 使用 WAL 与 `BEGIN IMMEDIATE`。驱动不进入 commonMain 或其他平台 |
 | `storage-postgres` | JVM PostgreSQL 实现的 DurableStore | 事务 SQL 与 fencing token。无数据库时只跑 schema/contract 测试 |
@@ -58,6 +61,41 @@ flowchart TD
 | `worker` | 远端执行面 | 授权和回执保留在 host，远端只执行已批准的请求 |
 | `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
+
+## 依赖方向与接入方式
+
+以下为 Gradle 的直接模块依赖。`host` 对 SQLite 的依赖只在 `jvmMain`，其余平台不会解析 JDBC。
+
+```mermaid
+flowchart TD
+  CLI[cli] --> Host[host]
+  Gateway[gateway] --> Host
+  Gateway --> Durable[durable]
+  Worker[worker] --> Host
+  Host --> Coding[coding-agent]
+  Host --> Code[codemode]
+  Host --> Durable
+  Host --> SQLite[storage-sqlite · jvmMain]
+  SQLite --> Durable
+  Postgres[storage-postgres] --> Durable
+  Code --> Coding
+  Coding --> Agent[agent]
+  Agent --> AI[ai]
+  Agent --> Schema[schema]
+```
+
+底层模块不反向依赖 Host、CLI 或传输协议。`worker` 的测试另外依赖 SQLite。`host:installCli` 是发行物复制任务，兼容早期安装路径，不参与运行时依赖。
+
+扩展按以下边界接入。
+
+- 模型供应商实现或注入 `ChatHttpTransport` / `ModelStream`，协议转换留在 `ai`。
+- 新平台实现文件、进程、搜索和凭据端口，再由宿主绑定工作区及能力。Android、iOS、Wasm 的 KMP 目标保留，目前没有独立应用界面和完整本机工作区宿主。
+- 持久化实现 `DurableStore`，数据库驱动留在平台模块。恢复、租约与副作用回执沿用共享契约。
+- 编辑器通过 CLI 的 ACP stdio 接入。多客户端提交和状态订阅通过 Gateway。新 UI 无需继承旧 Renderer 或 DevIns 类型。
+- 远程目标通过执行环境工厂选择 Worker。授权、稳定操作键和回执由 Host 管理。
+- 工具与插件显式注册。插件和 Code Mode 共用会话工具路径，不能绕过宿主授权。
+
+`conformance/architecture.test.mjs` 校验模块集合、直接依赖图、无环性、平台划分、ACP SDK 位置以及旧产品构建入口已移除。该检查随 CI 运行。Gradle 解析依赖时继续拒绝 IntelliJ、PSI 和 Jewel 相关依赖组。
 
 ## 提供方与注入 transport
 
@@ -160,4 +198,4 @@ Pi 的 `agent-loop` 测试固定了事件顺序、截断失败、并行完成顺
 
 ## 演进与验收
 
-对照先固定上游测试文件哈希，再把被测入口换成 Kotlin/JS 导出，并阻止回落到上游实现。类型检查单独报告。模拟 provider 与真实模型、进程或设备分别计数。多端共享同一份接入契约。JVM 与 Node 使用真实工作区，编辑器通过 ACP 使用磁盘上已保存的文件。Android、iOS 和 Wasm 在宿主注入文件与进程端口之前，只共享循环、会话和内置插件。旧版用户数据保持原样，导入与默认入口切换各自独立验收。
+对照先固定上游测试文件哈希，再把被测入口换成 Kotlin/JS 导出，并阻止回落到上游实现。类型检查单独报告。模拟 provider 与真实模型、进程或设备分别计数。多端共享同一份接入契约。JVM 与 Node 使用真实工作区，编辑器通过 ACP 使用磁盘上已保存的文件。Android、iOS 和 Wasm 在宿主注入文件与进程端口之前，只共享循环、会话和内置插件。旧版用户数据保持原样。旧格式导入仍需独立实现和验收，移除旧产品不表示其数据可直接加载到新 Runtime。

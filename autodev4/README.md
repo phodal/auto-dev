@@ -195,7 +195,7 @@ For each run the host fixes the principal, session, execution target, and tool v
 | Wasm | Fetch HTTP transport. Bundled plugins only. No local workspace host or standalone CLI |
 | JetBrains ACP clients | Standard ACP test client covers the subprocess protocol. Air / AI Assistant verification is still open |
 
-Older `mpp-*` entry points remain in the repository so existing products keep working.
+旧版 `mpp-*`、`xiuper-*` 应用和 IDEA 插件已移除。当前保留独立 Runtime 及其 CLI、ACP、SDK、Gateway 和 Worker 入口。
 
 ## Build and test
 
@@ -234,7 +234,7 @@ node --test --test-timeout=60000 conformance/*.test.mjs
 
 These suites use fixtures or local fakes. Passing them does not mean a live paid model, a physical device, or a JetBrains client has been accepted.
 
-The AutoDev 4 GitHub workflow also tests the durable, gateway, and worker modules. Older `mpp-*` workflows remain separate.
+仓库仅保留 AutoDev 4 的构建与测试流程，其中包含 Durable、Gateway、Worker 和 ACP 子进程验证。
 
 ## Acceptance
 

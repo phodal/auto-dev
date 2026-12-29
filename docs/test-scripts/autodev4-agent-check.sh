@@ -19,8 +19,10 @@ fixed = {
     "cli/src/main/resources/autodev3-cli.properties",
     "conformance/package.json", "conformance/npm-shrinkwrap.json",
     "kotlin-js-store/package-lock.json", "kotlin-js-store/wasm/package-lock.json",
+    "codemode/sidecar/package.json", "codemode/sidecar/package-lock.json", "codemode/sidecar/sidecar.mjs",
 }
-modules = {"ai", "agent", "coding-agent", "schema", "host", "cli"}
+modules = {"ai", "agent", "coding-agent", "schema", "host", "cli", "codemode", "durable",
+           "storage-sqlite", "storage-postgres", "gateway", "worker"}
 
 def allowed(file):
     name = file.relative_to("autodev4")

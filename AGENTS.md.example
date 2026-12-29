@@ -1,95 +1,33 @@
-# AGENTS.md - AutoDev Project Guidelines
+# AutoDev 4 开发约定
 
-This file provides guidance for AI coding agents working on the AutoDev project.
+## 架构与边界
 
-## Project Overview
+- 仓库只保留 `autodev4/` 独立 Runtime。旧 IDEA 插件、`mpp-*` 和 `xiuper-*` 产品已移除。
+- 根目录 `./gradlew` 转发到 `autodev4/` 的 Wrapper。构建脚本、版本目录和源集统一维护在 `autodev4/`。
+- 修改前阅读 `autodev4/ARCHITECTURE.md`。模块依赖遵守其中的有向图，禁止回引 IntelliJ、PSI、Jewel 或旧内核。
+- `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 保持 Kotlin Multiplatform 边界，考虑 JVM、Android、iOS、JS、Wasm。
+- JDBC 存储、Gateway、Worker 和 CLI 留在 JVM 模块。ACP SDK 限定在 CLI，编辑器通过协议连接。
+- 工具通过端口访问文件、进程、授权和回执。新平台通过注入实现扩展，保留明确的能力错误。
 
-AutoDev is an open-source AI-powered coding assistant plugin for JetBrains IDEs. It provides intelligent code generation, refactoring, and analysis capabilities.
+## 构建与测试
 
-## Technology Stack
+完成修改前运行相应模块的构建和测试。KMP 的 JVM 测试需要显式调用 `jvmTest`。
 
-- **Language**: Kotlin
-- **Platform**: JetBrains Platform SDK
-- **Build Tool**: Gradle
-- **Testing**: JUnit 4/5
-
-## Coding Standards
-
-### Kotlin Style Guide
-
-- Follow the official Kotlin coding conventions
-- Use meaningful variable and function names
-- Prefer immutability: use `val` over `var` when possible
-- Use data classes for simple data holders
-- Leverage Kotlin's null safety features
-
-### Architecture Patterns
-
-- **Services**: Use `@Service` annotation for project-level and application-level services
-- **Extensions**: Implement extension points for pluggable functionality
-- **UI Components**: Separate UI logic from business logic
-- **Async Operations**: Use Kotlin coroutines for asynchronous tasks
-
-### File Organization
-
-- Place core functionality in `core/src/main/kotlin/cc/unitmesh/devti/`
-- Place language-specific extensions in `java/`, `kotlin/`, etc.
-- Place tests in corresponding `src/test/` directories
-- Keep files under 300 lines when possible
-
-## Common Patterns
-
-### Reading Files
-
-```kotlin
-import cc.unitmesh.devti.bridge.knowledge.lookupFile
-import cc.unitmesh.devti.mcp.host.readText
-
-val file = project.lookupFile("path/to/file")
-val content = file?.readText()
+```sh
+./gradlew :cli:installDist :host:jvmTest :cli:test
+node --test autodev4/conformance/architecture.test.mjs
+npm ci --prefix autodev4/conformance --ignore-scripts --no-audit --no-fund
+node --test autodev4/conformance/acp.test.mjs autodev4/conformance/cli-acp.test.mjs
 ```
 
-### Creating Services
+- 清理只使用模块任务，例如 `./gradlew :ai:clean`，避免全局 clean 和删除共享缓存。
+- 临时验证脚本放在 `docs/test-scripts/`，禁止提交密钥、个人配置、构建输出或本地日志。
+- CLI 会话和回执目录以启动参数及当前文档为准。旧版日志可在 `~/.autodev/logs/autodev-app.log` 中排查，禁止把用户历史数据当作构建输出清理。
+- 测试结果区分模拟模型、真实模型、真实设备和真实编辑器。编译成功不能视为真机验收。
 
-```kotlin
-@Service(Service.Level.PROJECT)
-class MyService(private val project: Project) {
-    // Service implementation
-}
-```
+## 实现规范
 
-### Using Settings
-
-```kotlin
-import cc.unitmesh.devti.settings.coder.coderSetting
-
-val teamPromptsDir = project.coderSetting.state.teamPromptsDir
-```
-
-## Testing Guidelines
-
-- Write unit tests for all new functionality
-- Use `BasePlatformTestCase` for tests requiring IntelliJ platform
-- Mock external dependencies when appropriate
-- Ensure tests are deterministic and isolated
-
-## Important Notes
-
-- Always use `runReadAction` for read operations on PSI/VFS
-- Always use `runWriteAction` for write operations on PSI/VFS
-- Use `runInEdt` for UI operations
-- Handle exceptions gracefully and provide meaningful error messages
-
-## Refactoring Preferences
-
-- Prefer incremental refactoring over large rewrites
-- Extract logic into testable components
-- Keep backward compatibility when possible
-- Update tests when refactoring
-
-## Resources
-
-- [IntelliJ Platform SDK Documentation](https://plugins.jetbrains.com/docs/intellij/)
-- [Kotlin Documentation](https://kotlinlang.org/docs/)
-- [Project Repository](https://github.com/unit-mesh/auto-dev)
-
+- 保留现有方案的意图。平台差异使用源集和必要的 `expect` / `actual`。
+- `@JsExport` 使用可导出的具体类型，异步边界使用 `Promise`，避免直接导出 `Flow`。
+- 源码注释使用英文。面向用户的新增文档和提示使用中文。源码避免 emoji。
+- 凭据由宿主显式提供，禁止写入代码或日志。真实模型验证只使用用户指定的模型。

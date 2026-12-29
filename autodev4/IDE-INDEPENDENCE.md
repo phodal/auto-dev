@@ -4,7 +4,7 @@
 
 **目标是让 AutoDev 在没有安装 JetBrains 产品的机器上也能完成同一项编码任务。** IDEA 用户通过 JetBrains 自带的 ACP 客户端使用 AutoDev。新内核、业务插件和本地执行都不需要 IntelliJ SDK、PSI 或 IDEA MCP。
 
-保留旧版入口和用户数据。新版直接使用已保存文件，无需迁移 IDEA 扩展点或建设 `hosts/intellij`。[JVM 适配器](cli/src/main/kotlin/cc/unitmesh/autodev/cli/Acp.kt)已通过标准 ACP 客户端的真实子进程测试，真实 JetBrains 客户端尚未验收。
+旧版 JetBrains 插件、Desktop、Web、移动端应用、Server、VS Code 扩展，以及对应内核、构建和发布流程已移除。用户机器上的配置与会话保持原样。JetBrains 编辑器通过 ACP 接入。新版直接使用已保存文件，无需迁移 IDEA 扩展点或建设 `hosts/intellij`。[JVM 适配器](cli/src/main/kotlin/cc/unitmesh/autodev/cli/Acp.kt)已通过标准 ACP 客户端的真实子进程测试，真实 JetBrains 客户端尚未验收。
 
 ## 先确定产品边界
 

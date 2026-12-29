@@ -1,4 +1,0 @@
-fastapi==0.109.1
-requests==2.31.0
-uvicorn
-sseclient-py

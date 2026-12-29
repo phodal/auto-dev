@@ -25,8 +25,9 @@ If applicable, add screenshots to help explain your problem.
 
 **Desktop (please complete the following information):**
  - OS: [e.g. Windows]
- - Main Version [e.g. 22]
- - IDEA Version [e.g. Intellij IDEA 2024.3]
+ - AutoDev version or commit
+ - Entry point [CLI, ACP, Node SDK, Gateway, Worker, embedded KMP host]
+ - ACP client and version, if applicable
 
 **Additional context**
 Add any other context about the problem here.

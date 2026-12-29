@@ -3,11 +3,17 @@ on:
   pull_request:
     paths:
       - 'autodev4/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'docs/test-scripts/autodev4-agent-check.sh'
       - '.github/workflows/autodev4.yml'
   push:
     branches: [ autodev4 ]
     paths:
       - 'autodev4/**'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'docs/test-scripts/autodev4-agent-check.sh'
       - '.github/workflows/autodev4.yml'
 
 concurrency:
@@ -60,3 +66,15 @@ jobs:
             :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
             :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
             :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest
+
+      - name: Verify architecture boundaries
+        run: node --test conformance/architecture.test.mjs
+
+      - name: Install ACP test client
+        run: npm ci --prefix conformance --ignore-scripts --no-audit --no-fund
+
+      - name: Verify CLI and ACP subprocesses
+        run: |
+          node --test conformance/acp.test.mjs conformance/cli-acp.test.mjs \
+            conformance/cli-acp-signal.test.mjs conformance/acp-java-router.test.mjs \
+            conformance/plugins-acp.test.mjs
