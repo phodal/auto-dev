@@ -14,8 +14,13 @@ import kotlin.io.path.deleteRecursively
 interface CheckRunner {
     val name: String
     val command: List<String>
+    /** Pure preflight before claiming an operation. Never launch processes or change files here. */
+    fun validate(snapshot: Path) {}
     suspend fun execute(snapshot: Path): CheckResult
 }
+
+/** An existing reservation cannot safely be repeated or used to infer a new verdict. */
+class CheckOutcomeUnavailable internal constructor(message: String) : IllegalStateException(message)
 
 internal const val CHECK_TOOL = "autodev.check"
 internal fun checkRef(session: String, task: String) = DocumentRef("execution-evidence", session, task)
@@ -46,13 +51,19 @@ internal suspend fun DurableStore.readCheckEvidence(binding: ExecutionBinding, r
     if (task.status != TaskStatus.COMPLETED || task.kind != TaskKind.TOOL_CALL || task.checkpoint != receipt.result) return null
     val document = readDocument(binding.sessionId, checkRef(binding.sessionId, task.id)) ?: return null
     val evidence = try { Json.decodeFromJsonElement<ExecutionEvidence>(document) } catch (_: IllegalArgumentException) { return null }
-    val call = evidence.invocation
-    if (call.sessionId != binding.sessionId || call.taskId != task.id || call.attemptId != receipt.attemptId ||
+    if (evidence.invocation != checkInvocation(binding, receipt)) return null
+    return evidence.takeIf { receipt.result == it.outcome() }
+}
+
+internal fun DurableStore.checkInvocation(binding: ExecutionBinding, receipt: DurableReceipt): CheckInvocation? {
+    val raw = receipt.intent["check"] ?: return null
+    val call = try { Json.decodeFromJsonElement<CheckInvocation>(raw) } catch (_: IllegalArgumentException) { return null }
+    if (call.sessionId != binding.sessionId || call.taskId != receipt.callId || call.attemptId != receipt.attemptId ||
         call.callId != receipt.callId || call.workspace != binding.workspace || call.target != binding.target ||
         call.backend != checkBackend() || call.source != "host" || call.ordinal < 1) return null
-    val operation = binding.checkOperation(call.attemptId, task.id, call.runner, call.command)
+    val operation = binding.checkOperation(call.attemptId, receipt.callId, call.runner, call.command)
     if (receipt.signature != operation.receiptSignature() || receipt.intent != operation.checkIntent(call)) return null
-    return evidence.takeIf { receipt.result == it.outcome() }
+    return call
 }
 
 /** Reserve before dispatch. A lost result or cancellation keeps the reservation, even across a new request ID. */
@@ -80,8 +91,9 @@ suspend fun DurableSession.executeCheck(
     val signature = operation.receiptSignature()
     store.lookupReceipt(sessionId, attemptId, taskId)?.let { receipt ->
         require(receipt.signature == signature) { "Check request was already used with different arguments" }
-        val existing = checkNotNull(store.readCheckEvidence(binding, receipt)) { "Check outcome unknown or unavailable" }
-        check(reports.valid(existing)) { "Previous check report unavailable" }
+        val existing = store.readCheckEvidence(binding, receipt)
+            ?: throw CheckOutcomeUnavailable("Check outcome unknown or unavailable")
+        if (!reports.valid(existing)) throw CheckOutcomeUnavailable("Previous check report unavailable")
         return@withContext existing
     }
     val pendingRef = DocumentRef("check-pending", sessionId, signature.checkDigest())
@@ -92,10 +104,11 @@ suspend fun DurableSession.executeCheck(
     val snapshot = Files.createTempDirectory("autodev-check-").toRealPath()
     try {
         val artifact = GitCheckInputs.copy(workspace, snapshot)
+        runner.validate(snapshot)
         ensureActive()
         val invocation = store.commit(lease) {
             check(task(taskId) == null) { "Check request was already used" }
-            check(document(pendingRef) == null) { "Previous check outcome unknown or still running" }
+            if (document(pendingRef) != null) throw CheckOutcomeUnavailable("Previous check outcome unknown or still running")
             val previous = document(orderRef)?.getValue("ordinal")?.jsonPrimitive?.long ?: 0L
             val call = CheckInvocation(
                 sessionId, taskId, attemptId, taskId, binding.workspace, binding.target, store.checkBackend(), "host",

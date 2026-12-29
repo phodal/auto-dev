@@ -57,12 +57,16 @@ class JvmProcessOperations(root: Path) : ProcessOperations {
     }
 }
 
+internal fun ProcessBuilder.retainProcessEnvironment() {
+    environment().keys.retainAll(setOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"))
+}
+
 /** Returns null when the consumer has enough output and requests an early stop. */
 internal suspend fun ProcessBuilder.runLocal(
     context: OperationContext,
     consume: suspend (String) -> Boolean
 ): Int? {
-    environment().keys.retainAll(setOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ"))
+    retainProcessEnvironment()
     context.checkActive()
     val process = start()
     try {

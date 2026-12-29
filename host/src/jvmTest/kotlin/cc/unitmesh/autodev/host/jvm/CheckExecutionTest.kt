@@ -14,7 +14,12 @@ import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.Permission
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -283,6 +288,95 @@ class CheckExecutionTest {
                 val receipt = assertNotNull(store.lookupReceipt("session", "attempt-1", id))
                 assertNull(receipt.result)
                 assertEquals("sig-1", receipt.signature)
+            }
+        }
+    }
+
+    @Test fun verificationRequiresCompleteCountsAndNoUnknownEffects() = runBlocking {
+        val binding = binding(repo())
+        val artifact = GitCheckInputs.observe(Path.of(binding.workspace))
+        val passing = CheckResult(0, CheckCounts(1, 1, 1, 0, 0), "test", false)
+        SqliteDurableStore.open(db).use { store ->
+            DurableSession.open(store, binding, owner = "writer").use { session ->
+                suspend fun observe() = store.observeChecks(binding, reports, artifact)
+                for ((index, result) in listOf(
+                    passing.copy(truncated = true), passing.copy(counts = CheckCounts(1, 0, 0, 0, 1)),
+                    passing.copy(counts = null), passing.copy(exitCode = 1), passing,
+                ).withIndex()) {
+                    val runner = TestRunner { result }
+                    session.executeCheck("req-$index", reports, authorizer(runner), runner)
+                    val summary = observe()
+                    assertEquals(TaskStatus.COMPLETED.name, summary.execution)
+                    assertEquals(listOf("truncated", "incomplete_tests", "no_test_report", "runner_error",
+                        "all_tests_passed")[index], summary.reason)
+                    assertEquals(if (index == 4) VerificationStatus.PASSED else VerificationStatus.INCONCLUSIVE,
+                        summary.verification)
+                }
+                store.commit(session.lease) {
+                    putUnknownReceipt(DurableReceipt("other", "write", "signature", buildJsonObject { put("tool", "write") }))
+                }
+                val summary = observe()
+                assertEquals(5, summary.history.size)
+                assertEquals(VerificationStatus.INCONCLUSIVE, summary.verification)
+                assertEquals("write", summary.unknowns.single().tool)
+                assertEquals("unknown_outcome", summary.reason)
+            }
+        }
+    }
+
+    @Test fun invalidLatestEvidenceDoesNotExposeAnEarlierPass() = runBlocking {
+        val binding = binding(repo())
+        val runner = TestRunner { CheckResult(0, CheckCounts(1, 1, 1, 0, 0), "test", false) }
+        SqliteDurableStore.open(db).use { store ->
+            DurableSession.open(store, binding, owner = "writer").use { session ->
+                val first = session.executeCheck("first", reports, authorizer(runner), runner)
+                val last = session.executeCheck("last", reports, authorizer(runner), runner)
+                val ref = checkRef(binding.sessionId, last.invocation.taskId)
+                store.commit(session.lease) { putDocument(ref, Json.encodeToJsonElement(first).jsonObject) }
+                suspend fun observe() = store.observeChecks(binding, reports, first.invocation.artifact)
+                assertEquals("invalid_evidence", observe().reason)
+                store.commit(session.lease) {
+                    putDocument(DocumentRef("check-order", binding.sessionId, "latest"), buildJsonObject { put("ordinal", 1) })
+                }
+                assertEquals("invalid_history", observe().reason)
+                assertEquals(VerificationStatus.INCONCLUSIVE, observe().verification)
+            }
+        }
+    }
+
+    @Test fun malformedExtraReceiptCannotExposeAnEarlierPass() = runBlocking {
+        val binding = binding(repo())
+        val runner = TestRunner { CheckResult(0, CheckCounts(1, 1, 1, 0, 0), "test", false) }
+        SqliteDurableStore.open(db).use { store ->
+            DurableSession.open(store, binding, owner = "writer").use { session ->
+                val good = session.executeCheck("good", reports, authorizer(runner), runner)
+                store.commit(session.lease) {
+                    putUnknownReceipt(DurableReceipt("other", "broken", "bad", buildJsonObject { put("tool", CHECK_TOOL) }))
+                }
+                val summary = store.observeChecks(binding, reports, good.invocation.artifact)
+                assertEquals("invalid_history", summary.reason)
+                assertEquals(VerificationStatus.INCONCLUSIVE, summary.verification)
+                assertEquals(2, summary.history.size)
+                assertEquals(good, summary.history.single { it.taskId == good.invocation.taskId }.evidence)
+                assertNull(summary.history.single { it.taskId == "broken" }.invocation)
+            }
+        }
+    }
+
+    @Test fun cancellingTheCheckCoroutinePreservesTheReservation() = runBlocking {
+        val binding = binding(repo())
+        val entered = CompletableDeferred<Unit>()
+        val runner = TestRunner { entered.complete(Unit); awaitCancellation() }
+        SqliteDurableStore.open(db).use { store ->
+            DurableSession.open(store, binding, owner = "writer").use { session ->
+                val job = launch { session.executeCheck("cancel", reports, authorizer(runner), runner) }
+                withTimeout(10_000) { entered.await(); job.cancelAndJoin() }
+                val summary = store.observeChecks(binding, reports, null)
+                assertEquals("CANCELLED", summary.execution)
+                assertEquals(taskId("cancel"), summary.unknowns.single().callId)
+                assertNull(summary.history.single().evidence)
+                assertFails { session.executeCheck("another", reports, authorizer(runner), runner) }
+                assertEquals(1, runner.runs.get())
             }
         }
     }

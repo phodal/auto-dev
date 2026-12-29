@@ -2,9 +2,12 @@ package cc.unitmesh.autodev.storage.postgres
 
 import cc.unitmesh.autodev.durable.DocumentRef
 import cc.unitmesh.autodev.durable.DurableBinding
+import cc.unitmesh.autodev.durable.DurableDocumentWrite
 import cc.unitmesh.autodev.durable.DurableReceipt
 import cc.unitmesh.autodev.durable.MemoKey
+import cc.unitmesh.autodev.durable.ReceiptMutation
 import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.SessionLease
 import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
@@ -25,6 +28,8 @@ import kotlin.test.assertTrue
 
 private const val LEASE_T0: Long = 1_700_000_000_000
 private const val LEASE_MILLIS: Long = 30_000
+private const val RECEIPT_TASK_ID: String = "tool-evidence"
+private const val RECEIPT_ATTEMPT_ID: String = "attempt-evidence"
 
 class PostgresContractTest {
     @Test fun schemaDeclaresLeaseJournalReceiptMemoAndTaskTables() {
@@ -124,6 +129,7 @@ class PostgresContractTest {
                 assertEquals("sig", receipt.signature)
                 assertNull(receipt.result)
                 assertTrue(writerB.unfinishedTasks(sessionId).isEmpty())
+                verifyAtomicReceiptCompletion(writerB, runnerB, second, sessionId)
 
                 assertNull(runnerB.claim(second, taskId))
                 assertEquals(submission, writerB.findSubmission(sessionId, "req-1"))
@@ -149,6 +155,71 @@ class PostgresContractTest {
             assertEquals(memoValue, reopened.getMemo(sessionId, MemoKey(taskId, "approve")))
             assertEquals(document, reopened.readDocument(sessionId, documentRef))
             assertEquals(submission, reopened.findSubmission(sessionId, "req-1"))
+            assertEquals(TaskStatus.COMPLETED, reopened.lookupTask(sessionId, RECEIPT_TASK_ID)?.status)
+            val evidenceRef = DocumentRef("execution-evidence", sessionId, RECEIPT_TASK_ID)
+            assertEquals(receiptEvidence(), reopened.readDocument(sessionId, evidenceRef))
+            val completedReceipt = assertNotNull(
+                reopened.lookupReceipt(sessionId, RECEIPT_ATTEMPT_ID, RECEIPT_TASK_ID)
+            )
+            assertEquals(receiptEvidence(), completedReceipt.result)
         }
     }
+
+    /**
+     * Verifies that StoreTaskRunner.complete commits the task, receipts, and documents atomically:
+     * a rejected signature must roll everything back, while the matching signature commits all of it.
+     */
+    private suspend fun verifyAtomicReceiptCompletion(
+        store: PostgresDurableStore,
+        runner: StoreTaskRunner,
+        lease: SessionLease,
+        sessionId: String,
+    ) {
+        val taskId = RECEIPT_TASK_ID
+        val attemptId = RECEIPT_ATTEMPT_ID
+        val signature = "sig-evidence"
+        val intent = buildJsonObject { put("tool", "run") }
+        val evidence = receiptEvidence()
+        val evidenceRef = DocumentRef("execution-evidence", sessionId, taskId)
+
+        store.commit(lease) {
+            putTask(
+                TaskRecord(
+                    taskId, sessionId, TaskKind.TOOL_CALL, replay = ReplayPolicy.AT_MOST_ONCE,
+                    checkpoint = buildJsonObject { put("call", "c2") }, status = TaskStatus.RUNNING,
+                )
+            )
+            putUnknownReceipt(DurableReceipt(attemptId, taskId, signature, intent))
+        }
+
+        // A mismatched signature must roll back the completion, documents, and receipt together.
+        assertFailsWith<IllegalStateException> {
+            runner.complete(
+                lease,
+                taskId,
+                evidence,
+                documents = listOf(DurableDocumentWrite(evidenceRef, evidence)),
+                receipt = ReceiptMutation.Complete(attemptId, taskId, "wrong-signature", evidence),
+            )
+        }
+        assertEquals(TaskStatus.RUNNING, store.lookupTask(sessionId, taskId)?.status)
+        assertNull(store.readDocument(sessionId, evidenceRef))
+        val reserved = assertNotNull(store.lookupReceipt(sessionId, attemptId, taskId))
+        assertNull(reserved.result)
+        assertEquals(signature, reserved.signature)
+
+        runner.complete(
+            lease,
+            taskId,
+            evidence,
+            documents = listOf(DurableDocumentWrite(evidenceRef, evidence)),
+            receipt = ReceiptMutation.Complete(attemptId, taskId, signature, evidence),
+        )
+        assertEquals(TaskStatus.COMPLETED, store.lookupTask(sessionId, taskId)?.status)
+        assertEquals(evidence, store.readDocument(sessionId, evidenceRef))
+        val completed = assertNotNull(store.lookupReceipt(sessionId, attemptId, taskId))
+        assertEquals(evidence, completed.result)
+    }
+
+    private fun receiptEvidence() = buildJsonObject { put("exit", 0) }
 }

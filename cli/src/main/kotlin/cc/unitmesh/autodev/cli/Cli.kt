@@ -6,6 +6,7 @@ import cc.unitmesh.autodev.agent.AgentEvent
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.toJsonEvent
 import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.jvm.CheckOutcomeUnavailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.InputStream
@@ -141,6 +142,14 @@ internal suspend fun runCli(
         return 0
     }
     return try {
+        if (args.firstOrNull() == "checks" || args.firstOrNull() == "evidence") {
+            if (args.drop(1) == listOf("--help")) {
+                out.println(label("help").substringBefore("\n\n"))
+                out.println(label("checkHelp"))
+                return 0
+            }
+            return runChecks(CheckArguments(args), out, shutdown)
+        }
         val cli = Arguments(args, input)
         if (cli.commandMode) return runPluginCommands(cli, out, err, shutdown)
         val config = modelConfig(env, cli.configFile)
@@ -170,6 +179,9 @@ internal suspend fun runCli(
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
+    } catch (_: CheckOutcomeUnavailable) {
+        err.println(label("checkUnavailable"))
+        3
     } catch (failure: Exception) {
         err.println(label("failed") + " " + terminal(failure.message ?: failure.javaClass.simpleName))
         if (failure is IllegalArgumentException) 2 else 1
