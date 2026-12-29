@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
+import org.sqlite.SQLiteConfig
 import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
@@ -117,6 +118,31 @@ class SqliteDurableStore private constructor(
             }
         }
 
+        /**
+         * A single WAL snapshot, pinned on first read and released by close. Does not migrate, acquire
+         * a lease or change the journal mode. SQLite may still manage its WAL/SHM sidecars.
+         */
+        fun openReadOnly(path: Path): SqliteDurableStore {
+            require(Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                "Expected an existing database file: $path"
+            }
+            Class.forName("org.sqlite.JDBC")
+            // Resolve system directory aliases (e.g. /var on macOS) and keep live WAL visibility.
+            val config = SQLiteConfig().apply { setReadOnly(true) }
+            val connection = DriverManager.getConnection("jdbc:sqlite:${path.toRealPath()}", config.toProperties())
+            try {
+                check(connection.isReadOnly) { "Driver did not honor read-only mode" }
+                connection.createStatement().use { statement ->
+                    statement.execute("PRAGMA query_only=ON")
+                    statement.execute("BEGIN")
+                }
+                return SqliteDurableStore(connection) { Clock.System.now().toEpochMilliseconds() }
+            } catch (failure: Throwable) {
+                try { connection.close() } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+                throw failure
+            }
+        }
+
         private fun restrictPermissions(path: Path) {
             if ("posix" !in path.fileSystem.supportedFileAttributeViews()) return
             val ownerOnly = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------")
@@ -130,6 +156,10 @@ class SqliteDurableStore private constructor(
 
     private val mutex = Mutex()
     private var closed = false
+
+    private fun requireWritable() {
+        check(!connection.isReadOnly) { "Durable store is read-only" }
+    }
 
     private fun migrate() {
         connection.createStatement().use { statement ->
@@ -385,9 +415,13 @@ class SqliteDurableStore private constructor(
         }
     }
 
-    private fun <T> transaction(block: () -> T): T = begin("BEGIN IMMEDIATE", block)
+    private fun <T> transaction(block: () -> T): T {
+        requireWritable()
+        return begin("BEGIN IMMEDIATE", block)
+    }
 
-    private fun <T> readTransaction(block: () -> T): T = begin("BEGIN", block)
+    private fun <T> readTransaction(block: () -> T): T =
+        if (connection.isReadOnly) block() else begin("BEGIN", block)
 
     private fun <T> begin(statement: String, block: () -> T): T {
         connection.createStatement().use { it.execute(statement) }

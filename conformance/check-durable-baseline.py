@@ -15,6 +15,10 @@ CONTRACTS = {
             "aLateCheckpointOrResultCannotResurrectACancelledTask",
             "interruptIsIdempotentAndCannotOverwriteCancellationOrCompletion",
             "completionCommitsDocumentWritesWithTheTaskBoundary",
+            "receiptCompletionCommitsTaskDocumentAndReceiptTogether",
+            "rejectedReceiptSignatureRollsBackTaskReceiptAndDocuments",
+            "lateReceiptCompletionAfterCancellationFailsWithoutEvidence",
+            "executionEvidenceFromAnotherSessionOrTaskIsRejected",
             "signalBeforeParkIsDurableAndDoesNotReplaceTheFirstPayload",
             "aParkedUnsafeTaskSurvivesRecoveryAndWakesAtItsDeadline",
             "allAndAnyJoinsWakeInsideTheChildsCompletionCommit",
@@ -27,11 +31,28 @@ CONTRACTS = {
     },
     "storage-sqlite": {"storage.sqlite.SqliteDurableStoreTest": [
         "receiptUnknownAndConflictSurviveRestart", "expiredLeaseAllowsHandoff",
+        "readOnlyViewReadsActiveWalAndNeverWrites",
     ]},
     "storage-postgres": {"storage.postgres.PostgresContractTest": [
         "schemaDeclaresLeaseJournalReceiptMemoAndTaskTables", LIVE,
     ]},
     "host": {
+        "host.jvm.CheckExecutionTest": [
+            "successRecordsEvidenceAndOrdinalAndSurvivesReopen",
+            "failingRunnerLeavesUnknownReceiptAndRecoveryRefusesRetry",
+            "mismatchedSignatureRollsBackTaskReceiptAndDocument",
+            "verificationRequiresCompleteCountsAndNoUnknownEffects",
+            "invalidLatestEvidenceDoesNotExposeAnEarlierPass",
+            "malformedExtraReceiptCannotExposeAnEarlierPass",
+            "cancellingTheCheckCoroutinePreservesTheReservation",
+        ],
+        "host.jvm.GitCheckInputsTest": ["copyHashesWrittenBytesAndIgnoresLaterSourceChanges"],
+        "host.jvm.CheckEvidenceTest": ["detectsMissingReport", "detectsSwappedReports"],
+        "host.jvm.NodeTestRunnerTest": [
+            "twoPassingNodeTestsAreCountedAsTwoPassed", "emptySuiteDiscoversNothingAndIsNeverAPass",
+            "failingTestIsCountedAsFailed", "skippedTestIsCountedAsSkippedAndNotPassed",
+            "boundedFailureDiagnosticsPreserveAllFailedCounts",
+        ],
         "host.jvm.SqliteSessionTest": ["killedProcessReplaysReadAndDoesNotRepeatWriteOrProcess"],
         "host.jvm.SessionDirectoryTest": ["unstartedClaimCanBeReleasedAndUnknownIntentsSurviveRestart"],
         "host.DurableRecoveryTest": [

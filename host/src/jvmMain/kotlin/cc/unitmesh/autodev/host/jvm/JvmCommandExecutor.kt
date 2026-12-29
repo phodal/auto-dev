@@ -24,7 +24,9 @@ private const val FORCE_KILL_DELAY_MS = 5_000L
 private const val READ_CHUNK = 8192
 
 /** Argv runner confined to one workspace. Commands are not passed through a shell. */
-class JvmCommandExecutor(root: Path) : CommandExecutor {
+class JvmCommandExecutor internal constructor(root: Path, private val inheritEnvironment: Boolean) : CommandExecutor {
+    constructor(root: Path) : this(root, true)
+
     private val workspace = JvmWorkspace(root)
 
     override suspend fun execute(
@@ -41,7 +43,9 @@ class JvmCommandExecutor(root: Path) : CommandExecutor {
         argv.addAll(args)
 
         val process = try {
-            ProcessBuilder(argv).directory(directory.toFile()).redirectErrorStream(false).start()
+            ProcessBuilder(argv).directory(directory.toFile()).apply {
+                if (!inheritEnvironment) retainProcessEnvironment()
+            }.start()
         } catch (error: IOException) {
             return@withContext ExecResult("", error.message.orEmpty(), 1, killed = false, truncated = false)
         } catch (error: SecurityException) {

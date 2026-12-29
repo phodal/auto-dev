@@ -122,6 +122,8 @@ flowchart TD
 
 **JVM CLI。** 解析工作区、会话目录和效果开关后，`LocalCodingAgent.open` 绑定真实路径、打开带写锁的会话目录，并按 `--allow-write` / `--allow-shell` 注册本地工具。默认授权器全部放行。随后 `runtime.prompt` 进入 `ExecutionHost`，再进入 `AgentSession.prompt`。项目技能和提示模板只在显式资源策略下展开。`--plugins` 在打开后 `reloadSources`，清单或装载失败会关闭已打开的会话。
 
+**离线检查。** `checks run` 复用 SQLite `DurableSession`、Host 授权和 `StoreTaskRunner`，在私有 Git 文件副本中执行显式选定的 Node 测试。`checks show` 与 `evidence show` 通过只读 SQLite 快照加载回执、任务和证据，核对当前工作区及外部报告。三个命令都在模型配置、插件装载和普通 Agent 创建前分流。见[检查协议](CHECKS.md)。
+
 **ACP。** `acp` 子命令用同一 `openAgent` 创建会话，授权器换成客户端逐次批准。读取直接允许。写入和进程必须先出现在启动效果里，再由客户端批准一次。客户端工作目录必须等于启动时绑定的工作区。转发的 MCP、额外根目录和配置覆盖会被拒绝。一次 ACP `prompt` 等到会话真正返回，期间可能跨过多次 `agent_end`。取消只停止当前 attempt。关闭会话时中止运行、等待结束并释放插件与目录锁。编辑器职责划分见[编辑器解耦设计](IDE-INDEPENDENCE.md)。
 
 **JS SDK。** `createAgentSession` 要求调用方给出模型或已有 Agent，默认只注册传入的工具，不经过 `ExecutionHost` 回执。需要 Pi 风格本机工具时显式导入 `trusted-local`。需要宿主授权、attempt ID 和插件图时使用 `ExtensionHost`，它包装同一份 `ExecutionHost`。

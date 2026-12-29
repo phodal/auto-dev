@@ -39,6 +39,23 @@ class SqliteDurableStoreTest {
         put("customType", "note")
     }
 
+    // Holds a real write transaction open on its own connection, then rolls it back.
+    private suspend fun beginHeldWrite(path: java.nio.file.Path, sessionId: String, block: suspend () -> Unit) {
+        java.sql.DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { held ->
+            held.autoCommit = true
+            held.createStatement().use { it.execute("BEGIN IMMEDIATE") }
+            try {
+                held.prepareStatement("UPDATE sessions SET seq = seq WHERE session_id = ?").use { statement ->
+                    statement.setString(1, sessionId)
+                    check(statement.executeUpdate() == 1) { "Write lock probe did not reach the row" }
+                }
+                block()
+            } finally {
+                held.createStatement().use { it.execute("ROLLBACK") }
+            }
+        }
+    }
+
     private fun fixture(test: suspend (SqliteDurableStore, java.nio.file.Path) -> Unit) = runTest {
         val dir = Files.createTempDirectory("autodev-sqlite-")
         val path = dir.resolve("autodev.sqlite")
@@ -145,6 +162,111 @@ class SqliteDurableStoreTest {
                 assertFailsWith<IllegalStateException> {
                     store.commit(first) { appendEntry(entry("stale", null)) }
                 }
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun readOnlyViewReadsActiveWalAndNeverWrites() = runTest {
+        val dir = Files.createTempDirectory("autodev-sqlite-readonly-")
+        try {
+            val path = dir.resolve("auto dev #1?x.sqlite")
+            SqliteDurableStore.open(path).use { writer ->
+                val lease = writer.acquire("sess1", "writer-a")
+                writer.bind(lease, binding, header)
+                writer.commit(lease) {
+                    appendEntry(entry("root", null))
+                    select("root")
+                    putUnknownReceipt(DurableReceipt("attempt", "c1", "sig", buildJsonObject { put("tool", "edit") }))
+                    putTask(
+                        TaskRecord(
+                            "task", "sess1", TaskKind.EXTENSION, replay = ReplayPolicy.SAFE,
+                            checkpoint = buildJsonObject { put("phase", "run") }, status = TaskStatus.RUNNING,
+                        )
+                    )
+                }
+                // A second writer slot is free in the database while the first writer still holds its lease.
+                writer.acquire("sess2", "writer-b").release()
+
+                SqliteDurableStore.openReadOnly(path).use { reader ->
+                    val snapshot = checkNotNull(reader.load("sess1"))
+                    assertEquals(listOf("root"), snapshot.entries.map { it.requiredText("id") })
+                    assertEquals("root", snapshot.leafId)
+                    assertEquals(1L, snapshot.seq)
+                    assertEquals(1L, snapshot.journalSeq)
+                    assertEquals(1L, reader.cursor("sess1")!!.seq)
+                    assertEquals(1L, reader.cursor("sess1")!!.journalSeq)
+                    assertEquals(listOf("c1"), reader.listReceipts("sess1").map { it.callId })
+                    assertEquals("c1", reader.lookupReceipt("sess1", "attempt", "c1")!!.callId)
+                    assertEquals(TaskStatus.RUNNING, reader.lookupTask("sess1", "task")!!.status)
+                    assertEquals(listOf("task"), reader.unfinishedTasks("sess1").map { it.id })
+
+                    // WAL readers use the last committed snapshot while another connection holds
+                    // a write transaction. The read-only view must remain usable and must not write.
+                    beginHeldWrite(path, "sess2") {
+                        SqliteDurableStore.openReadOnly(path).use { other ->
+                            assertEquals(1, checkNotNull(other.load("sess1")).entries.size)
+                        }
+                    }
+                    assertEquals(1, checkNotNull(reader.load("sess1")).entries.size)
+
+                    // Acquiring a lease would succeed on a writable connection, so this proves the view is read-only.
+                    assertFailsWith<IllegalStateException> { reader.acquire("sess2", "reader-writer") }
+                    assertFails { reader.commit(lease) { appendEntry(entry("rogue", "root")) } }
+                    assertFails { reader.claimReceipt(lease, DurableReceipt("attempt", "c2", "sig", buildJsonObject { })) }
+                    writer.commit(lease) { appendEntry(entry("child", "root")) }
+                    assertEquals(1, checkNotNull(reader.load("sess1")).entries.size)
+                    SqliteDurableStore.openReadOnly(path).use { newer ->
+                        assertEquals(2, checkNotNull(newer.load("sess1")).entries.size)
+                    }
+                }
+
+                // Closing the read-only view must not disturb the original writer.
+                assertEquals(listOf("root", "child"), writer.load("sess1")!!.entries.map { it.requiredText("id") })
+                lease.release()
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun readOnlyOpenRejectsMissingFilesAndSymbolicLinks() = runTest {
+        val dir = Files.createTempDirectory("autodev-sqlite-readonly-missing-")
+        try {
+            val missing = dir.resolve("nested/absent.sqlite")
+            assertFailsWith<IllegalArgumentException> { SqliteDurableStore.openReadOnly(missing) }
+            assertTrue(!Files.exists(missing) && !Files.exists(missing.parent))
+
+            val real = dir.resolve("real.sqlite")
+            SqliteDurableStore.open(real).use { it.acquire("sess1", "writer-a").release() }
+            val link = dir.resolve("link.sqlite")
+            Files.createSymbolicLink(link, real)
+            assertFailsWith<IllegalArgumentException> { SqliteDurableStore.openReadOnly(link) }
+            val dangling = dir.resolve("dangling.sqlite")
+            Files.createSymbolicLink(dangling, dir.resolve("nowhere.sqlite"))
+            assertFailsWith<IllegalArgumentException> { SqliteDurableStore.openReadOnly(dangling) }
+            assertTrue(Files.exists(real) && !Files.exists(dir.resolve("nowhere.sqlite")))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun readOnlyAcquireAndCommitCannotWrite() = runTest {
+        val dir = Files.createTempDirectory("autodev-sqlite-readonly-writes-")
+        try {
+            val path = dir.resolve("ro.sqlite")
+            SqliteDurableStore.open(path).use { writer ->
+                val lease = writer.acquire("sess1", "writer-a")
+                writer.bind(lease, binding, header)
+                SqliteDurableStore.openReadOnly(path).use { reader ->
+                    assertFails { reader.acquire("sess1", "other") }
+                    assertFails { reader.acquire("fresh", "other") }
+                    assertFails { reader.commit(lease) { appendEntry(entry("rogue", null)) } }
+                }
+                assertEquals(listOf(), writer.load("sess1")!!.entries.map { it.requiredText("id") })
+                assertNull(writer.load("fresh"))
+                lease.release()
             }
         } finally {
             dir.toFile().deleteRecursively()

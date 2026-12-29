@@ -106,3 +106,15 @@ python3 conformance/check-durable-baseline.py --require-postgres
 ```
 
 本地 macOS arm64 运行 12 模块 JVM 测试，XML 发现 962 项，全部通过。关键契约 35 项均已发现并执行。Host 和 Durable 在 Android Host、JS Node、Wasm Node、iOS arm64 模拟器各执行 119 项，Code Mode 另有 6 项 JS Node 测试。不同目标重复执行共享用例。Node 全量 1,043 项和 Chrome 3 项通过。Pi 固定版本主组、Schema、补充组分别通过 2,514、8,746、666 项，分别跳过 4、2、5 项。模型夹具与真实模型分开验证，`docs/test-scripts/autodev4-deepseek-smoke.py` 使用 DeepSeek Flash 完成读写、Shell、SQLite 跨 JVM 重开和凭据检查。未运行移动真机及跨机器 Worker。
+
+## C 和 D 阶段的执行证据与验证投影
+
+[检查命令与独立核对方法](CHECKS.md)给出可复现的失败、修改、通过及 JSON 导出流程。当前适用范围是本机 JVM、Git 文件副本、SQLite 和一个 Node 测试适配器。新的可信检查适配器可实现 `CheckRunner`，由宿主显式注入并授权。模型文本和普通 Shell 返回值都不会变成验证结果。
+
+| 边界 | 可核对的测试 |
+|---|---|
+| 任务、回执和证据引用在同一提交中生效 | `StoreTaskRunnerTest` 在内存验证正确签名、错误签名、迟到完成和跨会话引用。`CheckExecutionTest` 用 SQLite 重开和回滚。`PostgresContractTest` 在启用真实数据库时验证同一边界并重新连接读回 |
+| 新版本与失效报告 | `GitCheckInputsTest` 验证内容、执行位、删除、未跟踪路径和复制隔离。`CheckEvidenceTest` 验证缺失、互换、篡改以及身份不符。`NodeTestRunnerTest` 验证真实 Node 回调、跳过和空文件 |
+| 查询、重放和取消 | `SqliteDurableStoreTest` 验证 WAL 中同一读事务不会混入下一次提交。`conformance/cli-checks.test.mjs` 从发行物启动多个 JVM，核对版本变化、报告哈希、进程退出和一次外部效果 |
+
+PostgreSQL 在这里验证的是存储事务。CLI 检查只支持 SQLite。文件会话没有原子证据提交能力。本轮没有增加冷节点自动重建或跨机器 Worker 的外部结果核对。
