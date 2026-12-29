@@ -63,4 +63,4 @@ node examples/recoverable-checks/flash.mjs
 
 ## 范围
 
-示例编入 `gateway` 的 JVM 测试源集，复用 `ExecutionHost`、`DurableSession`、实际 `localTools`、CLI 和 Gateway。没有新增运行时模块或扩大 Code Mode 的权限。CLI 检查依赖可信的本机测试代码，不提供系统沙箱。本机 SQLite 存储重开、Host 重建和客户端重连有各自的证据。PostgreSQL 17 的存储契约通过[单独入口](../../DURABLE-GUARANTEES.md)验证。冷节点自动重建、跨机器 Worker、远端进程重启后的外部结果核对和移动真机仍未验收。
+示例编入 `gateway` 的 JVM 测试源集，复用 `ExecutionHost`、`DurableSession`、实际 `localTools`、CLI 和 Gateway。没有新增运行时模块或扩大 Code Mode 的权限。CLI 检查依赖可信的本机测试代码，不提供系统沙箱。本机 SQLite 存储重开、Host 重建和客户端重连有各自的证据。PostgreSQL 17 的存储契约通过[单独入口](../../docs/DURABLE-GUARANTEES.md)验证。冷节点自动重建、跨机器 Worker、远端进程重启后的外部结果核对和移动真机仍未验收。

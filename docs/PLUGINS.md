@@ -4,7 +4,7 @@ KMP `ExecutionHost` 在进程内加载受信插件。`PluginGrant` 在创建时�
 
 只加载你信任的插件。类加载隔离和模块边界只限制发现范围。JS 模块在 Node 中以当前用户权限运行，Java 扩展拥有当前进程权限。CLI 帮助也会提醒这一点。
 
-以下命令均从仓库根目录执行。CLI 发行物在 `cli/build/install/autodev3`，命令名仍是 `autodev3`。模型配置仍用 `AUTODEV3_MODEL`、`AUTODEV3_BASE_URL`、`AUTODEV3_API`、`AUTODEV3_API_KEY`。JS 宿主入口是 [`host/js/index.mjs`](host/js/index.mjs)。SDK 显式加载器是 [`coding-agent/js/extensions.mjs`](coding-agent/js/extensions.mjs)。Pi 风格发现入口是 [`coding-agent/js/trusted-extensions.mjs`](coding-agent/js/trusted-extensions.mjs)。
+以下命令均从仓库根目录执行。CLI 发行物在 `cli/build/install/autodev3`，命令名仍是 `autodev3`。模型配置仍用 `AUTODEV3_MODEL`、`AUTODEV3_BASE_URL`、`AUTODEV3_API`、`AUTODEV3_API_KEY`。JS 宿主入口是 [`host/js/index.mjs`](../host/js/index.mjs)。SDK 显式加载器是 [`coding-agent/js/extensions.mjs`](../coding-agent/js/extensions.mjs)。Pi 风格发现入口是 [`coding-agent/js/trusted-extensions.mjs`](../coding-agent/js/trusted-extensions.mjs)。
 
 ## 入口
 
@@ -16,7 +16,7 @@ KMP `ExecutionHost` 在进程内加载受信插件。`PluginGrant` 在创建时�
 
 宿主命令只作为宿主能力存在。把 `/echo ping` 交给 CLI `prompt` 会进入模型回合，未配置模型时退出码为 2。SDK 会话把同一文本当作扩展命令，返回 `handled`。
 
-`createExtensionResourceLoader`、`loadExtensions` 和 `ExtensionHost` 只使用显式配置。`discoverAndLoadExtensions` 扫描项目与用户的扩展目录。[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 也会自动发现资源，默认扫描 `agentDir/extensions`，信任项目后还会扫描 `cwd/.pi/extensions`。
+`createExtensionResourceLoader`、`loadExtensions` 和 `ExtensionHost` 只使用显式配置。`discoverAndLoadExtensions` 扫描项目与用户的扩展目录。[DefaultResourceLoader](../coding-agent/js/trusted-resources.mjs) 也会自动发现资源，默认扫描 `agentDir/extensions`，信任项目后还会扫描 `cwd/.pi/extensions`。
 
 ## 授权、生命周期与停止
 
@@ -40,7 +40,7 @@ KMP `ExecutionHost` 在进程内加载受信插件。`PluginGrant` 在创建时�
 | JS | `BUNDLED` `JS_MODULE` |
 | Wasm、iOS、Android | 仅 `BUNDLED` |
 
-移动端和 Wasm 用 [`BundledPluginCatalog`](host/src/commonMain/kotlin/cc/unitmesh/autodev/host/plugins/BundledPluginCatalog.kt) 按精确 `id@version` 选择编译进应用的插件。路径、版本范围和策略对象都会被拒绝。`[]` 卸载全部插件。每次激活得到新状态，用 `onDispose` 释放。
+移动端和 Wasm 用 [`BundledPluginCatalog`](../host/src/commonMain/kotlin/cc/unitmesh/autodev/host/plugins/BundledPluginCatalog.kt) 按精确 `id@version` 选择编译进应用的插件。路径、版本范围和策略对象都会被拒绝。`[]` 卸载全部插件。每次激活得到新状态，用 `onDispose` 释放。
 
 会话内切换替换整张插件图。Kotlin 用 `reloadPlugins` `reloadSources`。JS 用 `reload`。进行中的 prompt 或命令继续使用旧工具、旧命令、旧订阅、旧路由和旧版本号，结束后才发布候选。失败或取消时回滚候选并保留上一版。过期句柄的 `dispose()` 返回 false。授权集合不能在会话中途放宽。激活结束后再注册会失败。
 
@@ -72,7 +72,7 @@ CLI 与 ACP 共用清单里的 `routing`。顶层允许 `plugins` 与 `routing`�
 
 ## 可复制的离线命令
 
-从仓库根目录执行以下命令。三个 Node 示例都先使用 [.node-version](.node-version) 指定的版本，并构建 Kotlin/JS 库。Java 示例先安装 CLI 发行物。
+从仓库根目录执行以下命令。三个 Node 示例都先使用 [.node-version](../.node-version) 指定的版本，并构建 Kotlin/JS 库。Java 示例先安装 CLI 发行物。
 
 ```sh
 ./gradlew jsNodeDevelopmentLibraryDistribution
@@ -84,7 +84,7 @@ SDK 虚拟模型示例使用内存 faux provider，不访问外部服务。
 node examples/plugins/sdk/run.mjs
 ```
 
-[`choose-model.mjs`](examples/plugins/sdk/choose-model.mjs) 注册 `workspace/auto`。`thinkingLevel` 为 `high` 时路由到 `offline/deep`，否则到 `offline/quick`。成功时打印 `low auto -> quick quick` 与 `high auto -> deep deep`。
+[`choose-model.mjs`](../examples/plugins/sdk/choose-model.mjs) 注册 `workspace/auto`。`thinkingLevel` 为 `high` 时路由到 `offline/deep`，否则到 `offline/quick`。成功时打印 `low auto -> quick quick` 与 `high auto -> deep deep`。
 
 宿主路由示例只使用内存流。
 
@@ -92,7 +92,7 @@ node examples/plugins/sdk/run.mjs
 node examples/plugins/route-demo.mjs
 ```
 
-构造参数给出 `pluginGrants[].virtualModels` 与 `modelTargets`。[`model-router.mjs`](examples/plugins/model-router.mjs) 在批准目标里于 `offline/small` 与 `offline/large` 之间切换。成功时打印 `one -> offline/small` 与 `two -> offline/large`。
+构造参数给出 `pluginGrants[].virtualModels` 与 `modelTargets`。[`model-router.mjs`](../examples/plugins/model-router.mjs) 在批准目标里于 `offline/small` 与 `offline/large` 之间切换。成功时打印 `one -> offline/small` 与 `two -> offline/large`。
 
 Pi 风格发现示例走 `trusted-extensions.mjs`。
 
@@ -100,9 +100,9 @@ Pi 风格发现示例走 `trusted-extensions.mjs`。
 node examples/plugins/standalone/run.mjs
 ```
 
-它要求显式 `cwd` 与 `agentDir`，并设置 `sdkImport: true`。[`local.mjs`](examples/plugins/standalone/extensions/local.mjs) 从 `@earendil-works/pi-coding-agent` 读取 `getAgentDir()`。成功时打印 `standalone local.mjs hello` 以及绑定目录。
+它要求显式 `cwd` 与 `agentDir`，并设置 `sdkImport: true`。[`local.mjs`](../examples/plugins/standalone/extensions/local.mjs) 从 `@earendil-works/pi-coding-agent` 读取 `getAgentDir()`。成功时打印 `standalone local.mjs hello` 以及绑定目录。
 
-Java 示例使用 `cli/build/install/autodev3` 中的发行物。编译 Java 命令示例并打成自包含 JAR 之前，先运行 `:cli:installDist` 生成该目录。完整构建说明见 [README.zh-CN.md](README.zh-CN.md)。
+Java 示例使用 `cli/build/install/autodev3` 中的发行物。编译 Java 命令示例并打成自包含 JAR 之前，先运行 `:cli:installDist` 生成该目录。完整构建说明见[使用说明](usage.md)。
 
 ```sh
 ./gradlew :cli:installDist
@@ -120,9 +120,9 @@ CLI="$PWD/cli/build/install/autodev3/bin/autodev3"
 "$CLI" --plugins build/plugin-demo/plugins.json --workspace "$PWD" --command echo -- ping
 ```
 
-[`CommandExtension.java`](examples/plugins/java-command/CommandExtension.java) 实现 `JavaExtension`，在 `activate` 中 `registerCommand`。空参数时回显工作区路径。[`plugins.json`](examples/plugins/java-command/plugins.json) 只授予 `echo`。`META-INF/services/cc.unitmesh.autodev.host.jvm.plugins.JavaExtension` 必须恰好列出一个由该 JAR 提供的实现。JAR 不得声明 `Class-Path` 或 `META-INF/INDEX.LIST`。打开时宿主复制快照，因此可以原子替换原文件。`--list-commands` 与 `--command` 必须带 `--plugins`，二者互斥，也不能与 ACP、`--env-file`、`--session`、`--state-dir` 同用。该入口不读模型配置，不写会话文件。清单须为普通文件，不超过 64 KiB。`jar` 相对清单所在目录解析。清单无效时退出码为 2。
+[`CommandExtension.java`](../examples/plugins/java-command/CommandExtension.java) 实现 `JavaExtension`，在 `activate` 中 `registerCommand`。空参数时回显工作区路径。[`plugins.json`](../examples/plugins/java-command/plugins.json) 只授予 `echo`。`META-INF/services/cc.unitmesh.autodev.host.jvm.plugins.JavaExtension` 必须恰好列出一个由该 JAR 提供的实现。JAR 不得声明 `Class-Path` 或 `META-INF/INDEX.LIST`。打开时宿主复制快照，因此可以原子替换原文件。`--list-commands` 与 `--command` 必须带 `--plugins`，二者互斥，也不能与 ACP、`--env-file`、`--session`、`--state-dir` 同用。该入口不读模型配置，不写会话文件。清单须为普通文件，不超过 64 KiB。`jar` 相对清单所在目录解析。清单无效时退出码为 2。
 
-Java 路由器按同样步骤编译 [`RouterExtension.java`](examples/plugins/java-router/RouterExtension.java)，清单改用 [`examples/plugins/java-router/plugins.json`](examples/plugins/java-router/plugins.json)。该清单授予 `router/auto`，并把 `thinkingLevel` 设为 `high`，路由器选择 `large`。真正发请求的 CLI 或 ACP 还需要已配置的 `AUTODEV3_MODEL` 与 `AUTODEV3_BASE_URL`，会访问所配置的模型地址。
+Java 路由器按同样步骤编译 [`RouterExtension.java`](../examples/plugins/java-router/RouterExtension.java)，清单改用 [`examples/plugins/java-router/plugins.json`](../examples/plugins/java-router/plugins.json)。该清单授予 `router/auto`，并把 `thinkingLevel` 设为 `high`，路由器选择 `large`。真正发请求的 CLI 或 ACP 还需要已配置的 `AUTODEV3_MODEL` 与 `AUTODEV3_BASE_URL`，会访问所配置的模型地址。
 
 ```sh
 mkdir -p build/plugin-demo/router-classes
@@ -135,19 +135,19 @@ cp examples/plugins/java-router/plugins.json build/plugin-demo/java-router.json
 
 ACP 同样接受 `--plugins`。写入工具还须同时满足启动时的 `--allow-write` 与客户端逐次批准。ACP 不提供离线命令入口。
 
-工具 JAR 仍按同样步骤编译 [`WorkspaceExtension.java`](examples/plugins/java/WorkspaceExtension.java)，清单改用 `examples/plugins/plugins.json`。观察事件时把 `observeEvents` 设为 true。拦截工具时把 `interceptTools` 写成含 `workspace_name` 的数组。Java 工具与钩子都返回 `CompletionStage`。`JavaToolCall.update` 可从任意线程发送进度 JSON。Java 路由器实现 `JavaModelRouter`，请求 JSON 不含消息、端点、headers、凭据和中止信号。
+工具 JAR 仍按同样步骤编译 [`WorkspaceExtension.java`](../examples/plugins/java/WorkspaceExtension.java)，清单改用 `examples/plugins/plugins.json`。观察事件时把 `observeEvents` 设为 true。拦截工具时把 `interceptTools` 写成含 `workspace_name` 的数组。Java 工具与钩子都返回 `CompletionStage`。`JavaToolCall.update` 可从任意线程发送进度 JSON。Java 路由器实现 `JavaModelRouter`，请求 JSON 不含消息、端点、headers、凭据和中止信号。
 
 ## Node 文件、Pi 别名与权限
 
 `ExtensionHost` 与 SDK `resourceLoader` 的默认导入器只接受本地 `.mjs` `.js` ESM 路径或内联工厂。远程 URL、目录、CommonJS、`.ts`，以及指向不支持格式的符号链接都会被拒绝。`trusted-extensions.mjs` 发现 `.ts` `.js` `.mjs`，再用 Node 原生 `import` 加载。当前 Node 能导入只含可擦除类型的 `.ts`。宿主导入器和 `resourceLoader` 仍拒绝 `.ts`。
 
-`discoverAndLoadExtensions` 与 `loadExtensions` 默认不安装 Pi 包别名。扩展若 `import "@earendil-works/pi-coding-agent"`，必须由宿主传入 `sdkImport: true`。此时入口模块可解析到 [`trusted-sdk.mjs`](coding-agent/js/trusted-sdk.mjs)，`getAgentDir()` 返回宿主传入的 `agentDir`，不读进程环境。祖先目录里若已有可解析的实体包，实体包优先。`sdkImport` 需要 Node `registerHooks`。发现过程使用 `existsSync` `lstatSync` `statSync` `readdirSync` `readFileSync` `realpathSync`。以 `node --permission` 启动时，必须再用 `--allow-fs-read` 放开 SDK、示例和扩展文件，否则在读取模块时失败。这些开关只约束 Node 文件系统 API，加载完成后的插件代码仍按进程权限运行。
+`discoverAndLoadExtensions` 与 `loadExtensions` 默认不安装 Pi 包别名。扩展若 `import "@earendil-works/pi-coding-agent"`，必须由宿主传入 `sdkImport: true`。此时入口模块可解析到 [`trusted-sdk.mjs`](../coding-agent/js/trusted-sdk.mjs)，`getAgentDir()` 返回宿主传入的 `agentDir`，不读进程环境。祖先目录里若已有可解析的实体包，实体包优先。`sdkImport` 需要 Node `registerHooks`。发现过程使用 `existsSync` `lstatSync` `statSync` `readdirSync` `readFileSync` `realpathSync`。以 `node --permission` 启动时，必须再用 `--allow-fs-read` 放开 SDK、示例和扩展文件，否则在读取模块时失败。这些开关只约束 Node 文件系统 API，加载完成后的插件代码仍按进程权限运行。
 
 ### 显式命令和安装权限
 
-`pi.exec(command, args, options)` 默认拒绝执行。受信宿主可以把 [execCommand](coding-agent/js/exec.mjs) 传给加载器，也可以传入限制命令和参数的函数。加载器的生命周期和调用方的取消信号都会传给它。授予进程能力前需评估插件本身，进程内模块可以自行导入 Node API。
+`pi.exec(command, args, options)` 默认拒绝执行。受信宿主可以把 [execCommand](../coding-agent/js/exec.mjs) 传给加载器，也可以传入限制命令和参数的函数。加载器的生命周期和调用方的取消信号都会传给它。授予进程能力前需评估插件本身，进程内模块可以自行导入 Node API。
 
-[DefaultResourceLoader](coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它核对 npm 包名、版本范围和清单路径。对指定 Git 引用的包，还会在本地核对 `HEAD` 与分支、标签或提交号。支持 `packed-refs` 记录的目标提交，也可在包目录内按对象 ID 校验并展开最多八层带注释的松散标签，每个对象压缩前后均限 64 KiB。自定义文件系统需显式提供 `readLooseGitObject` 才能读取松散对象。如果缓存核验需要一个未记录于 `packed-refs` 的目标提交，而对应标签对象仅存在于 pack 文件中，核验会拒绝该标签。未找到引用、无法在包目录内核对引用或版本不匹配时，都按缺失处理。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
+[DefaultResourceLoader](../coding-agent/js/trusted-resources.mjs) 从显式指定的 `cwd` 和 `agentDir` 加载资源。[DefaultPackageManager](../coding-agent/js/package-manager.mjs) 解析本地路径、npm 与 Git 来源。它核对 npm 包名、版本范围和清单路径。对指定 Git 引用的包，还会在本地核对 `HEAD` 与分支、标签或提交号。支持 `packed-refs` 记录的目标提交，也可在包目录内按对象 ID 校验并展开最多八层带注释的松散标签，每个对象压缩前后均限 64 KiB。自定义文件系统需显式提供 `readLooseGitObject` 才能读取松散对象。如果缓存核验需要一个未记录于 `packed-refs` 的目标提交，而对应标签对象仅存在于 pack 文件中，核验会拒绝该标签。未找到引用、无法在包目录内核对引用或版本不匹配时，都按缺失处理。缺失时，包管理器只有在 `onMissing` 返回 `"install"` 且宿主提供 `installPackage` 时才请求安装。给受信资源加载器注入安装回调本身就授予缺失时安装的权限。安装位置和联网策略由宿主负责。
 
 宿主提供自定义安装目录时，返回绝对路径。包管理器在当前实例内按来源、版本与作用域记录该目录，后续解析先核对它，再检查默认缓存。`getInstalledPath` 与 Pi 一样可以返回已存在的目录，是否能加载其中的扩展以 `resolve` 校验为准。内置 `SettingsManager` 在锁内读取最新的包列表并应用变更，写回失败会抛错。自定义存储如需支持并发编辑，应提供同步的 `editPackages`，仅提供读取和设置方法时由宿主管理并发。
 
@@ -183,4 +183,4 @@ catalog.sources("""["commands@1.0"]""")
 | Java | 无 ServiceLoader JAR 入口 | JVM 通过清单打开自包含 JAR |
 | 隔离 | 扩展在进程内运行 | 同样不是沙箱 |
 
-Pi 的 `extensions-discovery`、`extensions-runner` 与 `virtual-models` 描述会话扩展和 SDK 路由。宿主钩子见 [`conformance/contracts/extension-hooks.spec.mjs`](conformance/contracts/extension-hooks.spec.mjs)。命令与离线 CLI 见 [`conformance/extension-commands.test.mjs`](conformance/extension-commands.test.mjs)、[`conformance/cli-commands.test.mjs`](conformance/cli-commands.test.mjs)。发现与别名见 [`conformance/sdk-extension-discovery.test.mjs`](conformance/sdk-extension-discovery.test.mjs)、[`conformance/sdk-import-map.test.mjs`](conformance/sdk-import-map.test.mjs)。宿主路由见 [`conformance/extension-host-lifetime.test.mjs`](conformance/extension-host-lifetime.test.mjs)。Java 路由清单见 [`conformance/cli-java-router.test.mjs`](conformance/cli-java-router.test.mjs)。SIGINT 见 [`conformance/cli-command-shutdown.test.mjs`](conformance/cli-command-shutdown.test.mjs)。
+Pi 的 `extensions-discovery`、`extensions-runner` 与 `virtual-models` 描述会话扩展和 SDK 路由。宿主钩子见 [`conformance/contracts/extension-hooks.spec.mjs`](../conformance/contracts/extension-hooks.spec.mjs)。命令与离线 CLI 见 [`conformance/extension-commands.test.mjs`](../conformance/extension-commands.test.mjs)、[`conformance/cli-commands.test.mjs`](../conformance/cli-commands.test.mjs)。发现与别名见 [`conformance/sdk-extension-discovery.test.mjs`](../conformance/sdk-extension-discovery.test.mjs)、[`conformance/sdk-import-map.test.mjs`](../conformance/sdk-import-map.test.mjs)。宿主路由见 [`conformance/extension-host-lifetime.test.mjs`](../conformance/extension-host-lifetime.test.mjs)。Java 路由清单见 [`conformance/cli-java-router.test.mjs`](../conformance/cli-java-router.test.mjs)。SIGINT 见 [`conformance/cli-command-shutdown.test.mjs`](../conformance/cli-command-shutdown.test.mjs)。

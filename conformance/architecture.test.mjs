@@ -75,3 +75,35 @@ test("tracked Runtime sources and automation have no legacy product dependencies
     }
   }
 });
+
+test("root documentation stays focused and relative markdown links resolve", () => {
+  const allowedRootMarkdown = new Set([
+    "README.md", "README.en.md", "NOTICE.md", "CHANGELOG.md", "AGENTS.md", "AGENTS.md.example",
+  ]);
+  const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+  const rootMarkdown = tracked.filter(file => !file.includes("/") && /\.md(?:\.example)?$/.test(file));
+  assert.deepEqual(rootMarkdown.sort(), [...allowedRootMarkdown].sort());
+  for (const file of [
+    "docs/README.md", "docs/usage.md", "docs/usage.en.md", "docs/ARCHITECTURE.md", "docs/CHECKS.md",
+    "docs/CODEMODE.md", "docs/CONFORMANCE.md", "docs/DURABLE-GUARANTEES.md", "docs/GRADLE-PARALLEL.md",
+    "docs/IDE-INDEPENDENCE.md", "docs/PLUGINS.md", "docs/RESTRUCTURE-VALIDATION.md",
+  ]) {
+    assert.equal(existsSync(path.join(root, file)), true, file);
+  }
+  assert.equal(existsSync(path.join(root, "README.zh-CN.md")), false);
+
+  const markdownFiles = tracked.filter(file => file.endsWith(".md") || file.endsWith(".md.example"));
+  const linkPattern = /!?\[[^\]]*]\(([^)]+)\)/g;
+  for (const file of markdownFiles) {
+    if (!existsSync(path.join(root, file))) continue;
+    const text = read(file);
+    for (const match of text.matchAll(linkPattern)) {
+      const href = match[1].trim().replace(/^<|>$/g, "");
+      if (!href || href.startsWith("#") || href.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(href)) continue;
+      const target = decodeURIComponent(href.split("#")[0].split("?")[0]);
+      if (!target) continue;
+      const resolved = path.resolve(path.dirname(path.join(root, file)), target);
+      assert.equal(existsSync(resolved), true, `${file} -> ${href}`);
+    }
+  }
+});

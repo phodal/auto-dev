@@ -4,7 +4,7 @@
 
 - 仓库只保留独立的 AutoDev 4 Runtime。旧 IDEA 插件、`mpp-*` 和 `xiuper-*` 产品已移除。
 - 仓库根目录是唯一的 Gradle 工程，直接使用根目录的 Wrapper、构建脚本和版本目录。
-- 修改前阅读 `ARCHITECTURE.md`。模块依赖遵守其中的有向图，禁止回引 IntelliJ、PSI、Jewel 或旧内核。
+- 修改前阅读 `docs/ARCHITECTURE.md`。模块依赖遵守其中的有向图，禁止回引 IntelliJ、PSI、Jewel 或旧内核。
 - `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 保持 Kotlin Multiplatform 边界，考虑 JVM、Android、iOS、JS、Wasm。
 - JDBC 存储、Gateway、Worker 和 CLI 留在 JVM 模块。ACP SDK 限定在 CLI，编辑器通过协议连接。
 - 工具通过端口访问文件、进程、授权和回执。新平台通过注入实现扩展，保留明确的能力错误。

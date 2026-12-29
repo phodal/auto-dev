@@ -1,4 +1,6 @@
-# AutoDev 4
+# 使用说明
+
+[首页](../README.md) · [English guide](usage.en.md) · [文档目录](README.md)
 
 这是在 AutoDev 仓库中独立构建的 Kotlin Multiplatform 编码智能体。运行循环、会话树、工具和模型协议按 [Pi 1.12.0](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008) 的行为重新实现。JVM CLI 可以直接对本地项目工作，也可以作为 [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) 进程运行。旧版客户端与内核已移除，用户机器上的配置与会话保持原样。工程位于仓库根目录，可执行文件保留 `autodev3`，环境变量保留 `AUTODEV3_` 前缀。
 
@@ -6,9 +8,7 @@
 - [动态插件](PLUGINS.md)包含 Java JAR、Node ESM、浏览器模块表和各端内置插件的示例。Java 命令示例可完全离线运行。
 - [编辑器接入](IDE-INDEPENDENCE.md)给出 ACP 配置、能力和限制。
 - [并行构建实测](GRADLE-PARALLEL.md)记录对照条件、缓存命中、耗时和 CI 分片建议。
-- [Pi 兼容性](CONFORMANCE.md)列出对照版本、验证范围和未覆盖项。[第三方声明](NOTICE.md)随 CLI 一同分发。
-
-[English guide](README.en.md)
+- [Pi 兼容性](CONFORMANCE.md)列出对照版本、验证范围和未覆盖项。[第三方声明](../NOTICE.md)随 CLI 一同分发。
 
 ## 从本地项目开始
 
@@ -46,7 +46,7 @@ CLI 和 ACP 要求服务使用 HTTPS，本机回环地址也允许 HTTP。API �
 
 ### 使用 DeepSeek
 
-仓库根目录的 [配置模板](.env.example)使用 [DeepSeek 的 OpenAI 兼容接口](https://api-docs.deepseek.com/)。首次使用时在本机复制到同目录的 `.env`，填写 `DEEPSEEK_API_KEY`，按账户可用模型调整 `AUTODEV3_MODEL`。以下命令从仓库根目录运行，会向配置的服务发送请求。
+仓库根目录的 [配置模板](../.env.example)使用 [DeepSeek 的 OpenAI 兼容接口](https://api-docs.deepseek.com/)。首次使用时在本机复制到同目录的 `.env`，填写 `DEEPSEEK_API_KEY`，按账户可用模型调整 `AUTODEV3_MODEL`。以下命令从仓库根目录运行，会向配置的服务发送请求。
 
 ```sh
 "$AUTODEV3_BIN" --env-file .env --workspace "$repo" -- '读取 README 并列出验证命令'
@@ -69,7 +69,7 @@ CLI 和 ACP 只会读取显式指定的配置文件。传入 `--env-file` 时，
 
 ## 本地离线示例
 
-下列命令不访问模型服务。先完成 `:cli:installDist`。Node 示例还需要 `./gradlew jsNodeDevelopmentLibraryDistribution`，以及 [`.node-version`](.node-version) 指定的 Node。
+下列命令不访问模型服务。先完成 `:cli:installDist`。Node 示例还需要 `./gradlew jsNodeDevelopmentLibraryDistribution`，以及 [`.node-version`](../.node-version) 指定的 Node。
 
 ### Java 命令插件
 
@@ -98,7 +98,7 @@ node examples/plugins/standalone/run.mjs
 
 ## 嵌入 Node 宿主
 
-使用 [固定的 Node 版本](.node-version)。下面的命令仍从仓库根目录执行，沿用前面的环境。基础 SDK 默认只注册调用方提供的工具。示例使用内存会话，由宿主明确选择读取能力。
+使用 [固定的 Node 版本](../.node-version)。下面的命令仍从仓库根目录执行，沿用前面的环境。基础 SDK 默认只注册调用方提供的工具。示例使用内存会话，由宿主明确选择读取能力。
 
 ```sh
 ./gradlew --max-workers=2 jsNodeDevelopmentLibraryDistribution
@@ -124,9 +124,9 @@ try {
 JS
 ```
 
-[基础 SDK](coding-agent/js/index.mjs) 可注入 `streamFn`、工具及存储。[会话运行时](coding-agent/js/runtime.mjs) 支持新建、切换、导入、分叉和释放。Node 的工具工厂面向受信的宿主，根目录参数决定相对路径基准。若要访问不可信仓库，需要注入受限文件端口或使用 JVM Host。单独导入 [trusted-local](coding-agent/js/trusted-local.mjs) 会启用 Pi 风格的本机工具与 Bash。请检查宿主的可用工具、会话目录与项目资源策略。
+[基础 SDK](../coding-agent/js/index.mjs) 可注入 `streamFn`、工具及存储。[会话运行时](../coding-agent/js/runtime.mjs) 支持新建、切换、导入、分叉和释放。Node 的工具工厂面向受信的宿主，根目录参数决定相对路径基准。若要访问不可信仓库，需要注入受限文件端口或使用 JVM Host。单独导入 [trusted-local](../coding-agent/js/trusted-local.mjs) 会启用 Pi 风格的本机工具与 Bash。请检查宿主的可用工具、会话目录与项目资源策略。
 
-Kotlin 宿主可参考 [本地会话入口](host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/jvm/LocalCodingAgent.kt) 和[只读审查插件](host/src/jvmTest/kotlin/cc/unitmesh/autodev/host/jvm/LocalPluginTest.kt)。`PluginGrant` 限定工具、作用范围和订阅权限，重载失败时保留现有版本。进程内插件本身必须可信。
+Kotlin 宿主可参考 [本地会话入口](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/jvm/LocalCodingAgent.kt) 和[只读审查插件](../host/src/jvmTest/kotlin/cc/unitmesh/autodev/host/jvm/LocalPluginTest.kt)。`PluginGrant` 限定工具、作用范围和订阅权限，重载失败时保留现有版本。进程内插件本身必须可信。
 
 ## 构建与验证
 
@@ -148,7 +148,7 @@ node --test --test-timeout=60000 conformance/*.test.mjs
 
 ## 版本选择
 
-版本由[版本目录](gradle/libs.versions.toml)、[Wrapper](gradle/wrapper/gradle-wrapper.properties)和[Node 版本](.node-version)固定。升级时同时核对 [KMP 兼容表](https://kotlinlang.org/docs/multiplatform/multiplatform-compatibility-guide.html) 和 [Android KMP 插件说明](https://developer.android.com/kotlin/multiplatform/plugin)。
+版本由[版本目录](../gradle/libs.versions.toml)、[Wrapper](../gradle/wrapper/gradle-wrapper.properties)和[Node 版本](../.node-version)固定。升级时同时核对 [KMP 兼容表](https://kotlinlang.org/docs/multiplatform/multiplatform-compatibility-guide.html) 和 [Android KMP 插件说明](https://developer.android.com/kotlin/multiplatform/plugin)。
 
 | 层 | 选型 | 原因 |
 |---|---|---|
