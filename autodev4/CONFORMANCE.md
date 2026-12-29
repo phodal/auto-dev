@@ -1,5 +1,7 @@
 # 对照 Pi 的执行行为
 
+本地 Durable 测试发现、后端契约和恢复边界见[保证与验收基线](DURABLE-GUARANTEES.md)。
+
 基准是 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游 TypeScript 原测保持不动，由[运行器](conformance/run.mjs)按[套件清单](conformance/suites.mjs)分别驱动 Pi 与 Kotlin/JS 产物，再比较用例名和通过或跳过状态。结果只覆盖已选入的公开行为。平台加载与授权见[架构](ARCHITECTURE.md)和[插件指南](PLUGINS.md)。JVM 入口仍是 `autodev3`，环境变量前缀仍是 `AUTODEV3_`。
 
 下表记录同一批用例在 Pi 与 Kotlin/JS 上的执行结果。各栏分开统计，部分数据有重叠。
