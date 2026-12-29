@@ -76,7 +76,7 @@ jobs:
         run: ./gradlew :gateway:recoverableChecks
 
       - name: Verify architecture boundaries
-        run: node --test conformance/architecture.test.mjs
+        run: node --test conformance/architecture.test.mjs conformance/order-checks.test.mjs
 
       - name: Install ACP test client
         run: npm ci --prefix conformance --ignore-scripts --no-audit --no-fund
