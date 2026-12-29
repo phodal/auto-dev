@@ -8,6 +8,7 @@ import cc.unitmesh.autodev.durable.MemoKey
 import cc.unitmesh.autodev.durable.ReceiptMutation
 import cc.unitmesh.autodev.durable.ReplayPolicy
 import cc.unitmesh.autodev.durable.SessionLease
+import cc.unitmesh.autodev.durable.SessionLeaseHeldException
 import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
@@ -94,9 +95,10 @@ class PostgresContractTest {
             assertEquals(taskId, runnerA.claim(first, taskId)?.id)
 
             PostgresDurableStore.open(url) { now }.use { writerB ->
-                assertFailsWith<IllegalStateException> {
+                val conflict = assertFailsWith<SessionLeaseHeldException> {
                     writerB.acquire(sessionId, "writer-b", LEASE_MILLIS)
                 }
+                assertEquals("Session already has an active writer", conflict.message)
                 now = LEASE_T0 + LEASE_MILLIS + 1
                 val second = writerB.acquire(sessionId, "writer-b", LEASE_MILLIS)
                 assertTrue(second.token.value > first.token.value)

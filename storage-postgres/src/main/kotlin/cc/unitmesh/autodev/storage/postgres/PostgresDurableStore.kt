@@ -123,7 +123,7 @@ class PostgresDurableStore private constructor(
             val session = checkNotNull(readSession(sessionId, lock = true))
             val now = nowMillis()
             val held = session.leaseOwner != null && session.leaseExpiresAt > now
-            check(!held || session.leaseOwner == owner) { "Session already has an active writer" }
+            if (held && session.leaseOwner != owner) throw SessionLeaseHeldException()
             val token = session.fencingToken + 1
             val expiry = now + ttlMillis
             connection.prepareStatement(

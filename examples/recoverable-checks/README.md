@@ -18,7 +18,7 @@ Gradle 会构建并安装 CLI。每次运行创建一个 `build/recoverable-chec
 | `fail` | `COMPLETED` | `failed` | 故意把减法改成乘法，两项仍失败。重启后修复次数已用完 |
 | `crash` | `COMPLETED` | `inconclusive` | 编辑已生效，回执尚未提交时 JVM 硬退出。新 JVM 沿用原请求，编辑任务为 `INTERRUPTED`，结果保留 `Unknown`。第二轮测试通过两项，仍无法确认整个任务 |
 | `cancel` | `CANCELLED` | `inconclusive` | 第二轮运行专用阻塞测试 `hold.mjs`。收到子进程 PID 后向 CLI 发 SIGTERM，核对进程退出和连接关闭。原编号与新编号都不能重试未决操作 |
-| `reconnect` | `COMPLETED` | `passed` | 客户端收到已有日志的快照后断开，独立 JVM 执行修改。携带 `Last-Event-ID` 重连，逐行对照 SQLite 检查新增日志和分支选择 |
+| `reconnect` | `COMPLETED` | `passed` | 客户端收到已有日志的快照后断开，独立 JVM 执行修改。先重连核对只改变选择的事件，再携带新的 `Last-Event-ID` 重连，逐行对照 SQLite 检查新增日志和最终选择 |
 
 以上五种预期都满足时，示例命令才退出 0。每个场景的 `acceptance` 均为 `not_assessed`，业务验收仍需单独决定。
 
@@ -35,9 +35,9 @@ cat "$run/crash/boundary.json" "$run/crash/repair.json"
 
 - `initial.json` 记录 `not_run`。`before.json` 是第一次失败。`after-edit.json` 显示旧版本的结论失效。`evidence.json` 由新 JVM 在最后一次重开后用 `evidence show --json` 导出，保留各轮命令、版本、计数、回执引用和未决操作。
 - `verify.mjs` 从 Git 的 HEAD 对象重算旧版本，从磁盘字节重算新版本。它在 SQLite 只读事务中核对任务、回执、修复预算和证据文档，并根据调用身份重算 `state/reports/` 下的文件名、字节数和 SHA-256。取消轮没有完成报告。
-- `repair.json` 记录编辑任务和请求身份。`edits.txt` 每次调度编辑会追加一个 `x`，仅供外部计数。`retry.log` 记录另一 JVM 再次请求修复时，持久预算如何阻止第二次修改。预算在受租约保护的事务中预留一次，崩溃后不会退还。
-- `crash/boundary.json` 记录退出前的原请求、尝试和调用编号。`crash/crash.json` 是恢复前只读查询的结果。子进程在真实编辑返回后调用 `Runtime.halt(137)`。只有该写者使用可控时间，新进程可立即接管过期租约。恢复依据持久化提交和回执，计数文件和故障标记不参与判定。
-- `cancel/running.json`、`cancel/cancellation.json` 和 `cancel/effect.txt` 分别给出运行中状态、实际退出观测和外部效果次数。`reconnect/reconnect.json` 保存收到的快照、增量及游标。独立复核脚本逐条比对日志，重复或缺失都报错。
+- `repair.json` 记录编辑任务和请求身份。`edits.txt` 每次调度编辑会追加一个 `x`，仅供外部计数。`retry.log` 记录另一 JVM 再次请求修复时，持久预算如何阻止第二次修改。修复次数是示例宿主的策略，使用受租约保护的事务持久化。崩溃后不会退还，其他宿主可自行制定策略。`processes.json` 保留每步启动的进程编号和退出码。
+- `crash/boundary.json` 记录退出前的原请求、尝试和调用编号。`crash/crash.json` 是恢复前只读查询的结果。子进程在真实编辑返回后调用 `Runtime.halt(137)`。故障进程使用 3 秒真实租约和正常心跳。恢复 JVM 只在租约仍被占用时有界重试。独立核对会验证接管时间不早于原租约到期时间，且新写者的 fencing token 更大。恢复依据持久化提交和回执，计数文件和故障标记不参与判定。
+- `cancel/running.json`、`cancel/cancellation.json` 和 `cancel/effect.txt` 分别给出运行中状态、实际退出观测和外部效果次数。`reconnect/reconnect.json` 保存收到的快照、只改变分支选择的增量、编辑后的增量及三次游标。独立复核脚本逐条比对日志，重复或缺失都报错。
 
 要重新查询当前工作树，可运行下列命令。编辑 `repo/sum.mjs` 后，已有报告仍保留，但验证结论不能沿用。
 

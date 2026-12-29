@@ -4,6 +4,7 @@ import cc.unitmesh.autodev.durable.DurableBinding
 import cc.unitmesh.autodev.durable.DurableReceipt
 import cc.unitmesh.autodev.durable.JoinPolicy
 import cc.unitmesh.autodev.durable.ReplayPolicy
+import cc.unitmesh.autodev.durable.SessionLeaseHeldException
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
 import cc.unitmesh.autodev.durable.TaskStatus
@@ -145,7 +146,10 @@ class SqliteDurableStoreTest {
     @Test fun twoConnectionsCannotHoldTheSameLease() = fixture { store, path ->
         store.acquire("sess1", "writer-a", 30_000)
         SqliteDurableStore.open(path).use { other ->
-            assertFailsWith<IllegalStateException> { other.acquire("sess1", "writer-b", 30_000) }
+            val conflict = assertFailsWith<SessionLeaseHeldException> {
+                other.acquire("sess1", "writer-b", 30_000)
+            }
+            assertEquals("Session already has an active writer", conflict.message)
         }
     }
 

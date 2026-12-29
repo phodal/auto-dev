@@ -38,7 +38,11 @@ class MemoryDurableStoreTest {
         MemoryDurableStore { 1_000 }.use { store ->
             val first = store.acquire("sess1", "writer-a", 5_000)
             assertEquals(1, first.token.value)
-            assertFailsWith<IllegalStateException> { store.acquire("sess1", "writer-b", 5_000) }
+            val conflict = assertFailsWith<SessionLeaseHeldException> {
+                store.acquire("sess1", "writer-b", 5_000)
+            }
+            // The typed contract keeps the legacy message stable for existing callers.
+            assertEquals("Session already has an active writer", conflict.message)
             first.release()
             val second = store.acquire("sess1", "writer-b", 5_000)
             assertEquals(2, second.token.value)
@@ -71,7 +75,7 @@ class MemoryDurableStoreTest {
             now = 1_050
             assertTrue(lease.renew())
             now = 1_120
-            assertFailsWith<IllegalStateException> { store.acquire("sess1", "writer-b", 100) }
+            assertFailsWith<SessionLeaseHeldException> { store.acquire("sess1", "writer-b", 100) }
             lease.release()
             assertFalse(lease.renew())
             store.acquire("sess1", "writer-b", 100)

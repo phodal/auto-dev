@@ -7,7 +7,9 @@ import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.StopReason
 import cc.unitmesh.autodev.ai.ToolCall
 import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.durable.DEFAULT_LEASE_TTL_MILLIS
 import cc.unitmesh.autodev.durable.DocumentRef
+import cc.unitmesh.autodev.durable.SessionLeaseHeldException
 import cc.unitmesh.autodev.durable.TaskStatus
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.DurableRuntime
@@ -22,11 +24,13 @@ import cc.unitmesh.autodev.host.jvm.LocalChecks
 import cc.unitmesh.autodev.host.jvm.VerificationStatus
 import cc.unitmesh.autodev.host.jvm.localTools
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
+import java.util.concurrent.TimeUnit
 
 /**
  * Independent JVM entrypoint for the recoverable checks example.
@@ -37,6 +41,7 @@ import java.nio.file.StandardOpenOption
  * worker always reads the budget, receipt, and task state through the real store.
  */
 object RepairWorker {
+    private const val CRASH_TTL_MILLIS = 3_000L
     private const val SESSION = "example"
     private const val TARGET = "local-jvm"
     private const val REQUEST = "req-repair"
@@ -61,6 +66,7 @@ object RepairWorker {
         val mode: String,
         val store: SqliteDurableStore,
         val session: DurableSession,
+        val openedAt: Long,
     ) {
         val edits: Path = root.resolve("edits.txt")
 
@@ -77,7 +83,11 @@ object RepairWorker {
             check(pending.text("status") == "pending" && receipt.result == null)
             val task = checkNotNull(store.lookupTask(SESSION, CALL))
             check(task.ownerTaskId == pending.text("attemptId") && task.status == TaskStatus.RUNNING)
+            check(session.lease.renew())
             val boundary = buildJsonObject {
+                put("pid", ProcessHandle.current().pid())
+                put("token", session.lease.token.value)
+                put("expiresAtMillis", session.lease.expiresAtMillis)
                 put("requestId", REQUEST)
                 put("attemptId", task.ownerTaskId)
                 put("callId", receipt.callId)
@@ -171,6 +181,9 @@ object RepairWorker {
                 val budget = checkNotNull(store.readDocument(SESSION, BUDGET))
                 val report = buildJsonObject {
                     put("mode", mode)
+                    put("pid", ProcessHandle.current().pid())
+                    put("token", session.lease.token.value)
+                    put("openedAtMillis", openedAt)
                     put("used", budget.getValue("used"))
                     put("requestId", REQUEST)
                     put("attemptId", result.attempt.id)
@@ -192,14 +205,28 @@ object RepairWorker {
         val repo = root.resolve("repo").toRealPath()
         val database = root.resolve("state/autodev.sqlite")
         val binding = ExecutionBinding(System.getProperty("user.name"), SESSION, TARGET, repo.toString())
-        // Only the doomed writer uses a controlled clock. The next writer sees an expired lease.
-        val store = if (mode == "crash") SqliteDurableStore.open(database) { 1_000L }
-            else SqliteDurableStore.open(database)
-        store.use {
-            DurableSession.open(store, binding, createIfMissing = false, owner = "repair-${ProcessHandle.current().pid()}",
-                heartbeat = if (mode == "crash") { { AutoCloseable {} } } else null,
-            ).use { session ->
-                runBlocking { Worker(root, repo, mode, store, session).run() }
+        SqliteDurableStore.open(database).use { store ->
+            runBlocking {
+                openSession(store, binding, mode).use { session ->
+                    Worker(root, repo, mode, store, session, System.currentTimeMillis()).run()
+                }
+            }
+        }
+    }
+
+    // Poll only the lease conflict after a hard exit. No file or injected clock authorizes takeover.
+    private suspend fun openSession(store: SqliteDurableStore, binding: ExecutionBinding, mode: String): DurableSession {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+        while (true) {
+            try {
+                return DurableSession.open(store, binding, createIfMissing = false,
+                    owner = "repair-${ProcessHandle.current().pid()}",
+                    ttlMillis = if (mode == "crash") CRASH_TTL_MILLIS else DEFAULT_LEASE_TTL_MILLIS,
+                )
+            } catch (held: SessionLeaseHeldException) {
+                // Only the lease conflict is retried; every other illegal state propagates unchanged.
+                if (mode != "recover" || System.nanoTime() >= deadline) throw held
+                delay(100)
             }
         }
     }

@@ -46,6 +46,16 @@ data class SessionCursor(
 )
 
 /**
+ * Raised when another owner still holds an unexpired lease on a session.
+ * Callers can distinguish this retryable conflict from other illegal store states
+ * without matching message text.
+ */
+class SessionLeaseHeldException : IllegalStateException(SESSION_LEASE_HELD_MESSAGE)
+
+/** Stable message carried by [SessionLeaseHeldException]. */
+const val SESSION_LEASE_HELD_MESSAGE: String = "Session already has an active writer"
+
+/**
  * Single-writer ownership of one session. [token] increases on every successful acquire.
  * A writer that lost the lease cannot commit, even if it still holds this object.
  */

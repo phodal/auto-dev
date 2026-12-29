@@ -3,6 +3,8 @@ package cc.unitmesh.autodev.example
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
@@ -28,6 +30,7 @@ fun main(args: Array<String>) = runBlocking {
 
 /** Each step is a separate process. Keep stdout and stderr together with the evidence for inspection. */
 internal class Example(val root: Path) {
+    private val processes = linkedMapOf<String, JsonObject>()
     val repo: Path = root.resolve("repo")
     val state: Path = root.resolve("state")
     private val binding = listOf("--workspace", "$repo", "--state-dir", "$state", "--session", "example", "--json")
@@ -46,10 +49,18 @@ internal class Example(val root: Path) {
         return builder.start().also { it.outputStream.close() }
     }
 
+    fun record(output: String, process: Process) {
+        processes[output] = buildJsonObject {
+            put("pid", process.pid())
+            put("exitCode", process.exitValue())
+        }
+    }
+
     fun execute(output: String, command: List<String>, expected: Int = 0): String {
         val process = start(output, command)
         try {
             check(process.waitFor(60, TimeUnit.SECONDS)) { "子进程超时，请查看 $root/$output.stderr" }
+            record(output, process)
             check(process.exitValue() == expected) {
                 "子进程退出码 ${process.exitValue()}，预期 $expected。请查看 $root/$output 和 $output.stderr"
             }
@@ -109,6 +120,7 @@ internal class Example(val root: Path) {
         // Retry in another JVM even when the edited version still fails. The reservation must survive.
         check("BUDGET exhausted" in repair("normal", "retry.log"))
         val evidence = show("evidence.json")
+        Files.writeString(root.resolve("processes.json"), JsonObject(processes).toString())
         val result = execute("verify.log", listOf("node", project.resolve("examples/recoverable-checks/verify.mjs").toString(), "$root"))
         println("$name  ${evidence.text("execution")}  ${evidence.text("verification")}  ${result.trim()}")
     }

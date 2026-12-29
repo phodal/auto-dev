@@ -44,13 +44,17 @@ function capture(repo, baseline) {
 }
 
 // Replay the saved HTTP response against the append-only journal, independent of the gateway.
-function verifyReplay(db, { beforeId, afterId, replayed, snapshot, delta }) {
+function verifyReplay(db, { beforeId, selectionId, afterId, replayed, snapshot, selectionOnly, delta }) {
   const rows = db.prepare("SELECT seq,payload FROM journal WHERE session_id=? ORDER BY seq").all(session);
   const current = db.prepare("SELECT leaf_id,seq FROM sessions WHERE session_id=?").get(session);
   assert.equal(beforeId, `${snapshot.seq}:${snapshot.revision}`);
   assert.equal(afterId, `${delta.seq}:${delta.revision}`);
   assert.ok(snapshot.seq > 0 && snapshot.seq < delta.seq && delta.seq === rows.length);
-  assert.ok(snapshot.revision < delta.revision && delta.revision <= current.seq);
+  assert.ok(snapshot.revision < selectionOnly.revision && selectionOnly.revision < delta.revision && delta.revision <= current.seq);
+  assert.equal(selectionId, `${snapshot.seq}:${selectionOnly.revision}`);
+  assert.equal(selectionOnly.seq, snapshot.seq);
+  assert.deepEqual(selectionOnly.ops, [{ sessionId: session, type: "selection", seq: snapshot.seq,
+    revision: selectionOnly.revision, leafId: null }]);
   assert.deepEqual(snapshot.entries, rows.slice(0, snapshot.seq).map(row => JSON.parse(row.payload)));
   assert.equal(replayed, rows.length - snapshot.seq);
   assert.deepEqual(delta.ops.slice(0, -1), rows.slice(snapshot.seq).map(row => ({
@@ -67,6 +71,23 @@ function verify(dir, db) {
   const repo = join(dir, "repo"), file = path => read(join(dir, path));
   const before = file("before.json"), s = file("evidence.json"), repair = file("repair.json");
   const original = capture(repo, true), current = capture(repo, false);
+  const processes = file("processes.json");
+  const processRecord = name => {
+    const record = processes[name];
+    assert.ok(record && Number.isSafeInteger(record.pid) && record.pid > 1, `Invalid process identity for ${name}`);
+    assert.ok(Number.isInteger(record.exitCode), `Invalid process exit code for ${name}`);
+    return record;
+  };
+  assert.equal(processRecord("before.json").exitCode, 1);
+  assert.equal(processRecord("evidence.json").exitCode, 0);
+  assert.equal(processRecord(`${repair.mode}.log`).pid, repair.pid);
+  assert.equal(processRecord("retry.log").exitCode, 0);
+  assert.notEqual(processRecord("retry.log").pid, repair.pid);
+  if (!cancel) {
+    assert.equal(processRecord("after.json").exitCode, crash ? 3 : name === "fail" ? 1 : 0);
+    assert.deepEqual(file("after.json"), s);
+    assert.deepEqual(file("readback.json"), s);
+  }
   assert.deepEqual(before.artifact, original);
   assert.deepEqual(current.changed, cancel ? ["hold.mjs", "sum.mjs"] : ["sum.mjs"]);
   assert.deepEqual(s.artifact, current);
@@ -106,8 +127,14 @@ function verify(dir, db) {
   assert.equal(edited.reason, crash ? "unknown_outcome" : "artifact_mismatch");
   assert.equal(edited.history[0].matchesCurrent, false);
   if (crash) {
-    assert.deepEqual(file("boundary.json"), { requestId: repair.requestId, attemptId: repair.attemptId,
-      callId: repair.callId, toolStatus: "RUNNING", unknown: true });
+    const boundary = file("boundary.json");
+    assert.equal(processRecord("crash.log").exitCode, 137);
+    assert.equal(processRecord("crash.log").pid, boundary.pid);
+    assert.notEqual(boundary.pid, repair.pid);
+    assert.ok(boundary.expiresAtMillis <= repair.openedAtMillis && boundary.token < repair.token);
+    assert.deepEqual([boundary.requestId, boundary.attemptId, boundary.callId], [repair.requestId, repair.attemptId, repair.callId]);
+    assert.equal(boundary.toolStatus, "RUNNING");
+    assert.equal(boundary.unknown, true);
     assert.deepEqual(file("crash.json").unknowns, s.unknowns);
     assert.deepEqual(edited.unknowns, s.unknowns);
   }
@@ -149,9 +176,13 @@ function verify(dir, db) {
       assert.equal(running.execution, "RUNNING");
       assert.deepEqual(running.unknowns, s.unknowns);
       assert.deepEqual(file("cancelled.json"), s);
-      assert.ok(stopped.nodeGone && stopped.socketClosed && stopped.exitCode !== 0);
+      assert.ok(stopped.nodeGone && stopped.socketClosed && Number.isInteger(stopped.exitCode) && stopped.exitCode !== 0);
       assert.equal(stopped.cancelled, s.execution);
       assert.ok(Number.isSafeInteger(stopped.pid) && stopped.pid > 1);
+      assert.equal(processRecord("cancel.log").exitCode, stopped.exitCode);
+      const retries = [processRecord("reject-cancel.log"), processRecord("reject-new-id.log")];
+      assert.deepEqual(retries.map(p => p.exitCode), [3, 3]);
+      assert.equal(new Set([processes["cancel.log"].pid, ...retries.map(p => p.pid)]).size, 3);
       assert.equal(readFileSync(join(dir, "effect.txt"), "utf8"), "x");
       continue;
     }

@@ -60,8 +60,22 @@ internal suspend fun withReconnect(root: Path, edit: suspend () -> Unit): JsonOb
             check(start.journalSeq > 0 && before.id == "${start.journalSeq}:${start.seq}")
             check("entries" in before.body && "ops" !in before.body && before.body.text("sessionId") == "example")
             check(before.body.text("seq").toLong() == start.journalSeq && before.body.text("leafId") == start.leafId)
+            // Disconnect, change only the selected leaf, then reconnect at the same journal position.
+            val lease = store.acquire("example", "selection-only")
+            try {
+                store.commit(lease) { select(null) }
+            } finally {
+                lease.release()
+            }
+            val selectionOnly = readFrame(port, before.id)
+            val reset = checkNotNull(store.cursor("example"))
+            check(reset.journalSeq == start.journalSeq && reset.seq > start.seq && reset.leafId == null)
+            check(selectionOnly.id == "${reset.journalSeq}:${reset.seq}")
+            val op = selectionOnly.body.getValue("ops").jsonArray.single().jsonObject
+            check(op.text("type") == "selection" && op["leafId"] == JsonNull)
+            check(op.text("seq").toLong() == reset.journalSeq && op.text("revision").toLong() == reset.seq)
             edit()
-            val after = readFrame(port, before.id)
+            val after = readFrame(port, selectionOnly.id)
             val cursor = checkNotNull(store.cursor("example"))
             check(after.id == "${cursor.journalSeq}:${cursor.seq}" && after.id != before.id)
             check(after.body.text("seq").toLong() == cursor.journalSeq && after.body.text("revision").toLong() == cursor.seq)
@@ -70,15 +84,17 @@ internal suspend fun withReconnect(root: Path, edit: suspend () -> Unit): JsonOb
             check(fresh.isNotEmpty() && ops.size == fresh.size + 1)
             check(cursor.journalSeq == start.journalSeq + fresh.size)
             fresh.forEachIndexed { index, row ->
-                val op = ops[index]
-                check(row.seq == start.journalSeq + index + 1 && op.text("seq").toLong() == row.seq)
-                check(op.text("sessionId") == "example" && op["entry"] == row.entry)
+                val item = ops[index]
+                check(row.seq == start.journalSeq + index + 1 && item.text("seq").toLong() == row.seq)
+                check(item.text("sessionId") == "example" && item["entry"] == row.entry)
             }
             val selection = ops.last()
             check(selection.text("type") == "selection" && selection.text("leafId") == cursor.leafId)
             check(selection["seq"] == after.body["seq"] && selection["revision"] == after.body["revision"])
             return buildJsonObject {
                 put("beforeId", before.id)
+                put("selectionId", selectionOnly.id)
+                put("selectionOnly", selectionOnly.body)
                 put("afterId", after.id)
                 put("replayed", fresh.size)
                 put("snapshot", before.body)

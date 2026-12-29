@@ -66,7 +66,7 @@ class MemoryDurableStore(
         val session = sessions.getOrPut(sessionId) { Session() }
         val now = nowMillis()
         val held = session.leaseOwner != null && session.leaseExpiresAt > now
-        check(!held || session.leaseOwner == owner) { "Session already has an active writer" }
+        if (held && session.leaseOwner != owner) throw SessionLeaseHeldException()
         session.fencingToken += 1
         session.leaseOwner = owner
         session.leaseTtl = ttlMillis

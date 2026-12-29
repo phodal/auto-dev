@@ -38,6 +38,7 @@ internal fun Example.cancelCheck(): JsonObject {
                 // Observe the signal, the actual child exit and the durable task separately.
                 child.destroy()
                 check(child.waitFor(DEADLINE_MS, TimeUnit.MILLISECONDS) && child.exitValue() != 0)
+                record("cancel.log", child)
                 node.onExit().get(DEADLINE_MS, TimeUnit.MILLISECONDS)
                 check(!node.isAlive && socket.getInputStream().read() == -1)
                 val cancelled = show("cancelled.json")
