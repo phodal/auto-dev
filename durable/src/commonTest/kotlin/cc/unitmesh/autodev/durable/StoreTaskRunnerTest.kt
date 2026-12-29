@@ -275,6 +275,106 @@ class StoreTaskRunnerTest {
         }
     }
 
+    @Test fun receiptCompletionCommitsTaskDocumentAndReceiptTogether() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = open(store)
+            val runner = StoreTaskRunner(store)
+            store.commit(lease) { putTask(record("task", TaskStatus.RUNNING)) }
+            val args = buildJsonObject { put("cmd", "run") }
+            assertNull(store.claimReceipt(lease, DurableReceipt("attempt", "task", "sig-1", args)))
+            val evidence = buildJsonObject { put("exit", 0) }
+            val ref = DocumentRef("execution-evidence", "session", "task")
+
+            runner.complete(
+                lease,
+                "task",
+                evidence,
+                documents = listOf(DurableDocumentWrite(ref, evidence)),
+                receipt = ReceiptMutation.Complete("attempt", "task", "sig-1", evidence),
+            )
+
+            assertEquals(TaskStatus.COMPLETED, store.lookupTask("session", "task")!!.status)
+            assertEquals(evidence, store.readDocument("session", ref))
+            val receipt = assertNotNull(store.lookupReceipt("session", "attempt", "task"))
+            assertEquals(evidence, receipt.result)
+            assertEquals(emptyList(), store.unfinishedTasks("session"))
+        }
+    }
+
+    @Test fun rejectedReceiptSignatureRollsBackTaskReceiptAndDocuments() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = open(store)
+            val runner = StoreTaskRunner(store)
+            store.commit(lease) { putTask(record("task", TaskStatus.RUNNING)) }
+            val args = buildJsonObject { put("cmd", "run") }
+            store.claimReceipt(lease, DurableReceipt("attempt", "task", "sig-1", args))
+            val evidence = buildJsonObject { put("exit", 0) }
+            val ref = DocumentRef("execution-evidence", "session", "task")
+
+            assertFails {
+                runner.complete(
+                    lease,
+                    "task",
+                    evidence,
+                    documents = listOf(DurableDocumentWrite(ref, evidence)),
+                    receipt = ReceiptMutation.Complete("attempt", "task", "wrong-signature", evidence),
+                )
+            }
+
+            assertEquals(TaskStatus.RUNNING, store.lookupTask("session", "task")!!.status)
+            assertNull(store.readDocument("session", ref))
+            val receipt = assertNotNull(store.lookupReceipt("session", "attempt", "task"))
+            assertNull(receipt.result)
+            assertEquals("sig-1", receipt.signature)
+        }
+    }
+
+    @Test fun lateReceiptCompletionAfterCancellationFailsWithoutEvidence() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = open(store)
+            val runner = StoreTaskRunner(store)
+            store.commit(lease) { putTask(record("task", TaskStatus.RUNNING)) }
+            val args = buildJsonObject { put("cmd", "run") }
+            store.claimReceipt(lease, DurableReceipt("attempt", "task", "sig-1", args))
+            runner.cancelTree(lease, "task")
+            val evidence = buildJsonObject { put("exit", 0) }
+            val ref = DocumentRef("execution-evidence", "session", "task")
+
+            assertFails {
+                runner.complete(
+                    lease,
+                    "task",
+                    evidence,
+                    documents = listOf(DurableDocumentWrite(ref, evidence)),
+                    receipt = ReceiptMutation.Complete("attempt", "task", "sig-1", evidence),
+                )
+            }
+
+            assertEquals(TaskStatus.CANCELLED, store.lookupTask("session", "task")!!.status)
+            assertNull(store.readDocument("session", ref))
+            assertNull(store.lookupReceipt("session", "attempt", "task")!!.result)
+        }
+    }
+
+    @Test fun executionEvidenceFromAnotherSessionOrTaskIsRejected() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = open(store)
+            val runner = StoreTaskRunner(store)
+            store.commit(lease) { putTask(record("task", TaskStatus.RUNNING)); putTask(record("other", TaskStatus.RUNNING)) }
+            val evidence = buildJsonObject { put("exit", 0) }
+            for (ref in listOf(
+                DocumentRef("execution-evidence", "other-session", "task"),
+                DocumentRef("execution-evidence", "session", "other"),
+            )) {
+                assertFails {
+                    runner.complete(lease, "task", evidence, documents = listOf(DurableDocumentWrite(ref, evidence)))
+                }
+                assertNull(store.readDocument("session", ref))
+            }
+            assertEquals(TaskStatus.RUNNING, store.lookupTask("session", "task")!!.status)
+        }
+    }
+
     @Test fun capturedTransactionCannotReadOutsideItsLock() = runTest {
         MemoryDurableStore { 1_000 }.use { store ->
             val lease = open(store)

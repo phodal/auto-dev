@@ -1,4 +1,7 @@
-plugins { kotlin("multiplatform") }
+plugins {
+    kotlin("multiplatform")
+    kotlin("plugin.serialization")
+}
 
 kotlin.sourceSets.commonMain.get().dependencies {
     api(project(":coding-agent"))
