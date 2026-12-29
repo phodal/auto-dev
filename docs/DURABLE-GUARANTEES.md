@@ -95,7 +95,7 @@ node --test --test-timeout=60000 conformance/architecture.test.mjs conformance/a
 | 取消及迟到完成 | `aCancelledOwnerCannotBeRevivedByTheHostFinallyBlock` 和 `repeatedPromptAfterCancellationReturnsTheSameCancelledResultWithoutReRunningTheModel` 核对 CANCELLED、aborted 以及返回值。独立 Worker 的测试分开检查取消 HTTP 204、PID 退出与迟到文件 |
 | 过期接管 | PostgreSQL 17 使用两个连接、可控时钟和新 fencing token。旧写者不能写入，新连接读回同一会话的 journal、回执、任务、memo、文档和提交。CI 启动临时数据库，检查脚本拒绝跳过 |
 | SSE 断线 | `Last-Event-ID` 为 `journalSeq:revision`，优先于查询参数。`seq` 按行递增，`revision` 按会话修改递增。先读高水位再取未见行。只有选择变化仍发送 selection，旧的纯数字 ID 和 `afterSeq` 会重新发送当前选择。越界回到快照 |
-| 恢复时文件已变、空检查伪成功 | [真实文件夹具](conformance/fixtures/checks/README.md) 在临时目录实测两项失败、修复后两项通过、空脚本退出 0。B 只建立输入和基准，证据关联与验证投影由后续阶段验收 |
+| 恢复时文件已变、空检查伪成功 | [真实文件夹具](../conformance/fixtures/checks/README.md) 在临时目录实测两项失败、修复后两项通过、空脚本退出 0。B 只建立输入和基准，证据关联与验证投影由后续阶段验收 |
 
 未知写入和进程调用按同一会话的持久化工具名与最终参数核对。换 Host、换 call ID 或显式补全相同默认值都不能再次执行，参数不同的操作仍可正常执行。无法推断语义等价的任意不同 Shell 命令。未实现冷节点自动重建或跨机器 Worker 结果核对。Worker 的运行中去重仍限进程内。
 
@@ -121,7 +121,7 @@ PostgreSQL 在这里验证的是存储事务。CLI 检查只支持 SQLite。文�
 
 ## E 阶段的同机恢复与独立核对
 
-在干净检出中运行 `./gradlew :gateway:recoverableChecks`，依赖和每个场景的独立复核命令见[参考工程](examples/recoverable-checks/README.md)。五个场景都通过授权的直接工具编辑真实文件，并保留第一次失败的报告和一次修复的持久预算。故障场景使用受控模型。
+在干净检出中运行 `./gradlew :gateway:recoverableChecks`，依赖和每个场景的独立复核命令见[参考工程](../examples/recoverable-checks/README.md)。五个场景都通过授权的直接工具编辑真实文件，并保留第一次失败的报告和一次修复的持久预算。故障场景使用受控模型。
 
 | 检查对象 | 可独立核对的事实 |
 |---|---|

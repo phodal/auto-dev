@@ -42,7 +42,7 @@ JVM 测试命令使用每个模块的 `jvmTest --rerun` 或 `test --rerun`，测
 
 - ACP 测试使用标准 TypeScript 客户端驱动真实 JVM 进程，模型侧使用本地夹具。未操作真实 JetBrains 客户端。
 - 本次没有移动设备或浏览器 UI 验收。旧应用已删除，KMP 目标编译与 Host 测试不表示已有新移动应用。
-- 本次未重跑完整 Pi 上游对照，原有覆盖范围继续以 `CONFORMANCE.md` 为准。
+- 本次未重跑完整 Pi 上游对照，原有覆盖范围继续以 `docs/CONFORMANCE.md` 为准。
 - 真实 DeepSeek 验证覆盖本机 CLI、SQLite 和只读重开，没有验收跨机器 Worker。
 - Windows 启动器已更新并检查内容，未在 Windows 系统执行。
 - 构建仍有既存的 Gradle 弃用警告，尚不兼容 Gradle 10。

@@ -84,7 +84,7 @@ Native 的编译及链接包含 JVM 堆以外的消耗。Web 侧还有 Kotlin �
 
 ## 多 Agent 和可复用缓存
 
-从仓库根目录运行 [autodev4-agent-check.sh](docs/test-scripts/autodev4-agent-check.sh)。脚本需要 Git、Python 3 和本机已缓存的 Gradle 工具链。每次用独立临时目录复制当前源码，包含工作区里尚未提交的代码，跳过符号链接、构建输出、`.env` 和依赖目录。脚本保留副本供检查，改动需人工审阅合入。源码快照只用于隔离构建输出，不能限制进程访问其它文件。
+从仓库根目录运行 [autodev4-agent-check.sh](test-scripts/autodev4-agent-check.sh)。脚本需要 Git、Python 3 和本机已缓存的 Gradle 工具链。每次用独立临时目录复制当前源码，包含工作区里尚未提交的代码，跳过符号链接、构建输出、`.env` 和依赖目录。脚本保留副本供检查，改动需人工审阅合入。源码快照只用于隔离构建输出，不能限制进程访问其它文件。
 
 ```sh
 docs/test-scripts/autodev4-agent-check.sh

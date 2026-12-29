@@ -4,7 +4,7 @@
 
 仓库只维护独立 AutoDev 4 Runtime，以 Kotlin Multiplatform 实现 Pi 的执行模型。仓库根目录直接维护唯一的 Gradle Wrapper、版本目录、构建图、测试和 CLI。旧 IDEA 插件、`mpp-*`、`xiuper-*`、旧应用及其构建和发布入口均已移除。旧源码通过 Git 历史访问，用户机器上的配置与会话保持原样。实际覆盖范围见[验收记录](CONFORMANCE.md)。
 
-对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](NOTICE.md)。核心逻辑由本仓库的 Kotlin 实现。JS 入口按 Pi 的命名组合导出，缺产物时直接失败。
+对照版本为 [Pi 1.12.0 · 295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008)。上游的模块名、事件名和调用顺序是协议依据。不同语言间用相同输入、事件和副作用验证兼容性，保留 [Pi 许可证](../NOTICE.md)。核心逻辑由本仓库的 Kotlin 实现。JS 入口按 Pi 的命名组合导出，缺产物时直接失败。
 
 ```mermaid
 flowchart TD
@@ -128,7 +128,7 @@ flowchart TD
 
 **JS SDK。** `createAgentSession` 要求调用方给出模型或已有 Agent，默认只注册传入的工具，不经过 `ExecutionHost` 回执。需要 Pi 风格本机工具时显式导入 `trusted-local`。需要宿主授权、attempt ID 和插件图时使用 `ExtensionHost`，它包装同一份 `ExecutionHost`。
 
-**原生工具嵌套调用。** 执行中的 Kotlin 工具通过 [currentNestedToolScope()](coding-agent/src/commonMain/kotlin/cc/unitmesh/autodev/coding/nested/SessionNestedCalls.kt) 取得当前调用作用域，再用 `executeTool(name, args)` 调用子工具。父子调用共享取消信号。子工具使用当前会话的注册表，独立执行校验、拦截、授权和回执处理。授权和存储回调无法取得工具作用域。工具返回后，持有的旧作用域不再有效。原生链最多嵌套 8 层，子调用编号避开同一批模型生成的编号。
+**原生工具嵌套调用。** 执行中的 Kotlin 工具通过 [currentNestedToolScope()](../coding-agent/src/commonMain/kotlin/cc/unitmesh/autodev/coding/nested/SessionNestedCalls.kt) 取得当前调用作用域，再用 `executeTool(name, args)` 调用子工具。父子调用共享取消信号。子工具使用当前会话的注册表，独立执行校验、拦截、授权和回执处理。授权和存储回调无法取得工具作用域。工具返回后，持有的旧作用域不再有效。原生链最多嵌套 8 层，子调用编号避开同一批模型生成的编号。
 
 子调用的进度带 `parentToolCallId`。父工具的 `message_start` 和最终消息都能读到 `nestedCalls` 与汇总用量。会话只追加一条父工具结果，恢复会话不会重放子调用。JS SDK 继续通过 `ctx.executeTool` 提供对应入口。
 
