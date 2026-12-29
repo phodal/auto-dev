@@ -37,6 +37,7 @@ flowchart TD
 
 Host 绑定工作区、权限、执行目标和会话生命周期。Agent Loop 负责模型与工具循环，协议适配和平台 I/O 留在各自边界。完整依赖图、可扩展端口和当前平台限制见[架构设计](ARCHITECTURE.md)。
 
+- [可恢复的代码修改示例](examples/recoverable-checks/README.md)可用 `./gradlew :gateway:recoverableChecks` 跑完修改、失败、硬退出、取消和重连，并独立核对结果。
 - [执行证据与检查命令](CHECKS.md)说明如何对当前 Git 工作区运行 Node 测试、只读导出报告并核对版本。
 - [Durable 保证矩阵](DURABLE-GUARANTEES.md)列出恢复与后端验收范围。
 - [ACP 接入说明](IDE-INDEPENDENCE.md)说明编辑器协议与授权边界。

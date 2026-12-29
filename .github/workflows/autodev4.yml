@@ -72,6 +72,9 @@ jobs:
       - name: Check Durable contract discovery in JUnit XML
         run: python3 conformance/check-durable-baseline.py --require-postgres
 
+      - name: Exercise recovery, cancellation and gateway reconnect with a scripted provider
+        run: ./gradlew :gateway:recoverableChecks
+
       - name: Verify architecture boundaries
         run: node --test conformance/architecture.test.mjs
 
