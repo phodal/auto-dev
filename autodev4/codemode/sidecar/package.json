@@ -7,6 +7,6 @@
   "main": "sidecar.mjs",
   "license": "MPL-2.0",
   "dependencies": {
-    "quickjs-wasi": "3.6.2"
+    "quickjs-wasi": "3.11.0"
   }
 }
