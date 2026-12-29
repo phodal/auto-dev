@@ -1,2 +1,0 @@
-从 API 调用链来进行分析，默认 depth = 2（不可修改），即 Controller 到 Repository 的调用链
-/knowledge:GET#/api/blog/* [注:这里 * 代表 blog slug，等同于 SpringMVC 的 @PathVariable]

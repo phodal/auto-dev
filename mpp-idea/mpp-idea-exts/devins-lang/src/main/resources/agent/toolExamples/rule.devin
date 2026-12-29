@@ -1,3 +1,0 @@
-用户可以通过 rule 来自定义编程规范，以生成更符合自己需要的代码。
-获取 service 相关的规则（将读取 promtps/rule/service.md 文件，请确保文件存在）
-/rule:service

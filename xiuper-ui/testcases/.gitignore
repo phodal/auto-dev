@@ -1,4 +1,0 @@
-# Ignore AI-generated outputs
-actual/*.nanodsl
-actual/*.json
-*.html

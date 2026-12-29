@@ -1,4 +1,0 @@
-启动 Spring 应用运行测试
-/run::bootRun
-运行测试
-/run:src/main/cc/unitmesh/PythonPromptStrategyTest.kt

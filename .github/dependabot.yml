@@ -1,17 +1,22 @@
-# Dependabot configuration:
-# https://docs.github.com/en/free-pro-team@latest/github/administering-a-repository/configuration-options-for-dependency-updates
-
 version: 2
 updates:
-  # Maintain dependencies for Gradle dependencies
   - package-ecosystem: "gradle"
-    directory: "/"
-    target-branch: "next"
+    directory: "/autodev4"
+    target-branch: "autodev4"
     schedule:
-      interval: "daily"
-  # Maintain dependencies for GitHub Actions
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/autodev4/conformance"
+    target-branch: "autodev4"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "npm"
+    directory: "/autodev4/codemode/sidecar"
+    target-branch: "autodev4"
+    schedule:
+      interval: "weekly"
   - package-ecosystem: "github-actions"
     directory: "/"
-    target-branch: "next"
+    target-branch: "autodev4"
     schedule:
-      interval: "daily"
+      interval: "weekly"

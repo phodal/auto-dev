@@ -12,5 +12,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "autodev3"
+rootProject.name = "autodev4"
 include("schema", "ai", "agent", "coding-agent", "codemode", "durable", "storage-sqlite", "storage-postgres", "host", "gateway", "worker", "cli")

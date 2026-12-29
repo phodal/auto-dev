@@ -1,6 +1,6 @@
 # AutoDev 4
 
-这是在 AutoDev 仓库中独立构建的 Kotlin Multiplatform 编码智能体。运行循环、会话树、工具和模型协议按 [Pi 1.12.0](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008) 的行为重新实现。JVM CLI 可以直接对本地项目工作，也可以作为 [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) 进程运行。旧版各端的启动命令、工程和用户目录保持原样。新工程目录为 `autodev4/`，可执行文件保留 `autodev3`，环境变量保留 `AUTODEV3_` 前缀。
+这是在 AutoDev 仓库中独立构建的 Kotlin Multiplatform 编码智能体。运行循环、会话树、工具和模型协议按 [Pi 1.12.0](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008) 的行为重新实现。JVM CLI 可以直接对本地项目工作，也可以作为 [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) 进程运行。旧版客户端与内核已移除，用户机器上的配置与会话保持原样。唯一工程目录为 `autodev4/`，可执行文件保留 `autodev3`，环境变量保留 `AUTODEV3_` 前缀。
 
 - [运行时架构](ARCHITECTURE.md)解释模块边界、执行顺序和 AiWorkforce 的授权与回执设计。
 - [动态插件](PLUGINS.md)包含 Java JAR、Node ESM、浏览器模块表和各端内置插件的示例。Java 命令示例可完全离线运行。
@@ -140,7 +140,7 @@ node --test --test-timeout=60000 conformance/*.test.mjs
 
 第一个命令适合日常 JVM 开发。第二个命令在 Apple Silicon 上验证全部目标，需要 Android SDK 37、Xcode 与 iOS Simulator、Chrome 和 Node 工具链。`:host:installCli` 保留早期安装路径，发行物来自 `:cli`。使用模块级任务清理，例如 `./gradlew :ai:clean`。多个 Agent 同时构建要分开工作目录，避免争写 JS 和 Wasm 输出。
 
-上游对照命令会先准备独立的 Pi 参考树。运行独立客户端测试前也需要这份参考树，可单独用 `node conformance/run.mjs --prepare` 准备。首次对照需要 Git、npm、`fd`、`rg` 和可访问依赖源的网络。详情见[复现方法](CONFORMANCE.md)。只验证 AutoDev 4，无需启动旧版 Gradle 工程。
+上游对照命令会先准备独立的 Pi 参考树。运行独立客户端测试前也需要这份参考树，可单独用 `node conformance/run.mjs --prepare` 准备。首次对照需要 Git、npm、`fd`、`rg` 和可访问依赖源的网络。详情见[复现方法](CONFORMANCE.md)。仓库根目录 Wrapper 和本目录 Wrapper 使用同一份构建。旧版 Gradle 工程已移除。
 
 ## 对照范围
 
@@ -152,10 +152,10 @@ node --test --test-timeout=60000 conformance/*.test.mjs
 
 | 层 | 选型 | 原因 |
 |---|---|---|
-| 构建 | Kotlin 2.5.0、Gradle 9.8.1、AGP 9.4.1 | 采用当前 Kotlin 行列明的兼容上限，隔离旧工程工具链 |
+| 构建 | Kotlin 2.5.0、Gradle 9.8.1、AGP 9.4.1 | 采用当前 Kotlin 行列明的兼容上限，统一 Runtime 工具链 |
 | 共享运行时 | coroutines 1.11.0、serialization JSON 1.13.0 | 统一取消、状态、工具参数和消息序列化 |
 | 目标 | JVM 17 字节码、Android minSdk 24、iOS arm64 与模拟器 arm64、JS、Wasm JS | 通用行为由 commonMain 定义，各宿主提供 I/O |
 | JVM 进程 | [ACP Kotlin SDK](https://github.com/agentclientprotocol/kotlin-sdk) 0.37.0、SLF4J NOP 2.0.20 | ACP 和日志依赖限定在 CLI，不进入 KMP 核心 |
 | Node 与测试 | Node 26.15.1、ACP TypeScript SDK 2.16.1 | 固定 JS 运行环境，以另一个协议实现驱动真实 JVM 子进程 |
 
-生产接入需由各端提供目标、存储、凭据及工具权限。旧版 Compose、移动端、VS Code 和 IDEA 插件仍在原有入口运行。当前迁移范围是内核、独立进程与 SDK。
+生产接入需由各端提供目标、存储、凭据及工具权限。旧版 Compose、移动端应用、VS Code 和 IDEA 插件已移除。KMP 平台目标保留，当前可用入口为 CLI、ACP、Node SDK、Gateway 和 Worker。
