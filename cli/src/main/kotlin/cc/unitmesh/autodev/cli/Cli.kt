@@ -92,7 +92,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
             require(rest.isEmpty() && !json && "--session" !in values) { label("invalidOption") }
             prompt = ""
         } else {
-            prompt = if (rest == listOf("-")) input.bufferedReader().readText() else rest.joinToString(" ")
+            prompt = if (rest == listOf("-")) input.bufferedReader(Charsets.UTF_8).readText() else rest.joinToString(" ")
             require(prompt.isNotBlank()) { label("missingPrompt") }
         }
         contextWindow = values["--context-window"]?.let(::parseContextWindow)
@@ -188,11 +188,20 @@ internal suspend fun runCli(
     }
 }
 
+/** Encode console text as UTF-8 so help, errors and check summaries stay readable. */
+internal fun utf8Console(stream: java.io.OutputStream): PrintStream =
+    PrintStream(stream, true, Charsets.UTF_8)
+
 fun main(args: Array<String>) {
+    // Force UTF-8 on stdout/stderr. JDK 17 follows the native charset, which is ASCII without LANG.
+    val out = utf8Console(System.out)
+    val err = utf8Console(System.err)
+    System.setOut(out)
+    System.setErr(err)
     val shutdown = CliShutdown()
     shutdown.install()
     val status = try {
-        runBlocking { runCli(args.toList(), System.getenv(), System.`in`, System.out, System.err, shutdown) }
+        runBlocking { runCli(args.toList(), System.getenv(), System.`in`, out, err, shutdown) }
     } finally {
         shutdown.release()
     }

@@ -17,6 +17,9 @@ const gitIdentity = {
   GIT_COMMITTER_NAME: "AutoDev Checks", GIT_COMMITTER_EMAIL: "checks@example.invalid",
 };
 
+// C locale matches CI hosts that omit LANG; the CLI must still emit UTF-8 Chinese.
+const cLocaleEnv = { LC_ALL: "C", LANG: "C" };
+
 // Runs the installed CLI with a clean environment so no model configuration leaks in.
 function cli(args, tmp) {
   const home = join(tmp, "home");
@@ -29,6 +32,7 @@ function cli(args, tmp) {
       PATH: process.env.PATH, JAVA_HOME: process.env.JAVA_HOME, HOME: home, TMPDIR: tmp,
       JAVA_OPTS: '-Duser.home="' + home + '" -Djava.io.tmpdir="' + tmp + '"',
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      ...cLocaleEnv,
     },
   });
   assert.equal(result.error, undefined, String(result.error));
@@ -257,7 +261,7 @@ test("show observes a live writer, SIGTERM stops Node and a fresh request cannot
   const connection = once(server, "connection");
   const child = spawn(executable, ["checks", "run", ...binding(state), "--json", "--allow-shell",
     "--file", "hold.mjs", "--request-id", "cancel"], {
-    cwd: tmp, env: { PATH: process.env.PATH, JAVA_HOME: process.env.JAVA_HOME, TMPDIR: tmp },
+    cwd: tmp, env: { PATH: process.env.PATH, JAVA_HOME: process.env.JAVA_HOME, TMPDIR: tmp, ...cLocaleEnv },
     stdio: ["ignore", "ignore", "pipe"],
   });
   let errors = "";
@@ -295,4 +299,19 @@ test("show observes a live writer, SIGTERM stops Node and a fresh request cannot
   }
   assert.equal(await readFile(marker, "utf8"), "x");
   assert.deepEqual(show("checks", state, tmp), cancelled);
+});
+
+test("CLI keeps Chinese help and errors under a C locale", () => {
+  const env = {
+    PATH: process.env.PATH, JAVA_HOME: process.env.JAVA_HOME, ...cLocaleEnv,
+  };
+  const help = spawnSync(executable, ["--help"], { encoding: "utf8", timeout: 30_000, env });
+  assert.equal(help.error, undefined, String(help.error));
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /用法/);
+  assert.match(help.stdout, /从标准输入读取提示词/);
+  const missing = spawnSync(executable, ["missing"], { encoding: "utf8", timeout: 30_000, env });
+  assert.equal(missing.error, undefined, String(missing.error));
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.match(missing.stderr, /请设置 AUTODEV3_MODEL 和 AUTODEV3_BASE_URL/);
 });
