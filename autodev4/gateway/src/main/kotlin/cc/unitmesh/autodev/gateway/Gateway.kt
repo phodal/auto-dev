@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.gateway
 
 import cc.unitmesh.autodev.durable.DurableStore
+import cc.unitmesh.autodev.durable.DurableTaskCoordinator
 import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.host.Attempt
 import cc.unitmesh.autodev.host.ExecutionHost
@@ -50,7 +51,11 @@ class GatewaySessions {
     fun host(sessionId: String): ExecutionHost? = hosts[sessionId]
 }
 
-fun Application.gateway(store: DurableStore, sessions: GatewaySessions = GatewaySessions()) {
+fun Application.gateway(
+    store: DurableStore,
+    sessions: GatewaySessions = GatewaySessions(),
+    coordinatorFactory: (DurableStore) -> DurableTaskCoordinator = ::StoreTaskRunner,
+) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
     install(SSE)
     routing {
@@ -123,7 +128,7 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
             try {
                 val lease = store.acquire(id, owner)
                 try {
-                    StoreTaskRunner(store).resumeUnfinished(lease)
+                    coordinatorFactory(store).resumeUnfinished(lease)
                     call.respond(AcquireResponse(lease.sessionId, lease.owner, lease.token.value))
                 } finally {
                     lease.release()

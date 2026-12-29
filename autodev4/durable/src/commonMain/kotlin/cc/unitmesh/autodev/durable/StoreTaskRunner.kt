@@ -7,7 +7,7 @@ import kotlin.time.Clock
 class StoreTaskRunner(
     private val store: DurableStore,
     private val nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-) : DurableTaskRunner, HookMemoStore, DocumentStore {
+) : DurableTaskCoordinator {
     /** Reconcile a previous writer before dispatching anything on the new lease. */
     override suspend fun resumeUnfinished(lease: SessionLease) = store.commit(lease) {
         val active = activeTasks()
@@ -27,14 +27,14 @@ class StoreTaskRunner(
     }
 
     /** Reserve exactly one pending phase. The caller runs its effect outside the transaction. */
-    suspend fun claim(lease: SessionLease, taskId: String): TaskRecord? = store.commit(lease) {
+    override suspend fun claim(lease: SessionLease, taskId: String): TaskRecord? = store.commit(lease) {
         val current = task(taskId) ?: return@commit null
         if (current.status != TaskStatus.REQUESTED) return@commit null
         current.copy(status = TaskStatus.RUNNING).also(::putTask)
     }
 
     /** Insert a new pending phase without resurrecting an existing terminal or running task. */
-    suspend fun enqueue(lease: SessionLease, task: TaskRecord): TaskRecord = store.commit(lease) {
+    override suspend fun enqueue(lease: SessionLease, task: TaskRecord): TaskRecord = store.commit(lease) {
         require(task.status == TaskStatus.REQUESTED) { "Enqueued tasks must be REQUESTED" }
         val existing = task(task.id)
         if (existing != null) return@commit existing
@@ -50,7 +50,7 @@ class StoreTaskRunner(
     }
 
     /** A committed wait is a safe boundary even for a phase that must never be retried in flight. */
-    suspend fun park(lease: SessionLease, taskId: String, checkpoint: JsonObject, wait: TaskWait) = store.commit(lease) {
+    override suspend fun park(lease: SessionLease, taskId: String, checkpoint: JsonObject, wait: TaskWait) = store.commit(lease) {
         val current = running(taskId)
         val next = when (wait) {
             is TaskWait.Children -> {
@@ -71,7 +71,7 @@ class StoreTaskRunner(
     }
 
     /** Signal keys identify one wake. Delivery before park is durable and the first payload wins. */
-    suspend fun signal(lease: SessionLease, taskId: String, key: String, value: JsonObject): Boolean = store.commit(lease) {
+    override suspend fun signal(lease: SessionLease, taskId: String, key: String, value: JsonObject): Boolean = store.commit(lease) {
         val current = task(taskId) ?: return@commit false
         val ref = signalRef(taskId, key)
         if (current.status.terminal || current.status == TaskStatus.COMPLETING || document(ref) != null) return@commit false
@@ -82,11 +82,11 @@ class StoreTaskRunner(
         true
     }
 
-    suspend fun signalValue(sessionId: String, taskId: String, key: String): JsonObject? =
+    override suspend fun signalValue(sessionId: String, taskId: String, key: String): JsonObject? =
         store.readDocument(sessionId, signalRef(taskId, key))
 
     /** Called by the host timer. Unlike recovery this never rolls back a currently executing phase. */
-    suspend fun wakeDue(lease: SessionLease): List<String> = store.commit(lease) {
+    override suspend fun wakeDue(lease: SessionLease): List<String> = store.commit(lease) {
         val now = nowMillis()
         activeTasks().filter { it.due(now) }.map {
             putTask(it.copy(status = TaskStatus.REQUESTED, wait = null))
@@ -94,28 +94,28 @@ class StoreTaskRunner(
         }
     }
 
-    suspend fun complete(
+    override suspend fun complete(
         lease: SessionLease,
         taskId: String,
         outcome: JsonObject,
-        after: DurableTransaction.() -> Unit = {},
+        documents: List<DurableDocumentWrite>,
     ) = store.commit(lease) {
         val current = running(taskId)
         val open = activeTasks()
         putTask(current.copy(status = TaskStatus.COMPLETING, checkpoint = outcome))
-        after()
+        documents.forEach { putDocument(it.ref, it.value) }
         settleOwners(open)
     }
 
     /** Record an in-flight failure only when the task is still owned by this execution. */
-    suspend fun interrupt(lease: SessionLease, taskId: String, outcome: JsonObject): Boolean = store.commit(lease) {
+    override suspend fun interrupt(lease: SessionLease, taskId: String, outcome: JsonObject): Boolean = store.commit(lease) {
         val current = task(taskId) ?: return@commit false
         if (current.status.terminal || current.status == TaskStatus.COMPLETING) return@commit false
         putTask(current.copy(status = TaskStatus.INTERRUPTED, checkpoint = outcome, wait = null))
         true
     }
 
-    suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false) = store.commit(lease) {
+    override suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean) = store.commit(lease) {
         val open = activeTasks()
         val root = task(taskId)
         if (root?.background == true && !includeBackground) return@commit

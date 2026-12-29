@@ -188,6 +188,26 @@ class StoreTaskRunnerTest {
         }
     }
 
+    @Test fun completionCommitsDocumentWritesWithTheTaskBoundary() = runTest {
+        MemoryDurableStore { 1_000 }.use { store ->
+            val lease = open(store)
+            val runner = StoreTaskRunner(store)
+            store.commit(lease) { putTask(record("tool", TaskStatus.RUNNING)) }
+            val result = buildJsonObject { put("text", "ok") }
+            val ref = DocumentRef("tool-result", "session", "tool")
+
+            runner.complete(
+                lease,
+                "tool",
+                result,
+                documents = listOf(DurableDocumentWrite(ref, result)),
+            )
+
+            assertEquals(result, store.readDocument("session", ref))
+            assertEquals(TaskStatus.COMPLETED, store.lookupTask("session", "tool")!!.status)
+        }
+    }
+
     @Test fun joiningUnknownOrUnownedChildrenFailsWithoutChangingState() = runTest {
         MemoryDurableStore { 1_000 }.use { store ->
             val lease = open(store)

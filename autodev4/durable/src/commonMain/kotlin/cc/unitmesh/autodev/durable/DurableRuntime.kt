@@ -54,6 +54,9 @@ data class DocumentRef(val kind: String, val scope: String, val id: String) {
     init { require(kind.isNotBlank() && scope.isNotBlank() && id.isNotBlank()) }
 }
 
+/** A document mutation committed together with a task completion. */
+data class DurableDocumentWrite(val ref: DocumentRef, val value: JsonObject?)
+
 interface HookMemoStore {
     suspend fun get(sessionId: String, key: MemoKey): JsonObject?
     suspend fun putIfAbsent(lease: SessionLease, key: MemoKey, value: JsonObject): JsonObject
@@ -66,6 +69,30 @@ interface DocumentStore {
 interface DurableTaskRunner {
     suspend fun resumeUnfinished(lease: SessionLease)
     suspend fun checkpoint(lease: SessionLease, taskId: String, checkpoint: JsonObject)
+}
+
+/**
+ * Durable task coordination boundary used by hosts and gateways.
+ *
+ * [StoreTaskRunner] is the default storage-backed implementation. A remote queue,
+ * workflow service, or deterministic test scheduler can implement this contract
+ * without coupling the host to a particular database transaction model.
+ */
+interface DurableTaskCoordinator : DurableTaskRunner, HookMemoStore, DocumentStore {
+    suspend fun enqueue(lease: SessionLease, task: TaskRecord): TaskRecord
+    suspend fun claim(lease: SessionLease, taskId: String): TaskRecord?
+    suspend fun park(lease: SessionLease, taskId: String, checkpoint: JsonObject, wait: TaskWait)
+    suspend fun signal(lease: SessionLease, taskId: String, key: String, value: JsonObject): Boolean
+    suspend fun signalValue(sessionId: String, taskId: String, key: String): JsonObject?
+    suspend fun wakeDue(lease: SessionLease): List<String>
+    suspend fun complete(
+        lease: SessionLease,
+        taskId: String,
+        outcome: JsonObject,
+        documents: List<DurableDocumentWrite> = emptyList(),
+    )
+    suspend fun interrupt(lease: SessionLease, taskId: String, outcome: JsonObject): Boolean
+    suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false)
 }
 
 data class ConversationSnapshot(val seq: Long, val view: JsonObject)

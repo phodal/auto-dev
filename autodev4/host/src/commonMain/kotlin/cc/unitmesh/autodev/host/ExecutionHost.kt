@@ -31,6 +31,7 @@ import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
 import cc.unitmesh.autodev.durable.MemoKey
 import cc.unitmesh.autodev.durable.DocumentRef
+import cc.unitmesh.autodev.durable.DurableDocumentWrite
 import cc.unitmesh.autodev.durable.TaskStatus
 import cc.unitmesh.autodev.durable.replayPolicyFor
 import cc.unitmesh.autodev.host.plugins.*
@@ -582,9 +583,17 @@ class ExecutionHost(
             checkNotNull(runtime.runner.claim(runtime.lease, id)) { "Tool task was claimed by another writer" }
             try {
                 withContext(DurableToolOwner(id)) { tool.execute(id, args, signal, update) }.also { result ->
-                    runtime.runner.complete(runtime.lease, id, args) {
-                        putDocument(DocumentRef("tool-result", binding.sessionId, id), result.fields)
-                    }
+                    runtime.runner.complete(
+                        runtime.lease,
+                        id,
+                        args,
+                        documents = listOf(
+                            DurableDocumentWrite(
+                                DocumentRef("tool-result", binding.sessionId, id),
+                                result.fields,
+                            ),
+                        ),
+                    )
                 }
             } catch (failure: Throwable) {
                 runtime.runner.interrupt(runtime.lease, id, args)
