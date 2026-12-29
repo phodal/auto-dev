@@ -99,9 +99,33 @@ class StoreTaskRunner(
         taskId: String,
         outcome: JsonObject,
         documents: List<DurableDocumentWrite>,
+    ) = finish(lease, taskId, outcome, documents, receipt = null)
+
+    override suspend fun complete(
+        lease: SessionLease,
+        taskId: String,
+        outcome: JsonObject,
+        documents: List<DurableDocumentWrite>,
+        receipt: ReceiptMutation.Complete,
+    ) = finish(lease, taskId, outcome, documents, receipt)
+
+    /** Task completion, receipt finalization and document writes share one fenced commit. */
+    private suspend fun finish(
+        lease: SessionLease,
+        taskId: String,
+        outcome: JsonObject,
+        documents: List<DurableDocumentWrite>,
+        receipt: ReceiptMutation.Complete?,
     ) = store.commit(lease) {
+        if (receipt != null) require(receipt.callId == taskId) { "Receipt belongs to another task" }
+        for (write in documents) {
+            val ref = write.ref
+            if (ref.kind != EXECUTION_EVIDENCE_KIND) continue
+            require(ref.scope == lease.sessionId && ref.id == taskId) { "Execution evidence must belong to this session and task" }
+        }
         val current = running(taskId)
         val open = activeTasks()
+        if (receipt != null) completeReceipt(receipt.attemptId, receipt.callId, receipt.signature, receipt.result)
         putTask(current.copy(status = TaskStatus.COMPLETING, checkpoint = outcome))
         documents.forEach { putDocument(it.ref, it.value) }
         settleOwners(open)
@@ -131,6 +155,10 @@ class StoreTaskRunner(
     }
 
     private fun signalRef(taskId: String, key: String) = DocumentRef("task-signal", taskId, key)
+
+    private companion object {
+        const val EXECUTION_EVIDENCE_KIND = "execution-evidence"
+    }
 
     private fun TaskRecord.due(now: Long) = (wait as? TaskWait.Sleep)?.untilMillis?.let { it <= now } == true
 

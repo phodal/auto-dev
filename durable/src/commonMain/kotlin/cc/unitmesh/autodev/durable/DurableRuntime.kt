@@ -91,6 +91,20 @@ interface DurableTaskCoordinator : DurableTaskRunner, HookMemoStore, DocumentSto
         outcome: JsonObject,
         documents: List<DurableDocumentWrite> = emptyList(),
     )
+
+    /**
+     * Complete a task and finalize one outstanding receipt in the same atomic commit.
+     *
+     * Implementations that cannot guarantee that boundary must fail explicitly rather
+     * than fall back to the receipt-less overload.
+     */
+    suspend fun complete(
+        lease: SessionLease,
+        taskId: String,
+        outcome: JsonObject,
+        documents: List<DurableDocumentWrite> = emptyList(),
+        receipt: ReceiptMutation.Complete,
+    ): Unit = throw UnsupportedOperationException("Coordinator does not support atomic receipt completion")
     suspend fun interrupt(lease: SessionLease, taskId: String, outcome: JsonObject): Boolean
     suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false)
 }
