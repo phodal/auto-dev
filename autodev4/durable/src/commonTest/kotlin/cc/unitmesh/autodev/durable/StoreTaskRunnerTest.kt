@@ -231,6 +231,7 @@ class StoreTaskRunnerTest {
             assertNull(runner.claim(lease, "task"))
             assertEquals(TaskStatus.CANCELLED, store.lookupTask("session", "task")!!.status)
         }
+    }
 
     @Test fun interruptIsIdempotentAndCannotOverwriteCancellationOrCompletion() = runTest {
         MemoryDurableStore { 1_000 }.use { store ->
@@ -240,13 +241,21 @@ class StoreTaskRunnerTest {
             assertTrue(runner.interrupt(lease, "task", buildJsonObject { put("error", "crash") }))
             assertFalse(runner.interrupt(lease, "task", buildJsonObject { put("error", "late") }))
             assertEquals(TaskStatus.INTERRUPTED, store.lookupTask("session", "task")!!.status)
+            assertEquals(buildJsonObject { put("error", "crash") }, store.lookupTask("session", "task")!!.checkpoint)
+
+            store.commit(lease) { putTask(record("cancelled", TaskStatus.RUNNING)) }
+            runner.cancelTree(lease, "cancelled")
+            val cancelled = store.lookupTask("session", "cancelled")!!
+            assertEquals(TaskStatus.CANCELLED, cancelled.status)
+            assertFalse(runner.interrupt(lease, "cancelled", buildJsonObject { put("error", "late") }))
+            assertEquals(cancelled, store.lookupTask("session", "cancelled"))
 
             store.commit(lease) { putTask(record("done", TaskStatus.RUNNING)) }
             runner.complete(lease, "done", empty)
             assertFalse(runner.interrupt(lease, "done", buildJsonObject { put("error", "late") }))
             assertEquals(TaskStatus.COMPLETED, store.lookupTask("session", "done")!!.status)
+            assertEquals(empty, store.lookupTask("session", "done")!!.checkpoint)
         }
-    }
     }
 
     @Test fun taskFromAnotherSessionRollsBackTheWholeCommit() = runTest {

@@ -67,6 +67,9 @@ jobs:
             :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
             :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest
 
+      - name: Check Durable contract discovery in JUnit XML
+        run: python3 conformance/check-durable-baseline.py
+
       - name: Verify architecture boundaries
         run: node --test conformance/architecture.test.mjs
 

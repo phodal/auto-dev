@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -32,7 +33,8 @@ class PostgresContractTest {
     }
 
     @Test fun livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured() = runTest {
-        val url = System.getenv("AUTODEV_POSTGRES_URL") ?: return@runTest
+        val url = System.getenv("AUTODEV_POSTGRES_URL").orEmpty()
+        assumeTrue("Set AUTODEV_POSTGRES_URL to run the live PostgreSQL contract", url.isNotBlank())
         PostgresDurableStore.open(url).use { store ->
             val sessionId = "pg-sess-${System.nanoTime()}"
             val binding = DurableBinding("owner", sessionId, "local", "/workspace")
