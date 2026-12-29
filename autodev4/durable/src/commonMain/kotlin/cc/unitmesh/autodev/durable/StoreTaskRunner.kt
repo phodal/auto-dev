@@ -1,35 +1,158 @@
 package cc.unitmesh.autodev.durable
 
 import kotlinx.serialization.json.JsonObject
+import kotlin.time.Clock
 
-/** Persists task checkpoints and cancels owned children when a parent stops. */
+/** Each state change and all resulting wakes share one fenced store transaction. */
 class StoreTaskRunner(
     private val store: DurableStore,
+    private val nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) : DurableTaskRunner, HookMemoStore, DocumentStore {
-    override suspend fun resumeUnfinished(lease: SessionLease) {
-        for (task in store.unfinishedTasks(lease.sessionId)) {
+    /** Reconcile a previous writer before dispatching anything on the new lease. */
+    override suspend fun resumeUnfinished(lease: SessionLease) = store.commit(lease) {
+        val active = activeTasks()
+        val abandoned = active.filter { it.status == TaskStatus.RUNNING && it.replay == ReplayPolicy.AT_MOST_ONCE }
+        val cancelled = descendants(active, abandoned.map { it.id }, includeBackground = false) - abandoned.map { it.id }.toSet()
+        val now = nowMillis()
+        for (task in active) {
             val next = when {
-                task.replay == ReplayPolicy.SAFE -> task.copy(status = TaskStatus.REQUESTED)
-                else -> task.copy(status = TaskStatus.INTERRUPTED)
+                task.id in cancelled -> TaskStatus.CANCELLED
+                task.status == TaskStatus.RUNNING && task.replay == ReplayPolicy.AT_MOST_ONCE -> TaskStatus.INTERRUPTED
+                task.status == TaskStatus.RUNNING || task.due(now) -> TaskStatus.REQUESTED
+                else -> continue
             }
-            store.commit(lease) { putTask(next) }
+            putTask(task.copy(status = next, wait = null))
+        }
+        settleOwners(active)
+    }
+
+    /** Reserve exactly one pending phase. The caller runs its effect outside the transaction. */
+    suspend fun claim(lease: SessionLease, taskId: String): TaskRecord? = store.commit(lease) {
+        val current = task(taskId) ?: return@commit null
+        if (current.status != TaskStatus.REQUESTED) return@commit null
+        current.copy(status = TaskStatus.RUNNING).also(::putTask)
+    }
+
+    override suspend fun checkpoint(lease: SessionLease, taskId: String, checkpoint: JsonObject) = store.commit(lease) {
+        val current = task(taskId) ?: return@commit
+        if (current.status == TaskStatus.RUNNING || current.status == TaskStatus.REQUESTED) {
+            putTask(current.copy(checkpoint = checkpoint, status = TaskStatus.RUNNING))
         }
     }
 
-    override suspend fun checkpoint(lease: SessionLease, taskId: String, checkpoint: JsonObject) {
-        val current = store.unfinishedTasks(lease.sessionId).firstOrNull { it.id == taskId }
-            ?: return
-        store.commit(lease) { putTask(current.copy(checkpoint = checkpoint, status = TaskStatus.RUNNING)) }
+    /** A committed wait is a safe boundary even for a phase that must never be retried in flight. */
+    suspend fun park(lease: SessionLease, taskId: String, checkpoint: JsonObject, wait: TaskWait) = store.commit(lease) {
+        val current = running(taskId)
+        val next = when (wait) {
+            is TaskWait.Children -> {
+                val finished = wait.ids.count { id ->
+                    val child = requireNotNull(task(id)) { "Unknown child task" }
+                    require(child.ownerTaskId == taskId) { "Cannot join another task's child" }
+                    child.status.terminal
+                }
+                if (wait.ready(finished)) TaskStatus.REQUESTED else TaskStatus.WAITING
+            }
+            is TaskWait.Sleep -> {
+                val signalled = wait.signal != null && document(signalRef(taskId, wait.signal)) != null
+                val due = wait.untilMillis != null && wait.untilMillis <= nowMillis()
+                if (signalled || due) TaskStatus.REQUESTED else TaskStatus.SLEEPING
+            }
+        }
+        putTask(current.copy(status = next, checkpoint = checkpoint, wait = wait.takeUnless { next == TaskStatus.REQUESTED }))
     }
 
-    suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false) {
-        val open = store.unfinishedTasks(lease.sessionId)
-        val children = open.filter { it.ownerTaskId == taskId && (includeBackground || !it.background) }
-        for (child in children) cancelTree(lease, child.id, includeBackground)
-        open.firstOrNull { it.id == taskId }?.let { task ->
-            if (includeBackground || !task.background) {
-                store.commit(lease) { putTask(task.copy(status = TaskStatus.CANCELLED)) }
-            }
+    /** Signal keys identify one wake. Delivery before park is durable and the first payload wins. */
+    suspend fun signal(lease: SessionLease, taskId: String, key: String, value: JsonObject): Boolean = store.commit(lease) {
+        val current = task(taskId) ?: return@commit false
+        val ref = signalRef(taskId, key)
+        if (current.status.terminal || current.status == TaskStatus.COMPLETING || document(ref) != null) return@commit false
+        putDocument(ref, value)
+        if ((current.wait as? TaskWait.Sleep)?.signal == key) {
+            putTask(current.copy(status = TaskStatus.REQUESTED, wait = null))
+        }
+        true
+    }
+
+    suspend fun signalValue(sessionId: String, taskId: String, key: String): JsonObject? =
+        store.readDocument(sessionId, signalRef(taskId, key))
+
+    /** Called by the host timer. Unlike recovery this never rolls back a currently executing phase. */
+    suspend fun wakeDue(lease: SessionLease): List<String> = store.commit(lease) {
+        val now = nowMillis()
+        activeTasks().filter { it.due(now) }.map {
+            putTask(it.copy(status = TaskStatus.REQUESTED, wait = null))
+            it.id
+        }
+    }
+
+    suspend fun complete(lease: SessionLease, taskId: String, outcome: JsonObject) = store.commit(lease) {
+        val current = running(taskId)
+        val open = activeTasks()
+        putTask(current.copy(status = TaskStatus.COMPLETING, checkpoint = outcome))
+        settleOwners(open)
+    }
+
+    suspend fun cancelTree(lease: SessionLease, taskId: String, includeBackground: Boolean = false) = store.commit(lease) {
+        val open = activeTasks()
+        val root = task(taskId)
+        if (root?.background == true && !includeBackground) return@commit
+        val cancelled = descendants(open, listOf(taskId), includeBackground)
+        for (task in open) {
+            if (task.id == taskId || task.id in cancelled) putTask(task.copy(status = TaskStatus.CANCELLED, wait = null))
+        }
+        settleOwners(open)
+    }
+
+    private fun DurableTransaction.running(id: String): TaskRecord = checkNotNull(task(id)).also {
+        check(it.status == TaskStatus.RUNNING) { "Task is not running" }
+    }
+
+    private fun signalRef(taskId: String, key: String) = DocumentRef("task-signal", taskId, key)
+
+    private fun TaskRecord.due(now: Long) = (wait as? TaskWait.Sleep)?.untilMillis?.let { it <= now } == true
+
+    private fun TaskWait.Children.ready(finished: Int) = if (policy == JoinPolicy.ALL) finished == ids.size else finished > 0
+
+    // Walk each edge once. A detached background branch keeps its own ordinary children.
+    private fun DurableTransaction.descendants(open: List<TaskRecord>, roots: List<String>, includeBackground: Boolean): Set<String> {
+        // Include terminal intermediate owners so a retry can still reach their unfinished descendants.
+        val indexed = mutableMapOf<String, TaskRecord>()
+        val pendingOwners = ArrayDeque(open)
+        while (pendingOwners.isNotEmpty()) {
+            val next = pendingOwners.removeFirst()
+            if (indexed.put(next.id, next) != null) continue
+            next.ownerTaskId?.let { owner -> task(owner)?.let(pendingOwners::addLast) }
+        }
+        val children = indexed.values.filter { includeBackground || !it.background }.groupBy { it.ownerTaskId }
+        val pending = ArrayDeque(roots)
+        val seen = mutableSetOf<String>()
+        while (pending.isNotEmpty()) {
+            for (child in children[pending.removeFirst()].orEmpty()) if (seen.add(child.id)) pending.addLast(child.id)
+        }
+        return seen
+    }
+
+    // Finalize leaves first, then evaluate joins against the final live set, including this commit's changes.
+    private fun DurableTransaction.settleOwners(open: List<TaskRecord>) {
+        val live = open.associateByTo(mutableMapOf()) { it.id }
+        for (task in tasks) {
+            if (task.status.terminal) live.remove(task.id) else live[task.id] = task
+        }
+        val children = live.values.filterNot { it.background }.groupingBy { it.ownerTaskId }.eachCount().toMutableMap()
+        val ready = ArrayDeque(live.values.filter { it.status == TaskStatus.COMPLETING && it.id !in children })
+        while (ready.isNotEmpty()) {
+            val task = ready.removeFirst()
+            live.remove(task.id)
+            putTask(task.copy(status = TaskStatus.COMPLETED))
+            if (task.background) continue
+            val owner = live[task.ownerTaskId] ?: continue
+            val remaining = children.getValue(owner.id) - 1
+            children[owner.id] = remaining
+            if (remaining == 0 && owner.status == TaskStatus.COMPLETING) ready.addLast(owner)
+        }
+        for (task in live.values) {
+            val join = task.wait as? TaskWait.Children ?: continue
+            if (join.ready(join.ids.count { it !in live })) putTask(task.copy(status = TaskStatus.REQUESTED, wait = null))
         }
     }
 

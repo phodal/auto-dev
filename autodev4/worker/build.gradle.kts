@@ -1,4 +1,5 @@
 plugins {
+    application
     kotlin("jvm")
     kotlin("plugin.serialization")
 }
@@ -14,6 +15,7 @@ dependencies {
     implementation(libs.ktor.client.content)
     implementation(libs.coroutines.core)
     implementation(libs.serialization.json)
+    testImplementation(project(":storage-sqlite"))
     testImplementation(kotlin("test"))
     testImplementation(libs.ktor.server.test)
     testImplementation(libs.ktor.client.cio)
@@ -24,4 +26,9 @@ kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.J
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
+}
+
+application {
+    applicationName = "autodev4-worker"
+    mainClass.set("cc.unitmesh.autodev.worker.WorkerMainKt")
 }

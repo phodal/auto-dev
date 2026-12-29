@@ -65,7 +65,53 @@ interface LeaseManager {
 /**
  * Mutations collected for one atomic commit. The store applies every change or none of them.
  */
-class DurableTransaction constructor() {
+class DurableTransaction {
+    private class Readers(
+        val task: (String) -> TaskRecord?,
+        val active: () -> List<TaskRecord>,
+        val document: (DocumentRef) -> JsonObject?,
+    )
+
+    private var readers: Readers? = null
+
+    /** The store owns the lock and lease check. Never let a captured transaction read after commit. */
+    fun <T> collect(
+        sessionId: String,
+        task: (String) -> TaskRecord?,
+        active: () -> List<TaskRecord>,
+        document: (DocumentRef) -> JsonObject?,
+        block: DurableTransaction.() -> T,
+    ): T {
+        check(readers == null)
+        readers = Readers(task, active, document)
+        try {
+            val result = block()
+            require(tasks.all { it.sessionId == sessionId }) { "Task belongs to another session" }
+            return result
+        } finally {
+            readers = null
+        }
+    }
+
+    fun task(id: String): TaskRecord? {
+        val source = checkNotNull(readers)
+        return tasks.lastOrNull { it.id == id } ?: source.task(id)
+    }
+
+    fun activeTasks(): List<TaskRecord> {
+        val active = checkNotNull(readers).active().associateByTo(mutableMapOf()) { it.id }
+        for (task in tasks) {
+            if (task.status.terminal) active.remove(task.id) else active[task.id] = task
+        }
+        return active.values.toList()
+    }
+
+    fun document(ref: DocumentRef): JsonObject? {
+        val source = checkNotNull(readers)
+        val pending = documents.lastOrNull { it.first == ref }
+        return if (pending == null) source.document(ref) else pending.second
+    }
+
     val entries = mutableListOf<JsonObject>()
     var selected: Boolean = false
         internal set
@@ -143,6 +189,7 @@ interface DurableStore : LeaseManager, AutoCloseable {
      */
     suspend fun claimReceipt(lease: SessionLease, receipt: DurableReceipt): DurableReceipt?
     suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T
+    suspend fun lookupTask(sessionId: String, taskId: String): TaskRecord?
     suspend fun unfinishedTasks(sessionId: String): List<TaskRecord>
     suspend fun findSubmission(sessionId: String, requestId: String): JsonObject?
     suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject?

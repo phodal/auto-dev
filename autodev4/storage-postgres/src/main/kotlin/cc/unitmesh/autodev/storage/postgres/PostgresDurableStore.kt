@@ -229,20 +229,37 @@ class PostgresDurableStore private constructor(
             val session = writable(lease)
             check(session.principal != null) { "Session is not bound" }
             val transaction = DurableTransaction()
-            val value = transaction.block()
+            val value = transaction.collect(
+                lease.sessionId,
+                { readTask(lease.sessionId, it) },
+                { readActiveTasks(lease.sessionId) },
+                { readDocumentRow(lease.sessionId, it) },
+                block,
+            )
             apply(lease, transaction)
             value
         }
     }
 
-    override suspend fun unfinishedTasks(sessionId: String): List<TaskRecord> = exclusive {
+    override suspend fun lookupTask(sessionId: String, taskId: String): TaskRecord? =
+        exclusive { readTask(sessionId, taskId) }
+
+    private fun readTask(sessionId: String, taskId: String): TaskRecord? =
+        connection.prepareStatement("SELECT * FROM tasks WHERE session_id = ? AND task_id = ?").use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, taskId)
+            statement.executeQuery().use { rows -> if (rows.next()) rows.toTask() else null }
+        }
+
+    override suspend fun unfinishedTasks(sessionId: String): List<TaskRecord> = exclusive { readActiveTasks(sessionId) }
+
+    private fun readActiveTasks(sessionId: String): List<TaskRecord> =
         connection.prepareStatement(
-            "SELECT * FROM tasks WHERE session_id = ? AND status IN ('REQUESTED', 'RUNNING')"
+            "SELECT * FROM tasks WHERE session_id = ? AND status NOT IN ('COMPLETED', 'INTERRUPTED', 'CANCELLED')"
         ).use { statement ->
             statement.setString(1, sessionId)
             statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.toTask()) } }
         }
-    }
 
     override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = exclusive {
         readJson("SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?", sessionId, requestId)
@@ -261,8 +278,11 @@ class PostgresDurableStore private constructor(
         }
     }
 
-    override suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject? = exclusive {
-        connection.prepareStatement(
+    override suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject? =
+        exclusive { readDocumentRow(sessionId, ref) }
+
+    private fun readDocumentRow(sessionId: String, ref: DocumentRef): JsonObject? {
+        return connection.prepareStatement(
             "SELECT value_json FROM documents WHERE session_id = ? AND kind = ? AND scope = ? AND doc_id = ?"
         ).use { statement ->
             statement.setString(1, sessionId)
@@ -333,8 +353,8 @@ class PostgresDurableStore private constructor(
 
     private fun apply(lease: SessionLease, transaction: DurableTransaction) {
         val sessionId = lease.sessionId
-        val known = readEntryIds(sessionId)
-        var seq = readMaxSeq(sessionId)
+        val known = if (transaction.entries.isNotEmpty() || transaction.selected) readEntryIds(sessionId) else mutableSetOf()
+        var seq = if (transaction.entries.isEmpty()) 0L else readMaxSeq(sessionId)
         for (entry in transaction.entries) {
             val id = validateJournalEntry(sessionId, entry, known::contains)
             seq += 1
@@ -379,7 +399,7 @@ class PostgresDurableStore private constructor(
                 statement.setString(4, task.ownerTaskId)
                 statement.setBoolean(5, task.background)
                 statement.setString(6, task.replay.name)
-                statement.setString(7, task.checkpoint.toString())
+                statement.setString(7, task.storedCheckpoint().toString())
                 statement.setString(8, task.status.name)
                 statement.executeUpdate()
             }
@@ -517,7 +537,7 @@ class PostgresDurableStore private constructor(
         seq = getLong("seq"),
     )
 
-    private fun ResultSet.toTask() = TaskRecord(
+    private fun ResultSet.toTask() = restoreTask(
         id = getString("task_id"),
         sessionId = getString("session_id"),
         kind = TaskKind.valueOf(getString("kind")),

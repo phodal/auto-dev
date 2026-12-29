@@ -135,7 +135,9 @@ class MemoryDurableStore(
         val session = writable(lease)
         checkNotNull(session.binding) { "Session is not bound" }
         val transaction = DurableTransaction()
-        val value = transaction.block()
+        val value = transaction.collect(
+            lease.sessionId, session.tasks::get, { session.activeTasks() }, session.documents::get, block,
+        )
         apply(session, lease.sessionId, transaction)
         value
     }
@@ -195,10 +197,16 @@ class MemoryDurableStore(
         }
     }
 
+    private fun Session.activeTasks() = tasks.values.filterNot { it.status.terminal }
+
+    override suspend fun lookupTask(sessionId: String, taskId: String): TaskRecord? = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        sessions[sessionId]?.tasks?.get(taskId)
+    }
+
     override suspend fun unfinishedTasks(sessionId: String): List<TaskRecord> = mutex.withLock {
-        sessions[sessionId]?.tasks?.values?.filter {
-            it.status == TaskStatus.REQUESTED || it.status == TaskStatus.RUNNING
-        }.orEmpty()
+        check(!closed) { "Durable store is closed" }
+        sessions[sessionId]?.activeTasks().orEmpty()
     }
 
     override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = mutex.withLock {

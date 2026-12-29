@@ -194,7 +194,7 @@ class WorkerTest {
 
     @Test fun cancelBeforeProcessRegistrationDoesNotStartTheCommand() = testApplication {
         val root = Files.createTempDirectory("worker-cancel")
-        application { worker(root) }
+        application { worker(root, allowShell = true) }
         val marker = root.resolve("started.txt")
         client.post("/v1/process/cancel") {
             contentType(ContentType.Application.Json)
@@ -212,7 +212,7 @@ class WorkerTest {
 
     @Test fun cancellingOneInvocationLeavesAnotherCallIdRunning() = testApplication {
         val root = Files.createTempDirectory("worker-ids")
-        application { worker(root) }
+        application { worker(root, allowShell = true) }
         kotlinx.coroutines.coroutineScope {
             val first = async {
                 client.post("/v1/process/run") {
