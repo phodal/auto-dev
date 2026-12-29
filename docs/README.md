@@ -12,6 +12,7 @@
 | [编辑器接入](IDE-INDEPENDENCE.md) | ACP 配置、能力与限制 |
 | [Code Mode](CODEMODE.md) | 只读 guest 脚本调用宿主工具 |
 | [可恢复检查示例](../examples/recoverable-checks/README.md) | 修改、失败、硬退出、取消和重连 |
+| [真实模型订单验收](../examples/order-checks/README.md) | Flash 多轮编码、测试失败反馈、新进程续聊和独立审查 |
 
 ## 设计与验收
 
