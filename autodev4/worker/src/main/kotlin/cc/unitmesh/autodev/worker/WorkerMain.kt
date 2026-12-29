@@ -1,0 +1,48 @@
+package cc.unitmesh.autodev.worker
+
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Path
+
+/** Standalone execution plane. Secrets are read from the environment and never printed. */
+fun main(args: Array<String>): Unit = runBlocking {
+    val options = parseWorkerOptions(args.toList())
+    val token = requireNotNull(System.getenv("AUTODEV4_WORKER_TOKEN")) { "AUTODEV4_WORKER_TOKEN is required" }
+    val server = embeddedServer(CIO, host = options.host, port = options.port) {
+        worker(options.workspace, token, options.allowShell)
+    }
+    server.start(wait = false)
+    val port = server.engine.resolvedConnectors().single().port
+    println("AUTODEV4_WORKER_READY $port")
+    System.out.flush()
+    Runtime.getRuntime().addShutdownHook(Thread { server.stop(500, 3_000) })
+    kotlinx.coroutines.awaitCancellation()
+}
+
+internal data class WorkerOptions(val workspace: Path, val host: String, val port: Int, val allowShell: Boolean)
+
+internal fun parseWorkerOptions(args: List<String>): WorkerOptions {
+    var workspace: Path? = null
+    var host = "127.0.0.1"
+    var port = 0
+    var allowShell = false
+    val seen = mutableSetOf<String>()
+    var index = 0
+    while (index < args.size) {
+        val flag = args[index++]
+        require(seen.add(flag)) { "Duplicate worker option" }
+        if (flag == "--allow-shell") {
+            allowShell = true
+            continue
+        }
+        require(flag in setOf("--workspace", "--host", "--port") && index < args.size) { "Invalid worker option" }
+        val value = args[index++]
+        when (flag) {
+            "--workspace" -> workspace = Path.of(value).toRealPath()
+            "--host" -> host = value.also { require(it.isNotBlank()) }
+            "--port" -> port = value.toInt().also { require(it in 0..65535) }
+        }
+    }
+    return WorkerOptions(requireNotNull(workspace) { "--workspace is required" }, host, port, allowShell)
+}

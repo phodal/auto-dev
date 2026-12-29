@@ -58,6 +58,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlin.uuid.Uuid
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+private class DurableToolOwner(val taskId: String) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<DurableToolOwner>
+}
 
 data class Attempt(val sessionId: String, val id: String)
 data class RunResult(
@@ -167,7 +173,7 @@ class ExecutionHost(
             putTask(
                 TaskRecord(
                     id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                    replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                    ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
                         put("messages", request.messages.size)
                     },
                     status = TaskStatus.REQUESTED,
@@ -180,7 +186,7 @@ class ExecutionHost(
                     putTask(
                         TaskRecord(
                             id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                            replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                            ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
                                 put("done", true)
                             },
                             status = TaskStatus.COMPLETED,
@@ -193,7 +199,7 @@ class ExecutionHost(
                 putTask(
                     TaskRecord(
                         id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                        replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                        ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
                             put("error", failure.message ?: "interrupted")
                         },
                         status = TaskStatus.INTERRUPTED,
@@ -475,7 +481,6 @@ class ExecutionHost(
 
     private suspend fun recoverInterruptedTurn(signal: AbortSignal) {
         val runtime = durable ?: return
-        runtime.runner.resumeUnfinished(runtime.lease)
         val history = sessionHistory()
         val assistantIndex = history.indexOfLast { it.role == "assistant" }
         if (assistantIndex < 0) return
@@ -569,7 +574,7 @@ class ExecutionHost(
     private fun persistTool(registration: Registration, tool: AgentTool): AgentTool {
         val runtime = durable ?: return tool
         return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
-            val owner = observed.value?.id
+            val owner = currentCoroutineContext()[DurableToolOwner]?.taskId ?: observed.value?.id
             runtime.store.commit(runtime.lease) {
                 putTask(
                     TaskRecord(
@@ -584,7 +589,7 @@ class ExecutionHost(
                 )
             }
             try {
-                tool.execute(id, args, signal, update).also { result ->
+                withContext(DurableToolOwner(id)) { tool.execute(id, args, signal, update) }.also { result ->
                     runtime.store.commit(runtime.lease) {
                         putTask(
                             TaskRecord(
@@ -736,7 +741,7 @@ class ExecutionHost(
     }
 
     private suspend fun execute(run: Active, text: String?, recover: Boolean = false): RunResult {
-        val messages = own(run) {
+        val messages = own(run, recover) {
             if (recover) recoverInterruptedTurn(it.signal)
             if (text == null) session.resume(it.signal) else session.prompt(text, it.signal)
         }
@@ -744,7 +749,7 @@ class ExecutionHost(
         return RunResult(run.attempt, messages, run.signal.aborted, run.steering, run.followUps)
     }
 
-    private suspend fun <T> own(run: Active, block: suspend (Active) -> T): T {
+    private suspend fun <T> own(run: Active, recover: Boolean = false, block: suspend (Active) -> T): T {
         control.withLock {
             check(!closed) { "Session is closed" }
             check(active == null && (replacement == null || replacement === run)) { "A prompt is already active" }
@@ -752,7 +757,9 @@ class ExecutionHost(
             active = run
             observed.value = run.attempt
         }
+        var completion = TaskStatus.COMPLETED
         try {
+            if (recover) durable?.runner?.resumeUnfinished(durable.lease)
             durable?.store?.commit(durable.lease) {
                 putTask(
                     TaskRecord(
@@ -766,6 +773,9 @@ class ExecutionHost(
                 )
             }
             return block(run)
+        } catch (failure: Throwable) {
+            completion = TaskStatus.INTERRUPTED
+            throw failure
         } finally {
             withContext(NonCancellable) {
                 val retired = try {
@@ -789,7 +799,7 @@ class ExecutionHost(
                                         kind = TaskKind.EXTENSION,
                                         replay = ReplayPolicy.SAFE,
                                         checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
-                                        status = TaskStatus.COMPLETED,
+                                        status = completion,
                                     )
                                 )
                             }

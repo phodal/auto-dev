@@ -152,7 +152,10 @@ fun Application.gateway(store: DurableStore, sessions: GatewaySessions = Gateway
 }
 
 private suspend fun needsResume(store: DurableStore, sessionId: String): Boolean {
-    if (store.unfinishedTasks(sessionId).isNotEmpty()) return true
+    if (store.unfinishedTasks(sessionId).any {
+        it.status == cc.unitmesh.autodev.durable.TaskStatus.REQUESTED ||
+            it.status == cc.unitmesh.autodev.durable.TaskStatus.RUNNING
+    }) return true
     val loaded = store.load(sessionId) ?: return false
     val last = selectedBranch(loaded).asReversed().firstOrNull { entry ->
         entry["type"]?.toString()?.contains("message") == true

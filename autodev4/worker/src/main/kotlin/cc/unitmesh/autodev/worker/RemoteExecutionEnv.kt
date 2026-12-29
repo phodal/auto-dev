@@ -15,6 +15,13 @@ import io.ktor.client.call.body
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.post
+import io.ktor.client.request.HttpRequestBuilder
+import io.ktor.client.request.header
+import io.ktor.http.HttpHeaders
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.cancelAndJoin
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
@@ -35,21 +42,24 @@ class RemoteExecutionEnv(
     override val target: String,
     private val baseUrl: String,
     private val client: HttpClient = defaultWorkerClient(),
+    bearerToken: String? = null,
 ) : ExecutionEnv {
-    override val files: FileOperations = RemoteFileOperations(baseUrl, client)
-    override val search: SearchOperations = RemoteSearchOperations(baseUrl, client)
-    override val process: ProcessOperations = RemoteProcessOperations(baseUrl, client)
+    override val files: FileOperations = RemoteFileOperations(baseUrl, client, bearerToken)
+    override val search: SearchOperations = RemoteSearchOperations(baseUrl, client, bearerToken)
+    override val process: ProcessOperations = RemoteProcessOperations(baseUrl, client, bearerToken)
 }
 
 class RemoteExecutionEnvFactory(
     private val endpoints: Map<String, String>,
     private val client: HttpClient = defaultWorkerClient(),
+    private val bearerTokens: Map<String, String> = emptyMap(),
 ) : ExecutionEnvFactory {
     override suspend fun create(binding: ExecutionBinding): ExecutionEnv {
         val url = endpoints[binding.target]
             ?: throw IllegalStateException("Execution target ${binding.target} is offline or unavailable")
         try {
             client.post("$url/v1/search/list") {
+                bearerTokens[binding.target]?.let { header(HttpHeaders.Authorization, "Bearer $it") }
                 contentType(ContentType.Application.Json)
                 setBody(PathRequest("."))
             }.requireSuccess()
@@ -58,12 +68,13 @@ class RemoteExecutionEnvFactory(
         } catch (failure: Exception) {
             throw IllegalStateException("Execution target ${binding.target} is offline or unavailable", failure)
         }
-        return RemoteExecutionEnv(binding.target, url, client)
+        return RemoteExecutionEnv(binding.target, url, client, bearerTokens[binding.target])
     }
 }
 
 fun defaultWorkerClient() = HttpClient(CIO) {
     expectSuccess = true
+    followRedirects = false
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
 }
 
@@ -72,13 +83,21 @@ private suspend fun HttpResponse.requireSuccess(): HttpResponse {
     return this
 }
 
+private suspend fun HttpClient.workerPost(
+    bearerToken: String?, url: String, block: HttpRequestBuilder.() -> Unit,
+): HttpResponse = post(url) {
+    bearerToken?.let { header(HttpHeaders.Authorization, "Bearer $it") }
+    block()
+}
+
 private class RemoteFileOperations(
     private val baseUrl: String,
     private val client: HttpClient,
+    private val bearerToken: String?,
 ) : FileOperations {
     override suspend fun read(path: String, context: OperationContext): String {
         context.checkActive()
-        return client.post("$baseUrl/v1/files/read") {
+        return client.workerPost(bearerToken, "$baseUrl/v1/files/read") {
             contentType(ContentType.Application.Json)
             setBody(PathRequest(path, context.callId))
         }.requireSuccess().body<TextResponse>().content
@@ -87,7 +106,7 @@ private class RemoteFileOperations(
     @OptIn(ExperimentalEncodingApi::class)
     override suspend fun readBytes(path: String, context: OperationContext): ByteArray {
         context.checkActive()
-        val encoded = client.post("$baseUrl/v1/files/readBytes") {
+        val encoded = client.workerPost(bearerToken, "$baseUrl/v1/files/readBytes") {
             contentType(ContentType.Application.Json)
             setBody(PathRequest(path, context.callId))
         }.requireSuccess().body<BytesResponse>().content
@@ -96,7 +115,7 @@ private class RemoteFileOperations(
 
     override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
         context.checkActive()
-        client.post("$baseUrl/v1/files/write") {
+        client.workerPost(bearerToken, "$baseUrl/v1/files/write") {
             contentType(ContentType.Application.Json)
             setBody(WriteRequest(path, content, expectedContent, context.callId))
         }.requireSuccess()
@@ -106,10 +125,11 @@ private class RemoteFileOperations(
 private class RemoteSearchOperations(
     private val baseUrl: String,
     private val client: HttpClient,
+    private val bearerToken: String?,
 ) : SearchOperations {
     override suspend fun list(path: String, context: OperationContext): List<DirectoryEntry> {
         context.checkActive()
-        return client.post("$baseUrl/v1/search/list") {
+        return client.workerPost(bearerToken, "$baseUrl/v1/search/list") {
             contentType(ContentType.Application.Json)
             setBody(PathRequest(path, context.callId))
         }.requireSuccess().body<ListResponse>().entries.map { DirectoryEntry(it.name, it.isDirectory) }
@@ -117,7 +137,7 @@ private class RemoteSearchOperations(
 
     override suspend fun find(path: String, pattern: String, maxResults: Int, context: OperationContext): List<String> {
         context.checkActive()
-        return client.post("$baseUrl/v1/search/find") {
+        return client.workerPost(bearerToken, "$baseUrl/v1/search/find") {
             contentType(ContentType.Application.Json)
             setBody(FindRequest(path, pattern, maxResults, context.callId))
         }.requireSuccess().body<PathsResponse>().paths
@@ -125,7 +145,7 @@ private class RemoteSearchOperations(
 
     override suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext): List<GrepLine> {
         context.checkActive()
-        return client.post("$baseUrl/v1/search/grep") {
+        return client.workerPost(bearerToken, "$baseUrl/v1/search/grep") {
             contentType(ContentType.Application.Json)
             setBody(
                 GrepRequest(
@@ -140,6 +160,7 @@ private class RemoteSearchOperations(
 private class RemoteProcessOperations(
     private val baseUrl: String,
     private val client: HttpClient,
+    private val bearerToken: String?,
 ) : ProcessOperations {
     override suspend fun run(
         command: String,
@@ -150,27 +171,38 @@ private class RemoteProcessOperations(
         context.checkActive()
         return coroutineScope {
             val invocationId = java.util.UUID.randomUUID().toString()
-            val watcher = launch {
-                while (isActive && !context.signal.aborted) delay(25)
-                if (context.signal.aborted) {
+            var finished = false
+            suspend fun cancelRemote() = withContext(NonCancellable) {
+                // A cancelled HTTP call cannot carry cleanup. Use an independent request with a bounded wait.
+                withTimeoutOrNull(3_000) {
                     try {
-                        client.post("$baseUrl/v1/process/cancel") {
+                        client.workerPost(bearerToken, "$baseUrl/v1/process/cancel") {
                             contentType(ContentType.Application.Json)
                             setBody(CancelRequest(context.callId, invocationId))
                         }.requireSuccess()
                     } catch (_: Exception) {
+                        // The host receipt remains unknown if the execution plane is unavailable.
                     }
                 }
             }
+            val watcher = launch {
+                while (isActive && !context.signal.aborted) delay(25)
+                if (context.signal.aborted) cancelRemote()
+            }
             try {
-                val response = client.post("$baseUrl/v1/process/run") {
+                val response = client.workerPost(bearerToken, "$baseUrl/v1/process/run") {
                     contentType(ContentType.Application.Json)
                     setBody(ProcessRequest(command, timeoutSeconds, context.callId, invocationId))
                 }.requireSuccess().body<ProcessResponse>()
+                finished = true
+                context.checkActive()
                 if (response.output.isNotEmpty()) emit(response.output)
                 response.exitCode
             } finally {
-                watcher.cancel()
+                withContext(NonCancellable) {
+                    watcher.cancelAndJoin()
+                    if (!finished) cancelRemote()
+                }
             }
         }
     }

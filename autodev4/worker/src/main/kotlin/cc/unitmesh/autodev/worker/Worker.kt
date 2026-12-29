@@ -7,6 +7,10 @@ import cc.unitmesh.autodev.host.jvm.JvmFileOperations
 import cc.unitmesh.autodev.host.jvm.JvmProcessOperations
 import cc.unitmesh.autodev.host.jvm.JvmSearchOperations
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.HttpHeaders
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.ApplicationStopped
+import io.ktor.server.routing.get
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
 import io.ktor.server.application.install
@@ -83,7 +87,17 @@ data class GrepHit(val path: String, val lineNumber: Int, val text: String, val 
 data class ProcessResponse(val exitCode: Int?, val output: String)
 
 /** Remote execution plane. Authorization and receipts stay on the control-plane host. */
-fun Application.worker(workspace: Path) {
+fun Application.worker(workspace: Path, bearerToken: String? = null, allowShell: Boolean = false) {
+    require(bearerToken == null || (bearerToken.isNotBlank() && bearerToken.all { it.code in 33..126 })) {
+        "Worker token must contain printable ASCII without whitespace"
+    }
+    if (bearerToken != null) intercept(ApplicationCallPipeline.Plugins) {
+        val supplied = call.request.headers[HttpHeaders.Authorization]
+        if (supplied != "Bearer $bearerToken") {
+            call.respond(HttpStatusCode.Unauthorized)
+            finish()
+        }
+    }
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
     val files = JvmFileOperations(workspace)
     val search = JvmSearchOperations(workspace)
@@ -91,7 +105,9 @@ fun Application.worker(workspace: Path) {
     val running = ConcurrentHashMap<String, AbortSignal>()
     val cancelled = ConcurrentHashMap<String, Long>()
     val processLock = Any()
+    monitor.subscribe(ApplicationStopped) { running.values.forEach { it.abort() } }
     routing {
+        get("/v1/health") { call.respond(HttpStatusCode.OK, "ready") }
         post("/v1/files/read") {
             val body = call.receive<PathRequest>()
             val content = files.read(body.path, OperationContext(body.callId, AbortSignal()))
@@ -123,14 +139,19 @@ fun Application.worker(workspace: Path) {
             call.respond(GrepResponse(lines.map { GrepHit(it.path, it.lineNumber, it.text, it.isMatch) }))
         }
         post("/v1/process/run") {
+            if (!allowShell) return@post call.respond(HttpStatusCode.Forbidden)
             val body = call.receive<ProcessRequest>()
             val key = body.invocationId.ifBlank { body.callId }
             val signal = AbortSignal()
-            synchronized(processLock) {
+            val registered = synchronized(processLock) {
                 purgeExpiredCancellations(cancelled)
-                if (cancelled.remove(key) != null) signal.abort()
-                running[key] = signal
+                if (running.containsKey(key)) false else {
+                    if (cancelled.remove(key) != null) signal.abort()
+                    running[key] = signal
+                    true
+                }
             }
+            if (!registered) return@post call.respond(HttpStatusCode.Conflict, "Invocation is already running")
             try {
                 val output = BoundedProcessOutput()
                 val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, signal)) {
