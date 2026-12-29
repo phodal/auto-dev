@@ -8,7 +8,9 @@ import cc.unitmesh.autodev.ai.ToolCall
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.coding.session.SessionManager
 import cc.unitmesh.autodev.durable.DurableBinding
+import cc.unitmesh.autodev.durable.DurableTaskCoordinator
 import cc.unitmesh.autodev.durable.MemoryDurableStore
+import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.DurableRuntime
 import cc.unitmesh.autodev.host.ExecutionBinding
@@ -116,6 +118,48 @@ class GatewayTest {
         assertEquals(0, store.unfinishedTasks("sess1").size)
         val next = client.post("/sessions/sess1/lease?owner=node-c&ttlMillis=30000")
         assertEquals(HttpStatusCode.OK, next.status, next.bodyAsText())
+        store.close()
+    }
+
+    @Test fun takeoverUsesTheInjectedCoordinatorFactory() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val binding = DurableBinding("owner", "sess-factory", "local", "/workspace")
+        val header = buildJsonObject {
+            put("type", "session")
+            put("id", "sess-factory")
+            put("version", 3)
+            put("cwd", "/workspace")
+        }
+        val lease = store.acquire("sess-factory", "writer")
+        store.bind(lease, binding, header)
+        store.commit(lease) {
+            putTask(
+                cc.unitmesh.autodev.durable.TaskRecord(
+                    id = "factory-task",
+                    sessionId = "sess-factory",
+                    kind = cc.unitmesh.autodev.durable.TaskKind.TOOL_CALL,
+                    replay = cc.unitmesh.autodev.durable.ReplayPolicy.SAFE,
+                    checkpoint = buildJsonObject { put("call", "c1") },
+                    status = cc.unitmesh.autodev.durable.TaskStatus.RUNNING,
+                ),
+            )
+        }
+        lease.release()
+        var calls = 0
+        application {
+            gateway(store, coordinatorFactory = { durableStore ->
+                object : DurableTaskCoordinator by StoreTaskRunner(durableStore) {
+                    override suspend fun resumeUnfinished(lease: cc.unitmesh.autodev.durable.SessionLease) {
+                        calls += 1
+                    }
+                }
+            })
+        }
+
+        val takeover = client.post("/sessions/sess-factory/takeover?owner=node-b")
+        assertEquals(HttpStatusCode.OK, takeover.status, takeover.bodyAsText())
+        assertEquals(1, calls)
+        assertEquals(1, store.unfinishedTasks("sess-factory").size)
         store.close()
     }
 
