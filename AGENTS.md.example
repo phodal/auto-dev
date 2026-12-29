@@ -2,9 +2,9 @@
 
 ## 架构与边界
 
-- 仓库只保留 `autodev4/` 独立 Runtime。旧 IDEA 插件、`mpp-*` 和 `xiuper-*` 产品已移除。
-- 根目录 `./gradlew` 转发到 `autodev4/` 的 Wrapper。构建脚本、版本目录和源集统一维护在 `autodev4/`。
-- 修改前阅读 `autodev4/ARCHITECTURE.md`。模块依赖遵守其中的有向图，禁止回引 IntelliJ、PSI、Jewel 或旧内核。
+- 仓库只保留独立的 AutoDev 4 Runtime。旧 IDEA 插件、`mpp-*` 和 `xiuper-*` 产品已移除。
+- 仓库根目录是唯一的 Gradle 工程，直接使用根目录的 Wrapper、构建脚本和版本目录。
+- 修改前阅读 `ARCHITECTURE.md`。模块依赖遵守其中的有向图，禁止回引 IntelliJ、PSI、Jewel 或旧内核。
 - `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 保持 Kotlin Multiplatform 边界，考虑 JVM、Android、iOS、JS、Wasm。
 - JDBC 存储、Gateway、Worker 和 CLI 留在 JVM 模块。ACP SDK 限定在 CLI，编辑器通过协议连接。
 - 工具通过端口访问文件、进程、授权和回执。新平台通过注入实现扩展，保留明确的能力错误。
@@ -15,9 +15,9 @@
 
 ```sh
 ./gradlew :cli:installDist :host:jvmTest :cli:test
-node --test autodev4/conformance/architecture.test.mjs
-npm ci --prefix autodev4/conformance --ignore-scripts --no-audit --no-fund
-node --test autodev4/conformance/acp.test.mjs autodev4/conformance/cli-acp.test.mjs
+node --test conformance/architecture.test.mjs
+npm ci --prefix conformance --ignore-scripts --no-audit --no-fund
+node --test conformance/acp.test.mjs conformance/cli-acp.test.mjs
 ```
 
 - 清理只使用模块任务，例如 `./gradlew :ai:clean`，避免全局 clean 和删除共享缓存。

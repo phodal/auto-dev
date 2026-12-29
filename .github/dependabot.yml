@@ -1,17 +1,17 @@
 version: 2
 updates:
   - package-ecosystem: "gradle"
-    directory: "/autodev4"
+    directory: "/"
     target-branch: "autodev4"
     schedule:
       interval: "weekly"
   - package-ecosystem: "npm"
-    directory: "/autodev4/conformance"
+    directory: "/conformance"
     target-branch: "autodev4"
     schedule:
       interval: "weekly"
   - package-ecosystem: "npm"
-    directory: "/autodev4/codemode/sidecar"
+    directory: "/codemode/sidecar"
     target-branch: "autodev4"
     schedule:
       interval: "weekly"
