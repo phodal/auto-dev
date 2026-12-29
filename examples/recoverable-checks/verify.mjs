@@ -72,6 +72,17 @@ function verify(dir, db) {
   const before = file("before.json"), s = file("evidence.json"), repair = file("repair.json");
   const original = capture(repo, true), current = capture(repo, false);
   const processes = file("processes.json");
+  const expectedProcesses = ["initial.json", "git-init.log", "git-add.log", "git-commit.log", "before.json",
+    "after-edit.json", "retry.log", "evidence.json"];
+  if (name === "normal" || name === "reconnect") expectedProcesses.push("normal.log");
+  if (name === "fail") expectedProcesses.push("fail.log");
+  if (crash) expectedProcesses.push("crash.json", "crash.log", "recover.log");
+  if (cancel) expectedProcesses.push("normal.log", "running.json", "cancel.log", "reject-cancel.log", "reject-new-id.log", "cancelled.json");
+  else expectedProcesses.push("after.json", "readback.json");
+  assert.deepEqual(Object.keys(processes).sort(), expectedProcesses.sort());
+  const allProcesses = Object.values(processes);
+  assert.ok(allProcesses.every(record => record && Number.isSafeInteger(record.pid) && record.pid > 1 && Number.isInteger(record.exitCode)));
+  assert.equal(new Set(allProcesses.map(record => record.pid)).size, allProcesses.length);
   const processRecord = name => {
     const record = processes[name];
     assert.ok(record && Number.isSafeInteger(record.pid) && record.pid > 1, `Invalid process identity for ${name}`);
@@ -176,7 +187,8 @@ function verify(dir, db) {
       assert.equal(running.execution, "RUNNING");
       assert.deepEqual(running.unknowns, s.unknowns);
       assert.deepEqual(file("cancelled.json"), s);
-      assert.ok(stopped.nodeGone && stopped.socketClosed && Number.isInteger(stopped.exitCode) && stopped.exitCode !== 0);
+      assert.ok(stopped.nodeGone && Number.isInteger(stopped.exitCode) && stopped.exitCode !== 0);
+      assert.equal(stopped.socketClosed, true);
       assert.equal(stopped.cancelled, s.execution);
       assert.ok(Number.isSafeInteger(stopped.pid) && stopped.pid > 1);
       assert.equal(processRecord("cancel.log").exitCode, stopped.exitCode);

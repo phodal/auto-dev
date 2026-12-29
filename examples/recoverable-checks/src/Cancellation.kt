@@ -52,7 +52,7 @@ internal fun Example.cancelCheck(): JsonObject {
                     put("pid", pid)
                     put("exitCode", child.exitValue())
                     put("nodeGone", !node.isAlive)
-                    put("socketClosed", true)
+                    put("socketClosed", socket.getInputStream().read() == -1)
                     put("running", running.text("execution"))
                     put("cancelled", cancelled.text("execution"))
                     put("effect", Files.readString(effect))
