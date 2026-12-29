@@ -24,3 +24,17 @@ java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
 }
+
+// The example uses the gateway's JVM test classpath. It is not shipped with the server.
+kotlin.sourceSets.named("test") {
+    kotlin.srcDir(rootProject.file("examples/recoverable-checks/src"))
+}
+
+tasks.register<JavaExec>("recoverableChecks") {
+    group = "verification"
+    description = "Run the recoverable coding example against real Git, SQLite, Node and the local gateway"
+    dependsOn(tasks.testClasses, ":cli:installDist")
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("cc.unitmesh.autodev.example.RecoverableChecksKt")
+    workingDir = rootProject.projectDir
+}

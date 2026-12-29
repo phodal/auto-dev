@@ -2,6 +2,8 @@
 
 在仓库根目录执行 `./gradlew :cli:installDist`。这些命令需要 JDK 17 或 21、Git 和 `PATH` 中的 Node 26，版本以 [`.node-version`](.node-version) 为准。检查使用本机 JVM 与 SQLite，无需模型配置。只对可信项目授予 `--allow-shell`，测试代码拥有当前用户的本机权限。
 
+要让 Agent 实际编辑文件并在崩溃、取消、重连后核对结果，运行 `./gradlew :gateway:recoverableChecks`。见[完整参考工程](examples/recoverable-checks/README.md)。
+
 ## 从一次失败开始
 
 以下命令使用临时目录。请在同一个 shell 里运行。示例文件 `sum.mjs` 起初把加法写成了减法。

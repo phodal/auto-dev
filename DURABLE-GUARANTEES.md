@@ -118,3 +118,16 @@ python3 conformance/check-durable-baseline.py --require-postgres
 | 查询、重放和取消 | `SqliteDurableStoreTest` 验证 WAL 中同一读事务不会混入下一次提交。`conformance/cli-checks.test.mjs` 从发行物启动多个 JVM，核对版本变化、报告哈希、进程退出和一次外部效果 |
 
 PostgreSQL 在这里验证的是存储事务。CLI 检查只支持 SQLite。文件会话没有原子证据提交能力。本轮没有增加冷节点自动重建或跨机器 Worker 的外部结果核对。
+
+## E 阶段的同机恢复与独立核对
+
+在干净检出中运行 `./gradlew :gateway:recoverableChecks`，依赖和每个场景的独立复核命令见[参考工程](examples/recoverable-checks/README.md)。五个场景都通过授权的直接工具编辑真实文件，并保留第一次失败的报告和一次修复的持久预算。故障场景使用受控模型。
+
+| 检查对象 | 可独立核对的事实 |
+|---|---|
+| SQLite 与 Host | 编辑生效后、回执提交前子进程硬退出。不同 JVM 按原请求和尝试编号恢复。原编辑任务为 `INTERRUPTED`，编辑只调度一次，回执仍未知。新测试可通过，整体保持 `inconclusive` |
+| 取消 | 收到真实 Node PID 后发送 SIGTERM，等待 CLI 和 Node 退出并观测连接关闭。检查任务为 `CANCELLED`，外部计数为一次。使用不同请求编号重试也会被拒绝 |
+| Gateway | 真实回环 HTTP 客户端从非空快照断开，携带 `Last-Event-ID` 重连。按 SQLite 原始日志核对连续的新增行和选中叶节点 |
+| 真实模型 | 独立的 `flash.mjs` 仅使用 DeepSeek Flash。实现与审查使用不同会话、进程和状态目录。真实模型不参与默认故障测试 |
+
+该示例不启动 PostgreSQL 或远端 Worker。PostgreSQL 存储实测、同机重启、跨机器恢复和移动真机须分开报告。
