@@ -25,11 +25,19 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.assertNotEquals
 
 class DurableRecoveryTest {
     private val model = Model("fixture", "local", "test")
     private val binding = ExecutionBinding("owner", "session", "laptop", "/workspace")
     private val allow = Authorizer { Permission.Allow }
+
+    @Test fun durableModelTaskIdsAreUniqueAcrossRequests() {
+        val ids = List(128) { durableModelTaskId() }
+        assertEquals(128, ids.toSet().size)
+        assertTrue(ids.all { it.startsWith("model-") })
+        assertNotEquals(ids.first(), ids.last())
+    }
 
     @Test fun resumeRepairsAnAssistantTailAfterAMidToolCrash() = runTest {
         val store = MemoryDurableStore { 1_000 }

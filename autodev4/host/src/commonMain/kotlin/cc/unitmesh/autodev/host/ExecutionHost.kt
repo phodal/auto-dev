@@ -65,6 +65,8 @@ private class DurableToolOwner(val taskId: String) : AbstractCoroutineContextEle
     companion object Key : CoroutineContext.Key<DurableToolOwner>
 }
 
+internal fun durableModelTaskId(): String = "model-${Uuid.generateV7()}"
+
 data class Attempt(val sessionId: String, val id: String)
 data class RunResult(
     val attempt: Attempt, val messages: List<Message>, val aborted: Boolean,
@@ -168,44 +170,34 @@ class ExecutionHost(
         dispatchVirtual(model, request, emit)
     }
     private val routedStream = if (durable == null) innerStream else ModelStream { request, emit ->
-        val taskId = "model-${request.messages.size}-${request.sessionId ?: binding.sessionId}"
-        durable.store.commit(durable.lease) {
-            putTask(
-                TaskRecord(
-                    id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                    ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
-                        put("messages", request.messages.size)
-                    },
-                    status = TaskStatus.REQUESTED,
-                )
-            )
-        }
+        // Every model effect gets its own durable identity. Message count is useful checkpoint
+        // metadata, but it is not unique across turns and must never be used as the task key.
+        val taskId = durableModelTaskId()
+        durable.runner.enqueue(
+            durable.lease,
+            TaskRecord(
+                id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
+                ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
+                    put("messages", request.messages.size)
+                },
+                status = TaskStatus.REQUESTED,
+            ),
+        )
+        checkNotNull(durable.runner.claim(durable.lease, taskId)) { "Model task was claimed by another writer" }
         try {
             innerStream.stream(request, emit).also {
-                durable.store.commit(durable.lease) {
-                    putTask(
-                        TaskRecord(
-                            id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                            ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
-                                put("done", true)
-                            },
-                            status = TaskStatus.COMPLETED,
-                        )
-                    )
-                }
-            }
-        } catch (failure: Throwable) {
-            durable.store.commit(durable.lease) {
-                putTask(
-                    TaskRecord(
-                        id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                        ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
-                            put("error", failure.message ?: "interrupted")
-                        },
-                        status = TaskStatus.INTERRUPTED,
-                    )
+                durable.runner.complete(
+                    durable.lease,
+                    taskId,
+                    buildJsonObject { put("done", true) },
                 )
             }
+        } catch (failure: Throwable) {
+            durable.runner.interrupt(
+                durable.lease,
+                taskId,
+                buildJsonObject { put("error", failure.message ?: "interrupted") },
+            )
             throw failure
         }
     }
@@ -575,50 +567,27 @@ class ExecutionHost(
         val runtime = durable ?: return tool
         return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
             val owner = currentCoroutineContext()[DurableToolOwner]?.taskId ?: observed.value?.id
-            runtime.store.commit(runtime.lease) {
-                putTask(
-                    TaskRecord(
-                        id = id,
-                        sessionId = binding.sessionId,
-                        kind = TaskKind.TOOL_CALL,
-                        ownerTaskId = owner,
-                        replay = replayPolicyFor(registration.effect.name),
-                        checkpoint = args,
-                        status = TaskStatus.RUNNING,
-                    )
-                )
-            }
+            runtime.runner.enqueue(
+                runtime.lease,
+                TaskRecord(
+                    id = id,
+                    sessionId = binding.sessionId,
+                    kind = TaskKind.TOOL_CALL,
+                    ownerTaskId = owner,
+                    replay = replayPolicyFor(registration.effect.name),
+                    checkpoint = args,
+                    status = TaskStatus.REQUESTED,
+                ),
+            )
+            checkNotNull(runtime.runner.claim(runtime.lease, id)) { "Tool task was claimed by another writer" }
             try {
                 withContext(DurableToolOwner(id)) { tool.execute(id, args, signal, update) }.also { result ->
-                    runtime.store.commit(runtime.lease) {
-                        putTask(
-                            TaskRecord(
-                                id = id,
-                                sessionId = binding.sessionId,
-                                kind = TaskKind.TOOL_CALL,
-                                ownerTaskId = owner,
-                                replay = replayPolicyFor(registration.effect.name),
-                                checkpoint = args,
-                                status = TaskStatus.COMPLETED,
-                            )
-                        )
+                    runtime.runner.complete(runtime.lease, id, args) {
                         putDocument(DocumentRef("tool-result", binding.sessionId, id), result.fields)
                     }
                 }
             } catch (failure: Throwable) {
-                runtime.store.commit(runtime.lease) {
-                    putTask(
-                        TaskRecord(
-                            id = id,
-                            sessionId = binding.sessionId,
-                            kind = TaskKind.TOOL_CALL,
-                            ownerTaskId = owner,
-                            replay = replayPolicyFor(registration.effect.name),
-                            checkpoint = args,
-                            status = TaskStatus.INTERRUPTED,
-                        )
-                    )
-                }
+                runtime.runner.interrupt(runtime.lease, id, args)
                 throw failure
             }
         }
