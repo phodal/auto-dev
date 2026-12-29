@@ -12,6 +12,21 @@ jobs:
   test:
     name: Test AutoDev 4
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: autodev
+          POSTGRES_USER: autodev
+          # Disposable CI-only password; no host or repository secrets.
+          POSTGRES_PASSWORD: autodev-ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U autodev -d autodev"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,6 +61,8 @@ jobs:
       - name: Test AutoDev 4
         env:
           ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT }}
+          # Scoped to this Gradle test step only; points at the ephemeral service.
+          AUTODEV_POSTGRES_URL: jdbc:postgresql://localhost:5432/autodev?user=autodev&password=autodev-ci-only-password
         run: |
           ./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
             :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
@@ -53,7 +70,7 @@ jobs:
             :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest
 
       - name: Check Durable contract discovery in JUnit XML
-        run: python3 conformance/check-durable-baseline.py
+        run: python3 conformance/check-durable-baseline.py --require-postgres
 
       - name: Verify architecture boundaries
         run: node --test conformance/architecture.test.mjs

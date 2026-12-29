@@ -365,6 +365,7 @@ class SqliteDurableStore private constructor(
                 { readTask(lease.sessionId, it) },
                 { readActiveTasks(lease.sessionId) },
                 { readDocumentRow(lease.sessionId, it) },
+                { readSubmission(lease.sessionId, it) },
                 block,
             )
             apply(lease, transaction)
@@ -551,7 +552,10 @@ class SqliteDurableStore private constructor(
             statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.toTask()) } }
         }
 
-    override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = exclusive {
+    override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? =
+        exclusive { readSubmission(sessionId, requestId) }
+
+    private fun readSubmission(sessionId: String, requestId: String): JsonObject? =
         connection.prepareStatement(
             "SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?"
         ).use { statement ->
@@ -561,7 +565,6 @@ class SqliteDurableStore private constructor(
                 if (rows.next()) Json.parseToJsonElement(rows.getString(1)).jsonObject else null
             }
         }
-    }
 
     override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = exclusive {
         connection.prepareStatement(

@@ -17,6 +17,7 @@ import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionHost
 import cc.unitmesh.autodev.host.Permission
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
@@ -227,6 +228,68 @@ class GatewayTest {
         assertTrue(delta.seq > first.seq)
         assertTrue(delta.ops.toString().contains("next"))
         assertTrue(delta.ops.none { it.toString().contains("\"root\"") && !it.toString().contains("next") })
+        store.close()
+    }
+
+    @Test fun reconnectRepairsSelectionEvenWithoutANewJournalEntry() = runTest {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire("s", "writer")
+        val manager = SessionManager.inMemory("/workspace", "s")
+        store.bind(lease, DurableBinding("owner", "s", "local", "/workspace"), manager.header)
+        val root = manager.appendMessage(Message.user("root").fields)
+        val tip = manager.appendMessage(Message.user("tip").fields)
+        store.commit(lease) { manager.getEntries().forEach { appendEntry(it) }; select(tip) }
+        val view = StoreConversationView(store, "s")
+        val seen = view.snapshot()
+        store.commit(lease) { select(root) }
+        val repair = withTimeout(1_000) { view.watch(seen.seq).take(1).toList().single() }
+        assertEquals(seen.seq, repair.seq)
+        assertEquals("selection", repair.ops.single()["type"].toString().trim('"'))
+        assertEquals(root, repair.ops.single()["leafId"].toString().trim('"'))
+        store.close()
+    }
+
+    @Test fun lastEventIdRepairsSelectionAndReplaysOnlyUnseenEntries() = testApplication {
+        val store = MemoryDurableStore { 1_000 }
+        val lease = store.acquire("reconnect", "writer")
+        val manager = SessionManager.inMemory("/workspace", "reconnect")
+        store.bind(lease, DurableBinding("owner", "reconnect", "local", "/workspace"), manager.header)
+        val root = manager.appendMessage(Message.user("root").fields)
+        val tip = manager.appendMessage(Message.user("tip").fields)
+        store.commit(lease) { manager.getEntries().forEach { appendEntry(it) }; select(tip) }
+        val view = StoreConversationView(store, "reconnect")
+        val snapshot = view.snapshot()
+        application { gateway(store) }
+        store.commit(lease) { select(root) }
+        val next = view.snapshot()
+        assertEquals(snapshot.seq, next.seq)
+        assertTrue(next.revision > snapshot.revision)
+        client.prepareGet("/sessions/reconnect/watch?afterSeq=0") {
+            header("Last-Event-ID", "${snapshot.seq}:${snapshot.revision}")
+        }.execute { response ->
+            val data = nextSseData(response.bodyAsChannel())
+            assertTrue(data.contains(root), data)
+            assertTrue(data.contains("\"revision\":${next.revision}"), data)
+            assertFalse(data.contains("\"entry\""), data)
+        }
+        // A legacy event id carries only the journal position, so selection must be reasserted.
+        client.prepareGet("/sessions/reconnect/watch") {
+            header("Last-Event-ID", snapshot.seq.toString())
+        }.execute { response ->
+            val data = nextSseData(response.bodyAsChannel())
+            assertTrue(data.contains(root), data)
+            assertFalse(data.contains("\"entry\""), data)
+        }
+        val extra = manager.appendMessage(Message.user("unseen").fields)
+        store.commit(lease) { appendEntry(manager.getEntries().last()); select(extra) }
+        client.prepareGet("/sessions/reconnect/watch?afterSeq=${next.seq}&afterRevision=${next.revision}").execute { response ->
+            val delta = nextSseData(response.bodyAsChannel())
+            assertTrue(delta.contains("unseen"), delta)
+            assertFalse(delta.contains("\"text\":\"root\""), delta)
+        }
+        client.prepareGet("/sessions/reconnect/watch?afterSeq=9999").execute { response ->
+            assertTrue(nextSseData(response.bodyAsChannel()).contains("\"entries\""))
+        }
         store.close()
     }
 
@@ -446,6 +509,12 @@ class GatewayTest {
             setBody("""{"text":"hello","requestId":"req-1"}""")
         }
         assertEquals(HttpStatusCode.OK, second.status, second.bodyAsText())
+        assertEquals(first.bodyAsText(), second.bodyAsText())
+        val conflict = client.post("/sessions/sess1/submit") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"text":"different","requestId":"req-1"}""")
+        }
+        assertEquals(HttpStatusCode.Conflict, conflict.status)
         assertEquals(1, calls)
         host.close()
         store.close()

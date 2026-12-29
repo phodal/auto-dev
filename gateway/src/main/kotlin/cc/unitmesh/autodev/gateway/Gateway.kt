@@ -5,6 +5,8 @@ import cc.unitmesh.autodev.durable.DurableTaskCoordinator
 import cc.unitmesh.autodev.durable.StoreTaskRunner
 import cc.unitmesh.autodev.host.Attempt
 import cc.unitmesh.autodev.host.ExecutionHost
+import cc.unitmesh.autodev.host.SubmissionConflict
+import io.ktor.sse.ServerSentEvent
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
@@ -86,7 +88,11 @@ fun Application.gateway(
             val id = call.parameters["id"] ?: return@post call.respond(HttpStatusCode.BadRequest)
             val host = sessions.host(id) ?: return@post call.respond(HttpStatusCode.NotFound, "session is not hosted")
             val body = call.receive<SubmitRequest>()
-            val result = host.prompt(body.text, body.requestId)
+            val result = try {
+                host.prompt(body.text, body.requestId)
+            } catch (conflict: SubmissionConflict) {
+                return@post call.respond(HttpStatusCode.Conflict, conflict.message ?: "submission conflict")
+            }
             call.respond(SubmitResponse(id, result.attempt.id, result.aborted))
         }
         post("/sessions/{id}/steer") {
@@ -139,18 +145,23 @@ fun Application.gateway(
         }
         sse("/sessions/{id}/watch") {
             val id = call.parameters["id"] ?: return@sse
-            val after = call.request.queryParameters["afterSeq"]?.toLongOrNull()
+            val last = call.request.headers["Last-Event-ID"]
+            val query = call.request.queryParameters
+            val after = (if (last != null) last.substringBefore(':') else query["afterSeq"])?.toLongOrNull()
+            val revision = (if (last != null) last.substringAfter(':', "") else query["afterRevision"])?.toLongOrNull()
             val view = StoreConversationView(store, id)
-            if (after == null) {
-                val snapshot = view.snapshot()
-                send(snapshot.view.toString())
-                view.watch(snapshot.seq).collect { delta ->
-                    send("""{"seq":${delta.seq},"ops":${delta.ops}}""")
-                }
-            } else {
-                view.watch(after).collect { delta ->
-                    send("""{"seq":${delta.seq},"ops":${delta.ops}}""")
-                }
+            val cursor = store.cursor(id)
+            val invalid = after == null || after !in 0..(cursor?.journalSeq ?: 0) ||
+                (revision != null && revision !in 0..(cursor?.seq ?: 0))
+            val snapshot = if (invalid) view.snapshot() else null
+            if (snapshot != null) {
+                send(ServerSentEvent(data = snapshot.view.toString(), id = "${snapshot.seq}:${snapshot.revision}"))
+            }
+            view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision).collect { delta ->
+                send(ServerSentEvent(
+                    data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
+                    id = "${delta.seq}:${delta.revision}",
+                ))
             }
         }
     }

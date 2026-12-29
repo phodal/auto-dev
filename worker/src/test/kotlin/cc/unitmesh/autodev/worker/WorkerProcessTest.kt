@@ -163,11 +163,13 @@ class WorkerProcessTest {
                     worker.client.post("${worker.url}/v1/process/run") {
                         header(HttpHeaders.Authorization, "Bearer ${worker.token}")
                         contentType(ContentType.Application.Json)
-                        setBody(ProcessRequest("echo started > started; sleep 2; echo late > late", callId = "call", invocationId = "id"))
+                        setBody(ProcessRequest("echo \$\$ > pid.tmp && mv pid.tmp started && sleep 60 && echo late > late", callId = "call", invocationId = "id"))
                     }
                 }
             }
             worker.marker("started")
+            val shell = ProcessHandle.of(Files.readString(worker.root.resolve("started")).trim().toLong()).orElseThrow()
+            assertTrue(shell.isAlive, "Shell exited before cancel")
             worker.client.config { expectSuccess = false }.use { plain ->
                 assertEquals(HttpStatusCode.Conflict, plain.post("${worker.url}/v1/process/run") {
                     header(HttpHeaders.Authorization, "Bearer ${worker.token}")
@@ -175,13 +177,14 @@ class WorkerProcessTest {
                     setBody(ProcessRequest("echo duplicate > duplicate", callId = "call", invocationId = "id"))
                 }.status)
             }
-            worker.client.post("${worker.url}/v1/process/cancel") {
+            val cancel = worker.client.post("${worker.url}/v1/process/cancel") {
                 header(HttpHeaders.Authorization, "Bearer ${worker.token}")
                 contentType(ContentType.Application.Json)
                 setBody(CancelRequest("call", "id"))
             }
+            assertEquals(HttpStatusCode.NoContent, cancel.status)
             withTimeout(5_000) { assertTrue(running.await().isFailure) }
-            delay(2_200)
+            withTimeout(5_000) { while (shell.isAlive) delay(10) }
             assertTrue(Files.notExists(worker.root.resolve("late")))
             assertTrue(Files.notExists(worker.root.resolve("duplicate")))
         }
