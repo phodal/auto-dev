@@ -1,4 +1,4 @@
-import { jsPiMessagesStream } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsPiMessagesStream } from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 import { fetchClient } from "./http.mjs";
 

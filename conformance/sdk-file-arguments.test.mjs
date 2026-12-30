@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { buildInitialMessage } from "../coding-agent/js/cli-args.mjs";
 import { processFileArguments } from "../coding-agent/js/file-arguments.mjs";
 import { resolveReadPath } from "../coding-agent/js/path-utils.mjs";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 
 const compiled = typeof kotlin.jsProcessLoadedFileArguments === "function";
 

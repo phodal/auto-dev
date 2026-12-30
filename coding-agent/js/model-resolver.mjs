@@ -1,4 +1,4 @@
-import { jsDefaultModelPerProvider } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { jsDefaultModelPerProvider } from "../../js-sdk/runtime/coding-agent.mjs";
 
 export const defaultModelPerProvider = jsDefaultModelPerProvider.get();
 
@@ -10,4 +10,4 @@ export {
   jsResolveCliModel as resolveCliModel,
   jsFindProviderDefault as findProviderDefault,
   jsFindInitialModel as findInitialModel,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../../js-sdk/runtime/coding-agent.mjs";

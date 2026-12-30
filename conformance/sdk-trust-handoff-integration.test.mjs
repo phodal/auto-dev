@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import path, { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import { ProjectTrustStore } from "../coding-agent/js/project-trust.mjs";
 
 if (typeof kotlin.JsProjectTrustStore !== "function") throw new Error("Compiled Kotlin JsProjectTrustStore is required");

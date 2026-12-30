@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import path from "node:path";
-import { JsFileAuthBackend } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsFileAuthBackend } from "../../js-sdk/runtime/coding-agent.mjs";
 import { AuthStorage } from "./auth-storage.mjs";
 
 export class FileAuthStorageBackend extends JsFileAuthBackend {

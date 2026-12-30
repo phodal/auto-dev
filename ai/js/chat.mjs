@@ -1,7 +1,7 @@
-import { jsChatCompletion } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsChatCompletion } from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 import { fetchClient } from "./http.mjs";
-export { jsConvertChatMessages as convertMessages } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+export { jsConvertChatMessages as convertMessages } from "../../js-sdk/runtime/ai.mjs";
 
 // The async iterator exposes the same frames as the portable ModelStream.
 export function streamOpenAICompletions(model, context, options = {}) {

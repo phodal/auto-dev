@@ -1,4 +1,4 @@
-import { JsModelRuntime } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsModelRuntime } from "../../js-sdk/runtime/coding-agent.mjs";
 
 export class CredentialSynchronizationError extends Error {
   constructor(providerId, operation, credential, options = {}) {

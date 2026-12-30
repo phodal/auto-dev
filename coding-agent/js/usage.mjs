@@ -6,4 +6,4 @@ export {
   jsGetUsageCostBreakdown as getUsageCostBreakdown,
   jsGetSessionStats as getSessionStats,
   jsGetContextUsage as getContextUsage,
-} from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../../js-sdk/runtime/coding-agent.mjs";

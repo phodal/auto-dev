@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { homedir } from "node:os";
 import { canonicalizePath, getPathComparisonKey } from "./paths.mjs";
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 const host = { fs, path, homeDir: homedir() };
 export const isSyntheticPath = value => value.startsWith("builtin:") || value.startsWith("<");

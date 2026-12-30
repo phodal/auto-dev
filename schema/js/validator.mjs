@@ -1,4 +1,4 @@
-import * as kotlin from "../build/dist/js/developmentLibrary/autodev3-schema.mjs";
+import * as kotlin from "../../js-sdk/runtime/schema.mjs";
 
 function requireKernel() {
   if (typeof kotlin.jsCompileSchema !== "function") {

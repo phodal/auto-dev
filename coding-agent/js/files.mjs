@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { open } from "fs/promises";
 import { promisify, TextDecoder } from "util";
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 import { generateEditDiff } from "./edit-diff.mjs";
 
 export const {

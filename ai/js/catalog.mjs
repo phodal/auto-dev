@@ -1,4 +1,4 @@
-import { JsModelCatalog, jsCalculateCost } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { JsModelCatalog, jsCalculateCost } from "../../js-sdk/runtime/ai.mjs";
 
 export {
   jsGetModelType as getModelType,
@@ -7,7 +7,7 @@ export {
   jsSupportsXHigh as supportsXHigh,
   jsClampThinkingLevel as clampThinkingLevel,
   jsModelsAreEqual as modelsAreEqual,
-} from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+} from "../../js-sdk/runtime/ai.mjs";
 
 /** Accept provider-keyed model arrays or provider-keyed records keyed by model ID. */
 export function createModelCatalog(...sources) {

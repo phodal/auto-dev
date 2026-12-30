@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import * as sdk from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../js-sdk/runtime/coding-agent.mjs";
 import { ModelRuntime } from "../coding-agent/js/model-runtime.mjs";
 import { ModelRegistry, clearApiKeyCache } from "../coding-agent/js/model-registry.mjs";
 

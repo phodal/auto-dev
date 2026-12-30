@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import { DefaultPackageManager, parseGitUrl } from "../coding-agent/js/package-manager.mjs";
 import { SettingsManager } from "../coding-agent/js/settings.mjs";
 

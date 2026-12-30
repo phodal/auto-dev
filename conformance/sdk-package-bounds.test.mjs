@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   JsDefaultResourceLoader, JsExtensionDiscovery,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 import { DefaultResourceLoader } from "../coding-agent/js/trusted-resources.mjs";
 import { SettingsManager } from "../coding-agent/js/settings.mjs";
 import { discoverAndLoadExtensions } from "../coding-agent/js/trusted-extensions.mjs";

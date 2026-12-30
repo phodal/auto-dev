@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { ExtensionRunner, createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 import {
   jsCreateExtensionRunner, jsSessionInMemory,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof jsCreateExtensionRunner !== "function") {
   throw new Error("Compiled Kotlin jsCreateExtensionRunner is required");

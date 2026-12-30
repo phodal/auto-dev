@@ -7,7 +7,7 @@ import {
 import path, { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JsAuthStorage, JsConfigValues, JsFileAuthBackend } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsAuthStorage, JsConfigValues, JsFileAuthBackend } from "../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof JsFileAuthBackend !== "function" || typeof JsAuthStorage !== "function") {
   throw new Error("Compiled Kotlin JsFileAuthBackend is required");

@@ -11,7 +11,7 @@ const graph = {
   schema: [], ai: [], agent: ["ai", "schema"], "coding-agent": ["agent"],
   codemode: ["coding-agent"], durable: [], "storage-sqlite": ["durable"],
   "storage-postgres": ["durable"], host: ["coding-agent", "codemode", "durable", "storage-sqlite"],
-  gateway: ["durable", "host"], worker: ["host"], cli: ["host"],
+  gateway: ["durable", "host"], worker: ["host"], cli: ["host"], "js-sdk": ["host"],
 };
 const build = name => read(`${name}/build.gradle.kts`);
 

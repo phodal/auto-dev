@@ -27,7 +27,7 @@
 npm ci --prefix conformance --ignore-scripts --no-audit --no-fund
 node conformance/run.mjs --no-build
 node --test --test-timeout=60000 conformance/*.test.mjs
-node --test --test-timeout=60000 conformance/browser-extensions.mjs
+node --test --test-timeout=60000 conformance/browser-extensions.mjs conformance/sdk-distribution.mjs
 ```
 
 只跑上游对照时，`node conformance/run.mjs` 会自行构建 Kotlin/JS。刚改源码时去掉 `--no-build`。参考树和依赖已就绪后可以离线重跑。`--prepare` 只检查准备工作。

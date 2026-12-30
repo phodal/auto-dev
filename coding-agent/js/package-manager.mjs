@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../../js-sdk/runtime/coding-agent.mjs";
 import { resolvePath } from "./paths.mjs";
 import { readLooseGitObject } from "./loose-git-object.mjs";
 

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { homedir, tmpdir, constants } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { JsManualBash } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsManualBash } from "../../js-sdk/runtime/coding-agent.mjs";
 
 // onData is synchronous and has no backpressure. Avoid an unbounded queue of pending writes.
 function openLog() {

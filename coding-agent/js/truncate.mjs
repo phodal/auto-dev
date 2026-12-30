@@ -1,4 +1,4 @@
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 export const DEFAULT_MAX_BYTES = sdk.jsDefaultMaxBytes.get();
 export const DEFAULT_MAX_LINES = sdk.jsDefaultMaxLines.get();

@@ -2,7 +2,7 @@
 import * as fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { JsDefaultResourceLoader, jsLoadProjectContextFiles } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsDefaultResourceLoader, jsLoadProjectContextFiles } from "../../js-sdk/runtime/coding-agent.mjs";
 import { resolvePath } from "./paths.mjs";
 import { readLooseGitObject } from "./loose-git-object.mjs";
 import { getResourcePathKey, loadSkills, loadPromptTemplates } from "./resources.mjs";

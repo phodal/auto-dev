@@ -1,6 +1,6 @@
 import {
   jsIdentityBindings, jsMergeClientIdentity, jsWithClientIdentity,
-} from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+} from "../../js-sdk/runtime/ai.mjs";
 
 export function mergeClientIdentity(...sources) {
   return jsMergeClientIdentity(sources);

@@ -6,7 +6,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import { DefaultPackageManager } from "../coding-agent/js/package-manager.mjs";
 import { readLooseGitObject } from "../coding-agent/js/loose-git-object.mjs";
 import { DefaultResourceLoader } from "../coding-agent/js/trusted-resources.mjs";

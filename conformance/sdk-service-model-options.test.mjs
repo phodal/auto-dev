@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   jsCreateAgentSessionServices, JsModelRuntime, JsSessionResourceLoader,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 import { ConfigValues } from "../coding-agent/js/config-values.mjs";
 import { ModelRegistry, clearApiKeyCache } from "../coding-agent/js/model-registry.mjs";

@@ -39,6 +39,15 @@ subprojects {
             }
         }
     }
+    if (name in listOf("schema", "ai", "agent", "coding-agent", "host")) {
+        // Handwritten facades share one linked runtime, including when built through a legacy task.
+        tasks.matching {
+            it.name == "jsNodeDevelopmentLibraryDistribution" || it.name == "jsBrowserDevelopmentLibraryDistribution"
+        }.configureEach {
+            dependsOn(":js-sdk:jsNodeDevelopmentLibraryDistribution")
+        }
+    }
+    if (name == "js-sdk") return@subprojects
     if (name == "cli" || name == "storage-sqlite" || name == "storage-postgres" || name == "gateway" || name == "worker") return@subprojects
     apply(plugin = "org.jetbrains.kotlin.multiplatform")
     apply(plugin = "com.android.kotlin.multiplatform.library")

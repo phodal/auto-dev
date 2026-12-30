@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import path, { join } from "node:path";
 import { test } from "node:test";
 import { tmpdir } from "node:os";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import {
   ProjectTrustStore,
   getProjectTrustOptions,

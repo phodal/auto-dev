@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { JsDefaultResourceLoader } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsDefaultResourceLoader } from "../js-sdk/runtime/coding-agent.mjs";
 import { DefaultResourceLoader } from "../coding-agent/js/trusted-resources.mjs";
 import { SettingsManager } from "../coding-agent/js/settings.mjs";
 

@@ -19,4 +19,4 @@ export {
   jsUnion as union,
   jsUnknown as unknown,
   jsUnsafe as unsafe,
-} from "../build/dist/js/developmentLibrary/autodev3-schema.mjs";
+} from "../../js-sdk/runtime/schema.mjs";

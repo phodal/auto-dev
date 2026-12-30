@@ -1,4 +1,4 @@
-import { jsSafeRetryDiagnostic, retryProviderRequest } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { jsSafeRetryDiagnostic, retryProviderRequest } from "../../js-sdk/runtime/ai.mjs";
 
 function discard(response) {
   // A cancelled tee branch can stay pending until the other reader finishes.

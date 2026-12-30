@@ -1,1 +1,1 @@
-export * from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+export * from "../../js-sdk/runtime/ai.mjs";

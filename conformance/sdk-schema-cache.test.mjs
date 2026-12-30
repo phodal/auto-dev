@@ -3,7 +3,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import { compile } from "../schema/js/validator.mjs";
-import * as kotlin from "../schema/build/dist/js/developmentLibrary/autodev3-schema.mjs";
+import * as kotlin from "../js-sdk/runtime/schema.mjs";
 
 if (typeof kotlin.jsCompileSchema !== "function" || typeof kotlin.jsSharedRegexCount !== "function") {
   throw new Error("Compiled Kotlin schema cache is required");

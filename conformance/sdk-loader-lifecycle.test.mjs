@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { JsExtensionLoader } from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsExtensionLoader } from "../js-sdk/runtime/coding-agent.mjs";
 import { createAgentSession } from "../coding-agent/js/index.mjs";
 import { createExtensionResourceLoader } from "../coding-agent/js/extensions.mjs";
 

@@ -1,4 +1,4 @@
-import * as kotlin from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../../js-sdk/runtime/coding-agent.mjs";
 
 const MAX_CATALOG_BYTES = 1_048_576;
 const READ_CHUNK_BYTES = 64 * 1024;

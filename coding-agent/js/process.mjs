@@ -5,7 +5,7 @@ import { constants as osConstants, homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 import { Buffer } from "node:buffer";
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 const host = {
   fs, path, spawn, spawnSync, homedir, fileURLToPath, process,

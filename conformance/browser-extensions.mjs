@@ -10,8 +10,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const library = fileURLToPath(new URL("..", import.meta.url));
-const developmentLibrary = join(library, "host/build/dist/js/developmentLibrary");
-const codingAgentLibrary = join(library, "coding-agent/build/dist/js/developmentLibrary");
+const developmentLibrary = join(library, "js-sdk/build/dist/js/developmentLibrary");
 const servedExtensions = new Set([".mjs", ".js", ".map", ".json"]);
 const reportLimit = 32 * 1024;
 const nodeOnlyEntries = [
@@ -21,7 +20,7 @@ const nodeOnlyEntries = [
   "/coding-agent/js/process.mjs",
 ];
 const browserAllowedHits = [
-  "/harness.html", "/", "/coding-agent/js/extension-modules.mjs", "/coding-agent/js/extensions.mjs",
+  "/harness.html", "/", "/coding-agent/js/extension-importer.mjs", "/coding-agent/js/extensions-browser.mjs",
   "/examples/plugins/workspace.mjs", ...nodeOnlyEntries,
 ];
 
@@ -59,11 +58,14 @@ async function allowFile(allowed, urlPath, relative) {
 
 async function allowList() {
   const allowed = new Map();
-  await collectFiles(join(library, "host/js"), "/host/js", allowed);
-  await collectFiles(developmentLibrary, "/host/build/dist/js/developmentLibrary", allowed);
-  await collectFiles(codingAgentLibrary, "/coding-agent/build/dist/js/developmentLibrary", allowed);
-  await allowFile(allowed, "/coding-agent/js/extension-modules.mjs", "coding-agent/js/extension-modules.mjs");
-  await allowFile(allowed, "/coding-agent/js/extensions.mjs", "coding-agent/js/extensions.mjs");
+  for (const entry of ["browser", "core"]) {
+    await allowFile(allowed, `/host/js/${entry}.mjs`, `host/js/${entry}.mjs`);
+  }
+  await collectFiles(developmentLibrary, "/js-sdk/build/dist/js/developmentLibrary", allowed);
+  await collectFiles(join(library, "js-sdk/runtime"), "/js-sdk/runtime", allowed);
+  for (const entry of ["extensions-core", "extensions-browser", "extension-importer"]) {
+    await allowFile(allowed, "/coding-agent/js/" + entry + ".mjs", "coding-agent/js/" + entry + ".mjs");
+  }
   await allowFile(allowed, "/examples/plugins/workspace.mjs", "examples/plugins/workspace.mjs");
   for (const path of nodeOnlyEntries) await allowFile(allowed, path, path.slice(1));
   return allowed;
@@ -104,15 +106,14 @@ try {
   }
   for (const specifier of ${JSON.stringify(nodeOnlyEntries)}) await denyImport(specifier);
   let hostModule;
-  try { hostModule = await import("/host/js/index.mjs"); }
+  try { hostModule = await import("/host/js/browser.mjs"); }
   catch (error) {
     fail("import", error, "Serve host/js and the JS development library as browser ESM with a JavaScript MIME type. Keep relative imports intact. If the Kotlin/JS output needs Node builtins, publish a browser-compatible library instead of adding polyfills.");
     throw error;
   }
   const { ExtensionHost, loadExtensionModule } = hostModule;
   if (typeof ExtensionHost !== "function") throw new Error("ExtensionHost export is missing");
-  let nodeLoaderBlocked = false;
-  try { await loadExtensionModule("/examples/plugins/workspace.mjs", {}); } catch { nodeLoaderBlocked = true; }
+  const nodeLoaderBlocked = loadExtensionModule === undefined;
   if (!nodeLoaderBlocked) throw new Error("Default Node file importer ran in the browser");
   const imported = [];
   const trusted = new Map([["workspace", "/examples/plugins/workspace.mjs"]]);
@@ -177,12 +178,12 @@ try {
     if (host.tools.length || host.plugins.length) throw new Error("Final reload left plugins active");
 
     let sdk;
-    try { sdk = await import("/coding-agent/js/extensions.mjs"); }
+    try { sdk = await import("/coding-agent/js/extensions-browser.mjs"); }
     catch (error) {
-      fail("import-runner", error, "Serve coding-agent/js/extensions.mjs and the coding-agent JS development library as browser ESM. Do not add Node polyfills.");
+      fail("import-runner", error, "Serve coding-agent/js/extensions-browser.mjs and the coding-agent JS development library as browser ESM. Do not add Node polyfills.");
       throw error;
     }
-    const compiled = await import("/coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
+    const compiled = await import("/js-sdk/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
     if (typeof compiled.jsCreateExtensionRunner !== "function") throw new Error("Compiled Kotlin jsCreateExtensionRunner is required");
     if (typeof sdk.ExtensionRunner !== "function" || typeof sdk.createExtensionResourceLoader !== "function") {
       throw new Error("ExtensionRunner must be a thin adapter over compiled Kotlin");
@@ -427,15 +428,16 @@ async function stopChrome(child) {
 }
 
 function allowedBrowserHit(path) {
-  return String(path).startsWith("/host/") || String(path).startsWith("/coding-agent/build/")
+  return String(path).startsWith("/host/") || String(path).startsWith("/js-sdk/")
+    || ["extensions-core", "extensions-browser", "extension-importer"].some(name => path === "/coding-agent/js/" + name + ".mjs")
     || browserAllowedHits.includes(path);
 }
 
 test("development library is a browser-capable ESM export of JsExtensionHost", async () => {
-  const compiled = await import("../host/build/dist/js/developmentLibrary/autodev3-host.mjs");
-  const facade = await import("../host/js/index.mjs");
-  const codingAgent = await import("../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs");
-  const extensions = await import("../coding-agent/js/extensions.mjs");
+  const compiled = await import("../js-sdk/runtime/host.mjs");
+  const facade = await import("../host/js/browser.mjs");
+  const codingAgent = await import("../js-sdk/runtime/coding-agent.mjs");
+  const extensions = await import("../coding-agent/js/extensions-browser.mjs");
   assert.equal(typeof compiled.JsExtensionHost, "function");
   assert.equal(typeof facade.ExtensionHost, "function");
   assert.equal(typeof codingAgent.jsCreateExtensionRunner, "function");
@@ -444,9 +446,9 @@ test("development library is a browser-capable ESM export of JsExtensionHost", a
   assert.match(hostSource, /from '\.\/kotlin-kotlin-stdlib\.mjs'/);
   assert.doesNotMatch(hostSource, /from ['"]node:/);
   assert.doesNotMatch(hostSource, /from ['"](?!\.\/)/);
-  const runnerSource = await readFile(join(codingAgentLibrary, "autodev3-coding-agent.mjs"), "utf8");
+  const runnerSource = await readFile(join(developmentLibrary, "autodev3-coding-agent.mjs"), "utf8");
   assert.doesNotMatch(runnerSource, /from ['"]node:/);
-  const adapterSource = await readFile(join(library, "coding-agent/js/extensions.mjs"), "utf8");
+  const adapterSource = await readFile(join(library, "coding-agent/js/extensions-browser.mjs"), "utf8");
   assert.doesNotMatch(adapterSource, /from ['"]node:/);
   assert.doesNotMatch(adapterSource, /import\(['"]node:/);
   const trustedSource = await readFile(join(library, "coding-agent/js/trusted-extensions.mjs"), "utf8");
@@ -455,18 +457,18 @@ test("development library is a browser-capable ESM export of JsExtensionHost", a
 
 test("loopback server only serves the declared extension whitelist", async t => {
   const { origin } = await startServer(t);
-  for (const path of ["/host/js/index.mjs", "/coding-agent/js/extension-modules.mjs", "/coding-agent/js/extensions.mjs",
-    "/host/build/dist/js/developmentLibrary/autodev3-host.mjs",
-    "/coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs",
+  for (const path of ["/host/js/browser.mjs", "/coding-agent/js/extension-importer.mjs", "/coding-agent/js/extensions-browser.mjs",
+    "/js-sdk/build/dist/js/developmentLibrary/autodev3-host.mjs",
+    "/js-sdk/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs",
     "/examples/plugins/workspace.mjs", "/harness.html", ...nodeOnlyEntries]) {
     assert.equal((await fetch(origin + path)).status, 200, path);
   }
-  assert.match((await fetch(origin + "/host/js/index.mjs")).headers.get("content-type") ?? "", /javascript/);
+  assert.match((await fetch(origin + "/host/js/browser.mjs")).headers.get("content-type") ?? "", /javascript/);
   for (const path of ["/examples/plugins/plugins.json", "/host/js/../../README.md", "/host/js/%2e%2e/%2e%2e/README.md",
-    "/host/build/dist/js/developmentLibrary/../../../../README.md", "/etc/passwd", "/autodev3/README.md", "/host/js/",
-    "/package.json", "/coding-agent/js/trusted-sdk.mjs", "/coding-agent/js/index.mjs",
+    "/js-sdk/build/dist/js/developmentLibrary/../../../../README.md", "/etc/passwd", "/autodev3/README.md", "/host/js/",
+    "/package.json", "/host/js/index.mjs", "/coding-agent/js/extension-importer-node.mjs", "/coding-agent/js/trusted-sdk.mjs", "/coding-agent/js/index.mjs",
     "/coding-agent/js/trusted-native-import.cjs"]) assert.equal((await fetch(origin + path)).status, 404, path);
-  assert.equal((await fetch(origin + "/host/js/index.mjs", { method: "POST" })).status, 405);
+  assert.equal((await fetch(origin + "/host/js/browser.mjs", { method: "POST" })).status, 405);
 });
 
 test("headless Chrome imports trusted modules and runs KMP plugin reload", { timeout: 90_000 }, async t => {

@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import path, { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as kotlin from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as kotlin from "../js-sdk/runtime/coding-agent.mjs";
 import { FileModelsStore, openFileModelsStore } from "../coding-agent/js/models-store.mjs";
 
 if (typeof kotlin.JsFileModelsStore !== "function") {

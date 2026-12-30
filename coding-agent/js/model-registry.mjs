@@ -1,4 +1,4 @@
-import * as sdk from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import * as sdk from "../../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof sdk.JsModelRegistry !== "function") {
   throw new Error("Compiled Kotlin ModelRegistry is required");

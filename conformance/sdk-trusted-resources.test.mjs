@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   JsDefaultResourceLoader, jsLoadProjectContextFiles,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 import { DefaultResourceLoader, loadProjectContextFiles } from "../coding-agent/js/trusted-resources.mjs";
 import { SettingsManager } from "../coding-agent/js/settings.mjs";
 import { clearExtensionCache } from "../coding-agent/js/trusted-extensions.mjs";

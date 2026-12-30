@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { ExtensionHost } from "../host/js/index.mjs";
-import { JsExtensionHost } from "../host/build/dist/js/developmentLibrary/autodev3-host.mjs";
+import { JsExtensionHost } from "../js-sdk/runtime/host.mjs";
 
 if (typeof JsExtensionHost !== "function") {
   throw new Error("Compiled Kotlin JsExtensionHost is required");

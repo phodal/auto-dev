@@ -1,4 +1,4 @@
-import { Agent, AgentSession as PortableSession, SessionManager, streamModel } from "./index.mjs";
+import { Agent, AgentSession as PortableSession, SessionManager, streamModel } from "./node.mjs";
 import { getDefaultSessionDir } from "./session.mjs";
 import { SettingsManager } from "./settings.mjs";
 import { createReadTool, createWriteTool, createEditTool } from "./files.mjs";
@@ -7,10 +7,10 @@ import {
 } from "./process.mjs";
 import { spawn } from "node:child_process";
 import { createSessionBash } from "./bash-executor.mjs";
-import { sessionModelOptions } from "./runtime.mjs";
+import { sessionModelOptions } from "./session-model-options.mjs";
 import { loadSkills, loadPromptTemplates } from "./resources.mjs";
 import { readFile } from "node:fs/promises";
-import { JsTrustedToolSelection } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+import { JsTrustedToolSelection } from "../../js-sdk/runtime/coding-agent.mjs";
 export { createAgentSessionServices } from "./runtime.mjs";
 
 // Explicitly importing this host opts into Pi's trusted local environment, including unrestricted Bash.

@@ -1,4 +1,4 @@
-import { JsFauxProvider, jsFauxAssistantMessage, jsFauxToolId } from "../build/dist/js/developmentLibrary/autodev3-ai.mjs";
+import { JsFauxProvider, jsFauxAssistantMessage, jsFauxToolId } from "../../js-sdk/runtime/ai.mjs";
 import { AssistantMessageEventStream } from "./events.mjs";
 
 // Explicit registrations only. This module never resolves a production provider.

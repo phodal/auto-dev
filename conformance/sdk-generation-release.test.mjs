@@ -9,7 +9,7 @@ import { ModelRuntime } from "../coding-agent/js/model-runtime.mjs";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../coding-agent/js/runtime.mjs";
 import {
   JsAgentSession, JsModelRuntime,
-} from "../coding-agent/build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+} from "../js-sdk/runtime/coding-agent.mjs";
 
 if (typeof JsAgentSession !== "function" || typeof JsModelRuntime !== "function") {
   throw new Error("Compiled Kotlin AgentSession and ModelRuntime are required");

@@ -1,1 +1,1 @@
-export { JsConfigValues as ConfigValues } from "../build/dist/js/developmentLibrary/autodev3-coding-agent.mjs";
+export { JsConfigValues as ConfigValues } from "../../js-sdk/runtime/coding-agent.mjs";
