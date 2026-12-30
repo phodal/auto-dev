@@ -7,7 +7,7 @@ acp = "0.37.0"
 slf4j = "2.0.20"
 sqlite = "3.55.0.0"
 postgres = "42.7.15"
-ktor = "3.2.3"
+ktor = "3.6.3"
 
 [plugins]
 multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
