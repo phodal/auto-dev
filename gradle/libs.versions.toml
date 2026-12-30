@@ -1,6 +1,6 @@
 [versions]
 kotlin = "2.5.0"
-android = "9.4.1"
+android = "9.5.3"
 coroutines = "1.11.0"
 serialization = "1.13.0"
 acp = "0.37.0"
