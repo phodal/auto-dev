@@ -89,6 +89,7 @@ class PlatformRuntime(
     }
     private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
     private val spawnLocks = ConcurrentHashMap<String, Mutex>()
+    private val agentAdmissionLocks = ConcurrentHashMap<String, Mutex>()
     internal var containerRunner: () -> ContainerRunner = { CliContainerRunner() }
     private val containers = ContainerEnvRegistry { containerRunner() }
     /** Test seam: override the runtime schema advertised during resume checks. */
@@ -169,56 +170,70 @@ class PlatformRuntime(
         requiredCapabilities: JsonObject? = null,
     ): JsonObject {
         service.requireOperate(principal)
-        val agent = agent(principal, projectId, agentId)
-        rejectStopped(agent)
-        val modeName = normalizeBusyMode(mode)
-        requireCapabilities(agent, requiredCapabilities)
-        requireRunCompatible(agent)
-        enforceBudget(agent.orgId!!, projectId)
-        if (requestId.isBlank() || requestId.length > 128 || !isValidSessionId(requestId)) {
-            throw PlatformException(400, "request_id is invalid")
+        val admitted = withAgentAdmissionLock(agentId) {
+            val agent = agent(principal, projectId, agentId)
+            rejectStopped(agent)
+            val modeName = normalizeBusyMode(mode)
+            requireCapabilities(agent, requiredCapabilities)
+            requireRunCompatible(agent)
+            enforceBudget(agent.orgId!!, projectId)
+            if (requestId.isBlank() || requestId.length > 128 || !isValidSessionId(requestId)) {
+                throw PlatformException(400, "request_id is invalid")
+            }
+            if (text.isBlank() && attachments.isEmpty()) throw PlatformException(400, "text is required")
+            service.store.get("input", requestId)?.let { existing ->
+                if (existing.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+                return@withAgentAdmissionLock SubmitAdmission(
+                    agent = agent,
+                    modeName = modeName,
+                    scheduled = false,
+                    state = existing.data.str("state") ?: "queued",
+                    duplicate = jsonOf(
+                        "request_id" to requestId,
+                        "status" to (supervisor.status(agentId, agent.data.str("principal")!!, requestId)?.status
+                            ?: existing.data.str("state")?.uppercase()),
+                        "agent_id" to agentId,
+                        "duplicate" to true,
+                    ),
+                )
+            }
+            val imageNotes = attachments.map { attachment ->
+                val bytes = java.util.Base64.getDecoder().decode(attachment.str("content_base64") ?: "")
+                val contentType = attachment.str("content_type") ?: "application/octet-stream"
+                val id = putArtifact(agent, attachment.str("name") ?: "attachment", bytes, contentType)
+                val inline = if (contentType.startsWith("image/") && bytes.size <= 32_768) {
+                    " data:${contentType};base64,${attachment.str("content_base64")}"
+                } else ""
+                "[attachment $id ${attachment.str("name") ?: "file"} $contentType$inline]"
+            }
+            val spoken = (listOf(text) + imageNotes).filter { it.isNotBlank() }.joinToString("\n")
+            val payload = if (actor == null) spoken else "[${actor.str("display_name") ?: actor.str("provider_user_id")}] $spoken"
+            val scheduled = deliverAt != null && deliverAt > System.currentTimeMillis()
+            val state = if (scheduled) "scheduled" else "queued"
+            service.store.put("input", requestId, buildJsonObject {
+                put("id", requestId)
+                put("agent_id", agentId)
+                put("text", payload)
+                put("mode", modeName)
+                put("state", state)
+                put("principal", agent.data.str("principal"))
+                put("run_completed", false)
+                put("artifact_delivered", false)
+                put("verification_passed", false)
+                put("capabilities", currentEnvironment(agentId).toJson())
+                if (deliverAt != null) put("deliver_at", deliverAt)
+                requiredCapabilities?.let { put("required_capabilities", it) }
+                actor?.let { put("actor", it) }
+                currentSnapshot(agent).toJson().forEach { (key, value) -> put(key, value) }
+            }, agent.orgId, projectId)
+            event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to modeName, "actor" to actor, "state" to state))
+            SubmitAdmission(agent, modeName, scheduled, state, duplicate = null)
         }
-        if (text.isBlank() && attachments.isEmpty()) throw PlatformException(400, "text is required")
-        service.store.get("input", requestId)?.let { existing ->
-            if (existing.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
-            return jsonOf(
-                "request_id" to requestId,
-                "status" to (supervisor.status(agentId, agent.data.str("principal")!!, requestId)?.status
-                    ?: existing.data.str("state")?.uppercase()),
-                "agent_id" to agentId,
-                "duplicate" to true,
-            )
-        }
-        val imageNotes = attachments.map { attachment ->
-            val bytes = java.util.Base64.getDecoder().decode(attachment.str("content_base64") ?: "")
-            val contentType = attachment.str("content_type") ?: "application/octet-stream"
-            val id = putArtifact(agent, attachment.str("name") ?: "attachment", bytes, contentType)
-            val inline = if (contentType.startsWith("image/") && bytes.size <= 32_768) {
-                " data:${contentType};base64,${attachment.str("content_base64")}"
-            } else ""
-            "[attachment $id ${attachment.str("name") ?: "file"} $contentType$inline]"
-        }
-        val spoken = (listOf(text) + imageNotes).filter { it.isNotBlank() }.joinToString("\n")
-        val payload = if (actor == null) spoken else "[${actor.str("display_name") ?: actor.str("provider_user_id")}] $spoken"
-        val scheduled = deliverAt != null && deliverAt > System.currentTimeMillis()
-        val state = if (scheduled) "scheduled" else "queued"
-        service.store.put("input", requestId, buildJsonObject {
-            put("id", requestId)
-            put("agent_id", agentId)
-            put("text", payload)
-            put("mode", modeName)
-            put("state", state)
-            put("principal", agent.data.str("principal"))
-            put("run_completed", false)
-            put("artifact_delivered", false)
-            put("verification_passed", false)
-            put("capabilities", currentEnvironment(agentId).toJson())
-            if (deliverAt != null) put("deliver_at", deliverAt)
-            requiredCapabilities?.let { put("required_capabilities", it) }
-            actor?.let { put("actor", it) }
-            currentSnapshot(agent).toJson().forEach { (key, value) -> put(key, value) }
-        }, agent.orgId, projectId)
-        event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to modeName, "actor" to actor, "state" to state))
+        admitted.duplicate?.let { return it }
+        val agent = admitted.agent
+        val modeName = admitted.modeName
+        val scheduled = admitted.scheduled
+        val state = admitted.state
         if (!scheduled && modeName == "cancel") {
             cancelBusyHead(principal, projectId, agent)
         }
@@ -479,20 +494,22 @@ class PlatformRuntime(
 
     suspend fun changeConfig(principal: Principal, projectId: String, agentId: String, configId: String): JsonObject {
         service.requireOperate(principal)
-        val agent = agent(principal, projectId, agentId)
-        service.ownedProject(projectId, "config", configId)
-        val config = service.store.get("config", configId) ?: throw PlatformException(404, "Config not found")
-        val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
-        enforceGrants(principal, projectId, compiled)
-        val snapshot = snapshotOf(configId, compiled, runtimeSchemaVersion)
-        rejectIncompatibleConfigChange(agent, snapshot)
-        val data = JsonObject(agent.data + mapOf(
-            "config_id" to JsonPrimitive(configId),
-            "instruction" to JsonPrimitive(compiled.instruction),
-        ) + snapshot.toJson())
-        service.store.put("agent", agentId, data, agent.orgId, projectId)
-        event(projectId, agentId, "config_change", jsonOf("config_id" to configId, "instruction" to compiled.instruction, "model" to compiled.model))
-        return data
+        return withAgentAdmissionLock(agentId) {
+            val agent = agent(principal, projectId, agentId)
+            service.ownedProject(projectId, "config", configId)
+            val config = service.store.get("config", configId) ?: throw PlatformException(404, "Config not found")
+            val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
+            enforceGrants(principal, projectId, compiled)
+            val snapshot = snapshotOf(configId, compiled, runtimeSchemaVersion)
+            rejectIncompatibleConfigChange(agent, snapshot)
+            val data = JsonObject(agent.data + mapOf(
+                "config_id" to JsonPrimitive(configId),
+                "instruction" to JsonPrimitive(compiled.instruction),
+            ) + snapshot.toJson())
+            service.store.put("agent", agentId, data, agent.orgId, projectId)
+            event(projectId, agentId, "config_change", jsonOf("config_id" to configId, "instruction" to compiled.instruction, "model" to compiled.model))
+            data
+        }
     }
 
     override suspend fun resolve(spec: SessionSpec): HostCapabilities {
@@ -1974,7 +1991,7 @@ class PlatformRuntime(
             } catch (failure: PlatformException) {
                 throw PlatformException(
                     409,
-                    "Cannot change to an incompatible config while a run is in flight or inputs are queued",
+                    "Cannot change to an incompatible config while a run is in flight or inputs are queued or scheduled",
                     failure.details,
                 )
             }
@@ -1989,9 +2006,9 @@ class PlatformRuntime(
         var pending = busy(agent)
         inputs.forEach { input ->
             val state = input.data.str("state")
-            val queued = state == "queued"
+            val pendingInput = state == "queued" || state == "scheduled"
             val delivered = state == "delivered" && input.data.str("run_status") !in terminalRunStatuses
-            if (!queued && !delivered) return@forEach
+            if (!pendingInput && !delivered) return@forEach
             pending = true
             RunSnapshot.from(input.data)?.let { snapshots += it }
         }
@@ -2045,6 +2062,17 @@ class PlatformRuntime(
         sessions.close()
         invocations.close()
     }
+
+    private suspend fun <T> withAgentAdmissionLock(agentId: String, block: suspend () -> T): T =
+        agentAdmissionLocks.computeIfAbsent(agentId) { Mutex() }.withLock { block() }
+
+    private data class SubmitAdmission(
+        val agent: Record,
+        val modeName: String,
+        val scheduled: Boolean,
+        val state: String,
+        val duplicate: JsonObject?,
+    )
 
     private companion object {
         val runtimeLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.PlatformRuntime")

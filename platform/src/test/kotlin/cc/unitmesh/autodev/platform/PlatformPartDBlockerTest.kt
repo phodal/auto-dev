@@ -81,6 +81,44 @@ class PlatformPartDBlockerTest {
         fixture.close()
     }
 
+    @Test fun incompatibleConfigChangeIsRejectedWhileInputIsScheduled() = testApplication {
+        val fixture = fixture("part-d-config-scheduled")
+        application { platformApi(fixture.service, fixture.runtime) }
+        val boot = bootstrap()
+        val config = createConfig(boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        val launched = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agents") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config":"${config.str("id")}"}""")
+        }
+        val agent = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject
+        val agentId = agent.str("id")!!
+        fixture.store.put(
+            "input", "req-scheduled",
+            jsonOf(
+                "id" to "req-scheduled", "agent_id" to agentId, "text" to "later", "mode" to "queued", "state" to "scheduled",
+                "deliver_at" to (System.currentTimeMillis() + 60_000),
+                "agent_version" to agent.str("agent_version"),
+                "runtime_schema_version" to agent.dataInt("runtime_schema_version"),
+                "tool_manifest_hash" to agent.str("tool_manifest_hash"),
+            ),
+            boot.org, boot.project,
+        )
+        val incompatible = createConfig(
+            boot,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"enabled":true}}}""",
+        )
+        val changed = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agents/$agentId/config") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config_id":"${incompatible.str("id")}"}""")
+        }
+        assertEquals(HttpStatusCode.Conflict, changed.status, changed.bodyAsText())
+        assertEquals(config.str("id"), fixture.store.get("agent", agentId)!!.data.str("config_id"))
+        assertEquals("scheduled", fixture.store.get("input", "req-scheduled")!!.data.str("state"))
+        fixture.close()
+    }
+
     @Test fun incompatibleConfigChangeIsRejectedWhileRunIsInFlight() = testApplication {
         val fixture = fixture("part-d-config-inflight")
         application { platformApi(fixture.service, fixture.runtime) }

@@ -88,10 +88,12 @@ class CliContainerRunner(
         environment: Map<String, String>,
         workdir: String,
     ): ContainerExecResult {
-        val args = execArgs(engine, containerId, command, environment, workdir, timeoutMillis)
-        val result = runCli(args, timeoutMillis, containerKey = containerId)
-        if (result.timedOut) killTimedOutProcesses(containerId)
-        return result
+        val cleanupId = newCleanupId()
+        val args = execArgs(engine, containerId, command, environment, workdir, timeoutMillis, cleanupId)
+        val result = runCli(args, hostWaitMillis(timeoutMillis), containerKey = containerId)
+        val timedOut = result.timedOut || (timeoutMillis != null && timeoutMillis > 0L && result.exitCode == 124)
+        if (timedOut) killTimedOutProcesses(containerId, cleanupId)
+        return if (timedOut && !result.timedOut) result.copy(timedOut = true, exitCode = 124) else result
     }
 
     override fun stop(containerId: String) {
@@ -221,13 +223,13 @@ class CliContainerRunner(
         }
     }
 
-    private fun killTimedOutProcesses(containerId: String) {
-        // Best-effort cleanup of leftover in-container processes after the CLI client times out.
+    private fun killTimedOutProcesses(containerId: String, cleanupId: String) {
+        // Best-effort cleanup of the timed-out command's process group only.
         runCatching {
             runCli(
                 listOf(
                     engine, "exec", containerId, "/bin/bash", "--noprofile", "--norc", "-c",
-                    "kill -TERM -1 >/dev/null 2>&1 || true; kill -KILL -1 >/dev/null 2>&1 || true",
+                    timeoutCleanupCommand(cleanupId),
                 ),
                 5_000,
                 containerKey = containerId,
@@ -280,7 +282,10 @@ class CliContainerRunner(
                 "--workdir", "/workspace",
                 "--mount", "type=bind,src=${spec.workdir.toAbsolutePath()},dst=/workspace",
             )
-            if (spec.readOnlyRoot) args += "--read-only"
+            if (spec.readOnlyRoot) {
+                args += "--read-only"
+                args += listOf("--tmpfs", "/tmp:rw,nosuid,nodev")
+            }
             sanitizeEnvironment(spec.environment).forEach { (key, value) ->
                 args += listOf("-e", "$key=$value")
             }
@@ -296,32 +301,79 @@ class CliContainerRunner(
             environment: Map<String, String>,
             workdir: String,
             timeoutMillis: Long? = null,
+            cleanupId: String? = null,
         ): List<String> {
             val args = mutableListOf(engine, "exec", "-w", workdir)
             sanitizeEnvironment(environment).forEach { (key, value) ->
                 args += listOf("-e", "$key=$value")
             }
-            args += listOf(containerId, "/bin/bash", "--noprofile", "--norc", "-c", wrapExecCommand(command, timeoutMillis))
+            args += listOf(
+                containerId, "/bin/bash", "--noprofile", "--norc", "-c",
+                wrapExecCommand(command, timeoutMillis, cleanupId),
+            )
             return args
         }
 
         /**
-         * Run the user command in its own session and, when a timeout is set,
-         * under `timeout` so the in-container process cannot outlive the CLI wait.
+         * Run the user command in an independent process group and wait for its real
+         * exit code. GNU timeout creates that group, returns 124 on expiry, and
+         * escalates with KILL after 5s. Duration 0 disables the time limit.
          */
-        fun wrapExecCommand(command: String, timeoutMillis: Long?): String {
+        fun wrapExecCommand(command: String, timeoutMillis: Long?, cleanupId: String? = null): String {
             val quoted = shellSingleQuote(command)
-            val inner = "/bin/bash --noprofile --norc -c $quoted"
-            val timed = if (timeoutMillis == null || timeoutMillis <= 0L) {
-                inner
+            val inner = recordedCommand(quoted, cleanupId)
+            val duration = if (timeoutMillis == null || timeoutMillis <= 0L) {
+                "0"
             } else {
-                val seconds = ((timeoutMillis + 999) / 1000).coerceAtLeast(1)
-                "timeout --signal=TERM --kill-after=1s ${seconds}s $inner"
+                formatTimeoutSeconds(timeoutMillis)
             }
-            return "setsid $timed"
+            return "timeout --kill-after=5s ${duration}s $inner"
+        }
+
+        fun timeoutCleanupCommand(cleanupId: String): String {
+            val marker = shellSingleQuote(pgidFile(sanitizeCleanupId(cleanupId)))
+            return "pgid=\$(cat $marker 2>/dev/null || true); " +
+                "case \"\$pgid\" in \"\"|*[!0-9]*) exit 0 ;; esac; " +
+                "if [ \"\$pgid\" -le 1 ]; then exit 0; fi; " +
+                "kill -TERM -\"\$pgid\" >/dev/null 2>&1 || true; " +
+                "kill -KILL -\"\$pgid\" >/dev/null 2>&1 || true; " +
+                "rm -f $marker"
+        }
+
+        fun newCleanupId(): String = java.util.UUID.randomUUID().toString().replace("-", "")
+
+        fun hostWaitMillis(timeoutMillis: Long?): Long? {
+            if (timeoutMillis == null || timeoutMillis <= 0L) return timeoutMillis
+            // Leave room for in-container TERM/KILL so the wrapper can return 124.
+            return timeoutMillis + 6_000L
         }
 
         fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+        private fun recordedCommand(quotedCommand: String, cleanupId: String?): String {
+            if (cleanupId.isNullOrBlank()) {
+                return "/bin/bash --noprofile --norc -c $quotedCommand"
+            }
+            val marker = shellSingleQuote(pgidFile(sanitizeCleanupId(cleanupId)))
+            val record = "echo \$\$ > $marker; exec /bin/bash --noprofile --norc -c $quotedCommand"
+            return "/bin/bash --noprofile --norc -c ${shellSingleQuote(record)}"
+        }
+
+        private fun pgidFile(cleanupId: String): String = "/tmp/.autodev-pgid-$cleanupId"
+
+        private fun sanitizeCleanupId(cleanupId: String): String {
+            val cleaned = cleanupId.filter { it.isLetterOrDigit() }
+            require(cleaned.isNotEmpty()) { "cleanup id is required" }
+            return cleaned
+        }
+
+        private fun formatTimeoutSeconds(timeoutMillis: Long): String {
+            val seconds = timeoutMillis / 1000.0
+            val whole = seconds.toLong()
+            return if (seconds == whole.toDouble()) whole.toString() else {
+                String.format(java.util.Locale.US, "%.3f", seconds).trimEnd('0').trimEnd('.')
+            }
+        }
 
         fun sanitizeEnvironment(environment: Map<String, String>): Map<String, String> =
             environment.filterKeys { it in CONTAINER_ENV_ALLOWLIST }

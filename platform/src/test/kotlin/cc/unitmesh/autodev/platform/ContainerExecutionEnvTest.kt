@@ -106,6 +106,7 @@ class ContainerExecutionEnvTest {
         val args = CliContainerRunner.createArgs(spec)
         assertTrue("--network" in args && args[args.indexOf("--network") + 1] == "none")
         assertTrue("--read-only" in args)
+        assertTrue("--tmpfs" in args && args[args.indexOf("--tmpfs") + 1] == "/tmp:rw,nosuid,nodev")
         assertTrue("--cpus" in args && args[args.indexOf("--cpus") + 1] == "1.0")
         assertTrue("--memory" in args && args[args.indexOf("--memory") + 1] == "512m")
         assertTrue("--pids-limit" in args && args[args.indexOf("--pids-limit") + 1] == "256")
@@ -155,7 +156,7 @@ class ContainerExecutionEnvTest {
         val result = runner.exec("ctr-timeout", "sleep 30", 400, emptyMap())
         val elapsed = System.currentTimeMillis() - started
         assertTrue(result.timedOut)
-        assertTrue(elapsed < 5_000, "timeout waited ${elapsed}ms")
+        assertTrue(elapsed < 10_000, "timeout waited ${elapsed}ms")
         fake.close()
     }
 
@@ -396,62 +397,66 @@ class ContainerExecutionEnvTest {
     }
 
     @Test fun execArgsWrapTimeoutInIndependentSession() {
-        val args = CliContainerRunner.execArgs("docker", "ctr-1", "sleep 30", emptyMap(), "/workspace", 400)
+        val args = CliContainerRunner.execArgs("docker", "ctr-1", "sleep 30", emptyMap(), "/workspace", 400, "abc123")
         val command = args.last()
-        assertTrue(command.startsWith("setsid "))
-        assertTrue(command.contains("timeout --signal=TERM --kill-after=1s 1s"))
+        assertFalse(command.contains("setsid"))
+        assertTrue(command.startsWith("timeout --kill-after=5s 0.4s "))
         assertTrue(command.contains("sleep 30"))
+        assertFalse(command.contains("kill -TERM -1"))
+        assertFalse(command.contains("kill -KILL -1"))
+        assertFalse(CliContainerRunner.timeoutCleanupCommand("abc123").contains("-1"))
+    }
+
+    @Test fun wrapExecCommandPropagatesFailedExitCodeFromSessionLeader() {
+        val wrapped = CliContainerRunner.wrapExecCommand("exit 42", null, "fail42")
+        val process = ProcessBuilder("setsid", "--wait", "/bin/bash", "--noprofile", "--norc", "-c", wrapped)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertTrue(process.waitFor(5, TimeUnit.SECONDS), output)
+        assertEquals(42, process.exitValue(), output)
+    }
+
+    @Test fun wrapExecCommandTimeoutReturns124() {
+        val wrapped = CliContainerRunner.wrapExecCommand("sleep 30", 400, "to124")
+        val started = System.currentTimeMillis()
+        val process = ProcessBuilder("/bin/bash", "--noprofile", "--norc", "-c", wrapped)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertTrue(process.waitFor(8, TimeUnit.SECONDS), output)
+        val elapsed = System.currentTimeMillis() - started
+        assertEquals(124, process.exitValue(), output)
+        assertTrue(elapsed < 6_000, "timeout waited ${elapsed}ms")
     }
 
     @Test fun commandTimeoutKillsDetachedInContainerProcess() {
-        val dir = Files.createTempDirectory("fake-docker-timeout-kill")
-        val pidFile = dir.resolve("detached.pid")
-        val engine = dir.resolve("docker")
-        Files.writeString(
-            engine,
-            """
-            #!/bin/sh
-            cmd="${'$'}1"
-            shift
-            if [ "${'$'}cmd" = "exec" ]; then
-              command=""
-              while [ ${'$'}# -gt 0 ]; do
-                if [ "${'$'}1" = "-c" ]; then
-                  shift
-                  command="${'$'}1"
-                  break
-                fi
-                shift
-              done
-              case "${'$'}command" in
-                *"kill -TERM -1"*)
-                  if [ -f "${pidFile.toAbsolutePath()}" ]; then
-                    pid=${'$'}(cat "${pidFile.toAbsolutePath()}")
-                    kill "${'$'}pid" 2>/dev/null || true
-                    kill -9 "${'$'}pid" 2>/dev/null || true
-                  fi
-                  exit 0
-                  ;;
-                *)
-                  sleep 30 &
-                  echo ${'$'}! > "${pidFile.toAbsolutePath()}"
-                  wait
-                  ;;
-              esac
-            fi
-            exit 0
-            """.trimIndent() + "\n",
-        )
-        engine.toFile().setExecutable(true)
-        val runner = CliContainerRunner(engine = engine.toAbsolutePath().toString())
-        val result = runner.exec("ctr-timeout-kill", "sleep 30", 400, emptyMap())
-        assertTrue(result.timedOut)
-        val pid = Files.readString(pidFile).trim()
-        val stillAlive = ProcessBuilder("sh", "-c", "kill -0 $pid 2>/dev/null").start().let {
-            it.waitFor(2, TimeUnit.SECONDS) && it.exitValue() == 0
+        val unrelated = ProcessBuilder("sleep", "30").start()
+        try {
+            val wrapped = CliContainerRunner.wrapExecCommand(
+                "sleep 30 >/dev/null 2>&1 & echo \$!; wait",
+                400,
+                "killgrp",
+            )
+            val process = ProcessBuilder("/bin/bash", "--noprofile", "--norc", "-c", wrapped)
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().readText().trim()
+            assertTrue(process.waitFor(8, TimeUnit.SECONDS), output)
+            assertEquals(124, process.exitValue(), output)
+            val pid = output.lineSequence().map { it.trim() }.last { it.isNotEmpty() }
+            val stillAlive = ProcessBuilder("sh", "-c", "kill -0 $pid 2>/dev/null").start().let {
+                it.waitFor(2, TimeUnit.SECONDS) && it.exitValue() == 0
+            }
+            assertFalse(stillAlive, "detached pid $pid still running after timeout")
+            assertTrue(unrelated.isAlive, "timeout cleanup killed an unrelated process")
+            val cleanup = CliContainerRunner.timeoutCleanupCommand("killgrp")
+            assertFalse(cleanup.contains("-1"))
+            assertFalse(wrapped.contains("-1"))
+        } finally {
+            unrelated.destroyForcibly()
+            unrelated.waitFor(2, TimeUnit.SECONDS)
         }
-        assertFalse(stillAlive, "detached pid $pid still running after timeout")
-        dir.toFile().deleteRecursively()
     }
 
     @Test fun registryCachesSeparatelyByAllowShellAndHonorsInjectedRunner() {
