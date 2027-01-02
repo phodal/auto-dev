@@ -91,7 +91,7 @@ private val FUNCTION_WORDS = setOf(
     "这", "这些", "都",
 )
 
-/** Memora index tokens: camel-case splits, Han unigrams and overlapping bigrams. */
+/** Memora index tokens: camel-case splits, the first Han character of a run, then overlapping bigrams. */
 internal fun memoraTokens(text: String): List<String> {
     val out = mutableListOf<String>()
     val latin = StringBuilder()
@@ -106,8 +106,8 @@ internal fun memoraTokens(text: String): List<String> {
         if (isHan(c)) {
             flush()
             val previous = prev
-            if (previous != null && isHan(previous)) out += "$previous$c"
-            out += c.toString()
+            // Memora emits the first Han character, then overlapping bigrams only.
+            if (previous != null && isHan(previous)) out += "$previous$c" else out += c.toString()
         } else if (c.isLetterOrDigit()) {
             if (c.isUpperCase() && prev?.isLowerCase() == true) flush()
             latin.append(c.lowercaseChar())
