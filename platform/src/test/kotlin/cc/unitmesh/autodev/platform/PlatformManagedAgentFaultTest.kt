@@ -113,11 +113,11 @@ class PlatformManagedAgentFaultTest {
                     running.join()
                 }
             }
-            val status = looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status
-            assertTrue(status == "FAILED" || status == "UNKNOWN" || status == "RUNNING" || status == "READY", status)
             looping.drainOnce()
             val capped = looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status
-            assertTrue(capped == "FAILED" || capped == "UNKNOWN", capped)
+            assertEquals("FAILED", capped)
+            looping.drainOnce()
+            assertEquals("FAILED", looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status)
             assertTrue(loopCalls.get() <= 4, "crash loop exceeded the attempt cap: ${loopCalls.get()}")
         }
         looping.close()
@@ -180,7 +180,10 @@ class PlatformManagedAgentFaultTest {
                 entered.await()
                 Maintenance(boot.service, first, HttpFetch(true)).runOnce()
                 val mid = first.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status
-                assertTrue(mid == "RUNNING" || mid == "QUEUED" || mid == "READY", mid)
+                assertEquals("RUNNING", mid)
+                val blocked = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("should-not-run"))
+                assertEquals(0, blocked.drainOnce())
+                assertEquals("RUNNING", first.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
                 running.cancel()
                 running.join()
             }
@@ -317,7 +320,7 @@ class PlatformManagedAgentFaultTest {
         val launch = authed("/api/v1/orgs/$org/projects/$project/agents", """{"config":"${config.str("id")}"}""")
         assertEquals(HttpStatusCode.Conflict, launch.status)
         assertTrue(launch.bodyAsText().contains("offline"))
-        assertTrue(launch.bodyAsText().contains("cannot be recovered") || launch.bodyAsText().contains("offline"))
+        assertTrue(launch.bodyAsText().contains("cannot be recovered"))
         runtime.close()
         store.close()
     }
@@ -337,7 +340,7 @@ class PlatformManagedAgentFaultTest {
             assertEquals(false, after.bool("artifact_delivered"))
             assertEquals(false, after.bool("verification_passed"))
             val delivery = assertFailsWith<PlatformException> {
-                runtime.deliverRunArtifact(boot.principal, boot.project, agent, "req-facts", "out.txt", "x".toByteArray(), fail = true)
+                runtime.deliverRunArtifact(boot.principal, boot.project, agent, "req-facts", "out.txt", ByteArray(0))
             }
             assertEquals(502, delivery.status)
             val verify = assertFailsWith<PlatformException> {
@@ -355,7 +358,73 @@ class PlatformManagedAgentFaultTest {
                 )
             }
             assertEquals(409, rejected.status)
+            val caps = runtime.environmentCapabilities(boot.principal, boot.project, agent)
+            assertEquals(true, caps.bool("history_recovery"))
+            assertEquals(true, caps.bool("logical_recovery"))
+            assertEquals("semantic_continuation", caps.str("live_recovery"))
+            assertEquals(true, caps.bool("side_effect_safe_recovery"))
+            assertEquals(false, caps.bool("credential_egress"))
+            assertEquals(false, caps.bool("network_isolation"))
         }
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun busyModesStayExplicitAndFollowUpDoesNotJumpTheQueue() {
+        val dir = Files.createTempDirectory("fault-modes")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            entered.complete(Unit)
+            awaitCancellation()
+        })
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-head", "hello", "enqueue")
+            coroutineScope {
+                val running = async(Dispatchers.Default) { runtime.drainOnce() }
+                entered.await()
+                val follow = runtime.submit(boot.principal, boot.project, agent, "req-follow", "later", "follow_up")
+                val queued = runtime.submit(boot.principal, boot.project, agent, "req-enqueue", "queued", "enqueue")
+                assertEquals("QUEUED", follow.str("status"))
+                assertEquals("QUEUED", queued.str("status"))
+                assertEquals("follow_up", store.get("input", "req-follow")!!.data.str("mode"))
+                assertEquals("enqueue", store.get("input", "req-enqueue")!!.data.str("mode"))
+                val steer = runtime.submit(boot.principal, boot.project, agent, "req-steer", "now", "steer")
+                assertEquals("steer", store.get("input", "req-steer")!!.data.str("mode"))
+                assertEquals("delivered", store.get("input", "req-steer")!!.data.str("state"))
+                running.cancel()
+                running.join()
+            }
+            runtime.submit(boot.principal, boot.project, agent, "req-cancel", "stop", "cancel")
+            assertEquals("cancel", store.get("input", "req-cancel")!!.data.str("mode"))
+            val head = runtime.supervisor.status(agent, boot.principal.userId!!, "req-head")?.status
+            assertTrue(head == "CANCELLED" || head == "UNKNOWN", head)
+        }
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun approvalDeadlineRejectsALateDecision() {
+        val dir = Files.createTempDirectory("fault-deadline")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("done"))
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        val interactionId = "int-deadline"
+        store.put(
+            "interaction", interactionId,
+            jsonOf("id" to interactionId, "agent_id" to agent, "kind" to "permission", "tool" to "write", "state" to "open", "deadline_at" to 1),
+            boot.org, boot.project,
+        )
+        val expired = assertFailsWith<PlatformException> {
+            runtime.resolveInteraction(boot.principal, boot.project, interactionId, true, "late")
+        }
+        assertEquals(409, expired.status)
+        assertEquals("expired", store.get("interaction", interactionId)!!.data.str("state"))
         runtime.close()
         store.close()
     }

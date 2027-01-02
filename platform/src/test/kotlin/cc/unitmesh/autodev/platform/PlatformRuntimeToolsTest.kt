@@ -97,11 +97,11 @@ class PlatformRuntimeToolsTest {
         server.start()
         authed("/api/v1/orgs/$org/projects/$project/webhooks", """{"url":"http://127.0.0.1:${server.address.port}/hook","secret":"s","event_types":["agent_input"]}""")
         runtime.submit(Principal("user", agent.str("principal")!!, org, agent.str("principal"), "owner"), project, agent.str("id")!!, newId("req"), "ping", "queued")
-        Maintenance(service, runtime, HttpFetch(true)).runOnce()
-        delay(50)
-        Maintenance(service, runtime, HttpFetch(true)).runOnce()
-        delay(50)
-        Maintenance(service, runtime, HttpFetch(true)).runOnce()
+        val maintenance = Maintenance(service, runtime, HttpFetch(true))
+        waitUntil(3_000) {
+            kotlinx.coroutines.runBlocking { maintenance.runOnce() }
+            received.get().contains("agent_input") && store.list("webhook_delivery").any { it.data.str("state") == "delivered" }
+        }
         server.stop(0)
         assertTrue(received.get().contains("agent_input"))
         assertTrue(store.list("webhook_delivery").any { it.data.str("state") == "delivered" })
