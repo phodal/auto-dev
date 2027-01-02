@@ -1,1 +1,4 @@
-plugins { kotlin("multiplatform") }
+plugins {
+    kotlin("multiplatform")
+    kotlin("plugin.serialization")
+}
