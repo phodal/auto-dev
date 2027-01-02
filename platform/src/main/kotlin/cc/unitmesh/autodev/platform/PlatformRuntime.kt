@@ -3,13 +3,18 @@ package cc.unitmesh.autodev.platform
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.provider.ModelStreams
+import cc.unitmesh.autodev.coding.tools.FileOperations
+import cc.unitmesh.autodev.coding.tools.OperationContext
 import cc.unitmesh.autodev.coding.tools.createFindTool
 import cc.unitmesh.autodev.coding.tools.createGrepTool
 import cc.unitmesh.autodev.coding.tools.createLsTool
 import cc.unitmesh.autodev.coding.tools.createReadTool
 import cc.unitmesh.autodev.coding.tools.createWriteTool
+import cc.unitmesh.autodev.durable.DEFAULT_LEASE_TTL_MILLIS
+import cc.unitmesh.autodev.durable.SessionLeaseHeldException
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.EnvironmentCapabilities
 import cc.unitmesh.autodev.host.Permission
 import cc.unitmesh.autodev.host.Registration
 import cc.unitmesh.autodev.host.jvm.supervisor.HostCapabilities
@@ -32,11 +37,15 @@ class PlatformRuntime(
     private val sessions: SqliteDurableStore,
     private val http: HttpFetch,
     private val streamOverride: ModelStream? = null,
+    leaseTtlMillis: Long = DEFAULT_LEASE_TTL_MILLIS,
+    private val maxAttempts: Int = 3,
 ) : HostFactory, AutoCloseable {
-    val supervisor = SessionSupervisor(sessions, this)
+    val supervisor = SessionSupervisor(sessions, this, leaseTtlMillis)
     private val tools by lazy { PlatformTools(service, this, http) }
     private val processes = ProcessHub()
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
+    /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
+    internal var loseWriteReceipt: Boolean = false
 
     suspend fun launch(principal: Principal, projectId: String, configId: String?, profileId: String?, message: String, actor: JsonObject? = null): JsonObject {
         service.project(principal, projectId)
@@ -61,7 +70,16 @@ class PlatformRuntime(
         val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
         service.store.put("agent", agentId, if (currentMachine == null) data else JsonObject(data + ("current_machine_id" to JsonPrimitive(currentMachine))), principal.orgId, projectId)
         supervisor.provision(
-            SessionSpec(agentId, principal.userId ?: principal.id, "machine", workspace.toString(), "1", compiled.provider, config.id)
+            SessionSpec(
+                agentId, principal.userId ?: principal.id, "machine", workspace.toString(), "1",
+                compiled.provider, config.id, maxAttempts = maxAttempts,
+            )
+        )
+        val envCaps = currentEnvironment(agentId)
+        service.store.put(
+            "agent", agentId,
+            JsonObject(service.store.get("agent", agentId)!!.data + ("capabilities" to envCaps.toJson())),
+            principal.orgId, projectId,
         )
         if (message.isNotBlank()) submit(principal, projectId, agentId, newId("req"), message, "queued")
         event(projectId, agentId, "agent_created", data)
@@ -79,8 +97,21 @@ class PlatformRuntime(
         actor: JsonObject? = null,
         attachments: List<JsonObject> = emptyList(),
         deliverAt: Long? = null,
+        requiredCapabilities: JsonObject? = null,
     ): JsonObject {
         val agent = agent(principal, projectId, agentId)
+        val modeName = normalizeBusyMode(mode)
+        requireCapabilities(agent, requiredCapabilities)
+        service.store.get("input", requestId)?.let { existing ->
+            if (existing.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+            return jsonOf(
+                "request_id" to requestId,
+                "status" to (supervisor.status(agentId, agent.data.str("principal")!!, requestId)?.status
+                    ?: existing.data.str("state")?.uppercase()),
+                "agent_id" to agentId,
+                "duplicate" to true,
+            )
+        }
         val imageNotes = attachments.map { attachment ->
             val bytes = java.util.Base64.getDecoder().decode(attachment.str("content_base64") ?: "")
             val contentType = attachment.str("content_type") ?: "application/octet-stream"
@@ -98,34 +129,61 @@ class PlatformRuntime(
             put("id", requestId)
             put("agent_id", agentId)
             put("text", payload)
-            put("mode", mode)
+            put("mode", modeName)
             put("state", state)
             put("principal", agent.data.str("principal"))
+            put("run_completed", false)
+            put("artifact_delivered", false)
+            put("verification_passed", false)
+            put("capabilities", currentEnvironment(agentId).toJson())
             if (deliverAt != null) put("deliver_at", deliverAt)
             actor?.let { put("actor", it) }
         }, agent.orgId, projectId)
-        event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to mode, "actor" to actor, "state" to state))
-        if (!scheduled && (mode == "steering" || !busy(agent))) {
+        event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to modeName, "actor" to actor, "state" to state))
+        if (!scheduled && modeName == "cancel") {
+            cancelBusyHead(principal, projectId, agent)
+        }
+        if (!scheduled && (modeName == "steer" || modeName == "cancel" || !busy(agent))) {
             return deliverInput(agent, requestId)
         }
-        return jsonOf("request_id" to requestId, "status" to state.uppercase(), "agent_id" to agentId)
+        return jsonOf("request_id" to requestId, "status" to state.uppercase(), "agent_id" to agentId, "mode" to modeName)
     }
 
     suspend fun cancelInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
-        if (input.data.str("state") !in setOf("queued", "scheduled")) throw PlatformException(409, "Only queued or scheduled inputs can be canceled")
-        val data = JsonObject(input.data + ("state" to JsonPrimitive("canceled")))
+        if (input.data.str("state") in setOf("queued", "scheduled")) {
+            val data = JsonObject(input.data + ("state" to JsonPrimitive("canceled")))
+            service.store.put("input", requestId, data, input.orgId, projectId)
+            return jsonOf("id" to requestId, "state" to "canceled")
+        }
+        if (input.data.str("state") != "delivered") throw PlatformException(409, "Input cannot be canceled")
+        val principalId = agent(principal, projectId, agentId).data.str("principal")!!
+        var canceled: cc.unitmesh.autodev.host.jvm.supervisor.SubmissionView? = null
+        var attempts = 0
+        while (canceled == null && attempts < 40) {
+            try {
+                canceled = supervisor.cancel(agentId, principalId, requestId)
+            } catch (_: SessionLeaseHeldException) {
+                delay(25)
+            }
+            attempts++
+        }
+        canceled ?: throw PlatformException(409, "Session is busy; retry cancel")
+        val data = JsonObject(input.data + mapOf(
+            "state" to JsonPrimitive(if (canceled.status == "CANCELLED") "canceled" else input.data.str("state") ?: "delivered"),
+            "run_status" to JsonPrimitive(canceled.status),
+        ))
         service.store.put("input", requestId, data, input.orgId, projectId)
-        return jsonOf("id" to requestId, "state" to "canceled")
+        return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status)
     }
 
     suspend fun promoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be promoted")
-        service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("steering"))), input.orgId, projectId)
+        service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("steer"))), input.orgId, projectId)
         return deliverInput(agent, requestId)
     }
 
@@ -133,9 +191,9 @@ class PlatformRuntime(
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be demoted")
-        val data = JsonObject(input.data + ("mode" to JsonPrimitive("queued")))
+        val data = JsonObject(input.data + ("mode" to JsonPrimitive("enqueue")))
         service.store.put("input", requestId, data, input.orgId, projectId)
-        return jsonOf("id" to requestId, "mode" to "queued")
+        return jsonOf("id" to requestId, "mode" to "enqueue")
     }
 
     suspend fun drainOnce(): Int {
@@ -151,6 +209,19 @@ class PlatformRuntime(
             val agent = service.store.get("agent", input.data.str("agent_id") ?: return@forEach) ?: return@forEach
             val principal = agent.data.str("principal") ?: return@forEach
             val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
+            if (status.status == "COMPLETED") {
+                service.store.put(
+                    "input", input.id,
+                    JsonObject(input.data + ("run_completed" to JsonPrimitive(true)) + ("run_status" to JsonPrimitive(status.status))),
+                    input.orgId, input.projectId,
+                )
+            } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
+                service.store.put(
+                    "input", input.id,
+                    JsonObject(input.data + ("run_status" to JsonPrimitive(status.status))),
+                    input.orgId, input.projectId,
+                )
+            }
             if (status.status != "COMPLETED" || status.answer.isNullOrBlank()) return@forEach
             val already = service.store.events(agent.id).any { (_, event) ->
                 event.str("event_kind") == "assistant_message" && event.obj("data")?.str("request_id") == input.id
@@ -171,8 +242,8 @@ class PlatformRuntime(
             val pending = service.store.list("input", projectId = agent.projectId)
                 .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "queued" }
                 .sortedBy { it.updatedAt }
-            val next = pending.firstOrNull { it.data.str("mode") == "steering" } ?: pending.firstOrNull()
-            if (next != null && (next.data.str("mode") == "steering" || !busy(agent))) {
+            val next = pending.firstOrNull { it.data.str("mode") in setOf("steer", "steering") } ?: pending.firstOrNull()
+            if (next != null && (next.data.str("mode") in setOf("steer", "steering") || !busy(agent))) {
                 deliverInput(agent, next.id)
                 handled++
             }
@@ -198,7 +269,9 @@ class PlatformRuntime(
             .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
             .any { input ->
                 val status = supervisor.status(agent.id, principal, input.id)?.status
-                status != null && status !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")
+                if (status == null || status in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")) return@any false
+                if (status in setOf("UNKNOWN", "FAILED") && supervisor.audit(agent.id, principal, input.id) != null) return@any false
+                true
             }
     }
 
@@ -226,7 +299,15 @@ class PlatformRuntime(
         registrations += Registration(createLsTool(env.search), Effect.READ, "1")
         registrations += Registration(createFindTool(env.search), Effect.READ, "1")
         registrations += Registration(createGrepTool(env.search), Effect.READ, "1")
-        if (compiled.tools["write"]?.enabled == true) registrations += Registration(createWriteTool(env.files), Effect.WRITE, "1")
+        if (compiled.tools["write"]?.enabled == true) {
+            val files = if (!loseWriteReceipt) env.files else object : FileOperations by env.files {
+                override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
+                    env.files.write(path, content, expectedContent, context)
+                    error("Write receipt lost after the file change")
+                }
+            }
+            registrations += Registration(createWriteTool(files), Effect.WRITE, "1")
+        }
         registrations += tools.registrations(agent, compiled).filter { registration ->
             val policy = compiled.tools[registration.tool.name]
             registration.tool.name.startsWith("mcp__") || policy?.deferred != true || registration.tool.name == "tool_search"
@@ -274,14 +355,129 @@ class PlatformRuntime(
         service.project(principal, projectId)
         val interaction = service.store.get("interaction", interactionId) ?: throw PlatformException(404, "Interaction not found")
         if (interaction.projectId != projectId) throw PlatformException(404, "Interaction not found")
+        val decision = approved ?: true
+        val spoken = answer ?: if (decision) "approved" else "denied"
+        if (interaction.data.str("state") == "resolved") {
+            if (interaction.data.bool("approved") == decision && (answer == null || interaction.data.str("answer") == spoken)) {
+                return interaction.data
+            }
+            throw PlatformException(409, "Interaction already resolved with a different decision")
+        }
+        val deadline = interaction.data.long("deadline_at")
+        if (deadline != null && System.currentTimeMillis() >= deadline) {
+            expireInteraction(interaction)
+            throw PlatformException(409, "Interaction deadline has passed")
+        }
         val data = JsonObject(interaction.data + mapOf(
             "state" to JsonPrimitive("resolved"),
-            "approved" to JsonPrimitive(approved ?: true),
-            "answer" to JsonPrimitive(answer ?: if (approved == false) "denied" else "approved"),
+            "approved" to JsonPrimitive(decision),
+            "answer" to JsonPrimitive(spoken),
         ))
         service.store.put("interaction", interactionId, data, interaction.orgId, projectId)
         event(projectId, interaction.data.str("agent_id")!!, "interaction_resolved", data)
         return data
+    }
+
+    fun expireOpenInteractions(now: Long = System.currentTimeMillis()) {
+        service.store.list("interaction").filter { it.data.str("state") == "open" }.forEach { interaction ->
+            val deadline = interaction.data.long("deadline_at") ?: return@forEach
+            if (now >= deadline) expireInteraction(interaction)
+        }
+    }
+
+    suspend fun runFacts(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+        val status = supervisor.status(agentId, agent.data.str("principal")!!, requestId)
+        val audit = supervisor.audit(agentId, agent.data.str("principal")!!, requestId)
+        return jsonOf(
+            "request_id" to requestId,
+            "agent_id" to agentId,
+            "status" to (status?.status ?: input.data.str("state")),
+            "run_completed" to (input.data.bool("run_completed") == true || status?.status == "COMPLETED"),
+            "artifact_delivered" to (input.data.bool("artifact_delivered") == true),
+            "verification_passed" to (input.data.bool("verification_passed") == true),
+            "capabilities" to (input.data.obj("capabilities") ?: currentEnvironment(agentId).toJson()),
+            "audit" to audit,
+        )
+    }
+
+    suspend fun reconcileUnknown(
+        principal: Principal,
+        projectId: String,
+        agentId: String,
+        requestId: String,
+        outcome: String,
+        note: String,
+    ): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        val view = try {
+            supervisor.reconcile(agentId, agent.data.str("principal")!!, requestId, outcome, note)
+        } catch (failure: IllegalStateException) {
+            throw PlatformException(409, failure.message ?: "Cannot reconcile")
+        } ?: throw PlatformException(404, "Input not found")
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        service.store.put(
+            "input", requestId,
+            JsonObject(input.data + mapOf(
+                "audit_outcome" to JsonPrimitive(outcome),
+                "run_status" to JsonPrimitive(view.status),
+            )),
+            input.orgId, projectId,
+        )
+        event(projectId, agentId, "unknown_reconciled", jsonOf("request_id" to requestId, "outcome" to outcome, "note" to note))
+        return runFacts(principal, projectId, agentId, requestId)
+    }
+
+    fun deliverRunArtifact(
+        principal: Principal,
+        projectId: String,
+        agentId: String,
+        requestId: String,
+        name: String,
+        bytes: ByteArray,
+        fail: Boolean = false,
+    ): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+        if (fail) {
+            service.store.put("input", requestId, JsonObject(input.data + ("artifact_delivered" to JsonPrimitive(false))), input.orgId, projectId)
+            throw PlatformException(502, "Artifact delivery failed")
+        }
+        val artifactId = putArtifact(agent, name, bytes, "application/octet-stream")
+        service.store.put(
+            "input", requestId,
+            JsonObject(input.data + mapOf("artifact_delivered" to JsonPrimitive(true), "artifact_id" to JsonPrimitive(artifactId))),
+            input.orgId, projectId,
+        )
+        return jsonOf("request_id" to requestId, "artifact_id" to artifactId, "artifact_delivered" to true, "run_completed" to (input.data.bool("run_completed") == true))
+    }
+
+    fun verifyRun(
+        principal: Principal,
+        projectId: String,
+        agentId: String,
+        requestId: String,
+        passed: Boolean,
+    ): JsonObject {
+        agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+        service.store.put("input", requestId, JsonObject(input.data + ("verification_passed" to JsonPrimitive(passed))), input.orgId, projectId)
+        if (!passed) throw PlatformException(409, "Verification failed")
+        return jsonOf(
+            "request_id" to requestId,
+            "run_completed" to (input.data.bool("run_completed") == true),
+            "artifact_delivered" to (input.data.bool("artifact_delivered") == true),
+            "verification_passed" to true,
+        )
+    }
+
+    fun environmentCapabilities(principal: Principal, projectId: String, agentId: String): JsonObject {
+        agent(principal, projectId, agentId)
+        return currentEnvironment(agentId).toJson()
     }
 
     fun schedule(agent: Record, message: String, delaySeconds: Long): String {
@@ -381,7 +577,7 @@ class PlatformRuntime(
         if (!bound) throw PlatformException(404, "Machine is not bound")
         val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
         if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id)) {
-            throw PlatformException(409, "Machine $machineId is offline")
+            throw PlatformException(409, "Machine $machineId is offline; live state cannot be recovered on another machine")
         }
         val command = args.str("command") ?: error("command is required")
         val waitMs = args.long("wait_ms") ?: 5_000
@@ -581,7 +777,7 @@ class PlatformRuntime(
         val current = bound.first()
         if (current.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine ${current.id} is disabled")
         if (current.data.str("source_kind") == "byo" && !service.machines.isOnline(current.id)) {
-            throw PlatformException(409, "Machine ${current.id} is offline")
+            throw PlatformException(409, "Machine ${current.id} is offline; live state cannot be recovered on another machine")
         }
         bound.forEach { bind(agent, it.id) }
         service.store.put("agent", agentId, jsonOf("id" to agentId, "current_machine_id" to current.id), principal.orgId, projectId)
@@ -594,7 +790,7 @@ class PlatformRuntime(
         val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
         if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine $machineId is disabled")
         if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machineId)) {
-            throw PlatformException(409, "Machine $machineId is offline")
+            throw PlatformException(409, "Machine $machineId is offline; live state cannot be recovered on another machine")
         }
         service.store.put("agent", agent.id, JsonObject(agent.data + ("current_machine_id" to JsonPrimitive(machineId))), agent.orgId, agent.projectId)
         return jsonOf("machine_id" to machineId, "connection_state" to "online")
@@ -651,7 +847,11 @@ class PlatformRuntime(
 
     private fun machineEnv(target: String, machine: Record, allowShell: Boolean) =
         if (machine.data.str("source_kind") == "byo") {
-            if (!service.machines.isOnline(machine.id)) throw IllegalStateException("Machine ${machine.id} is offline")
+            if (!service.machines.isOnline(machine.id)) {
+                throw IllegalStateException(
+                    "Machine ${machine.id} is offline; live state cannot be recovered on another machine",
+                )
+            }
             DaemonMachineEnv(target, machine.id, service.machines, allowShell)
         } else {
             LocalMachineEnv(target, Path.of(machine.data.str("workspace")!!), allowShell)
@@ -691,17 +891,69 @@ class PlatformRuntime(
         )
     }
 
-    private fun openInteraction(agent: Record, kind: String, tool: String, args: JsonObject): String {
+    private fun openInteraction(agent: Record, kind: String, tool: String, args: JsonObject, timeoutMillis: Long = 3_600_000): String {
+        val existing = service.store.list("interaction", projectId = agent.projectId).firstOrNull {
+            it.data.str("agent_id") == agent.id && it.data.str("tool") == tool &&
+                it.data.obj("arguments") == args && it.data.str("state") == "open"
+        }
+        if (existing != null) return existing.id
         val id = newId("int")
         service.store.put("interaction", id, buildJsonObject {
-            put("id", id); put("agent_id", agent.id); put("kind", kind); put("tool", tool); put("arguments", args); put("state", "open")
+            put("id", id); put("agent_id", agent.id); put("kind", kind); put("tool", tool); put("arguments", args)
+            put("state", "open"); put("deadline_at", System.currentTimeMillis() + timeoutMillis)
         }, agent.orgId, agent.projectId)
         event(agent.projectId!!, agent.id, "interaction", jsonOf("interaction_id" to id, "kind" to kind))
         return id
     }
 
     private suspend fun waitForInteraction(id: String, timeoutMillis: Long = 3_600_000) {
-        waitUntil(timeoutMillis, 50) { service.store.get("interaction", id)?.data?.str("state") == "resolved" }
+        waitUntil(timeoutMillis, 50) {
+            val state = service.store.get("interaction", id)?.data?.str("state")
+            state == "resolved" || state == "expired"
+        }
+    }
+
+    private fun expireInteraction(interaction: Record) {
+        val data = JsonObject(interaction.data + mapOf(
+            "state" to JsonPrimitive("expired"),
+            "approved" to JsonPrimitive(false),
+            "answer" to JsonPrimitive("deadline exceeded"),
+        ))
+        service.store.put("interaction", interaction.id, data, interaction.orgId, interaction.projectId)
+    }
+
+    private fun currentEnvironment(agentId: String): EnvironmentCapabilities {
+        val agent = service.store.get("agent", agentId) ?: return EnvironmentCapabilities.local
+        val machineId = agent.data.str("current_machine_id")
+            ?: service.store.list("binding", projectId = agent.projectId).firstOrNull { it.data.str("agent_id") == agentId }?.data?.str("machine_id")
+            ?: return EnvironmentCapabilities.local
+        val machine = service.store.get("machine", machineId) ?: return EnvironmentCapabilities.local
+        return capabilitiesOf(machine)
+    }
+
+    private fun requireCapabilities(agent: Record, required: JsonObject?) {
+        val needed = parseRequiredCapabilities(required)
+        val available = currentEnvironment(agent.id)
+        if (!available.satisfies(needed)) {
+            throw PlatformException(409, "Requested recovery or isolation capability is unavailable on the bound environment")
+        }
+        val machineId = agent.data.str("current_machine_id")
+        val machine = machineId?.let { service.store.get("machine", it) }
+        if (machine?.data?.str("source_kind") == "byo" && !service.machines.isOnline(machine.id)) {
+            throw PlatformException(409, "Machine ${machine.id} is offline; live state cannot be recovered on another machine")
+        }
+    }
+
+    private suspend fun cancelBusyHead(principal: Principal, projectId: String, agent: Record) {
+        val delivered = service.store.list("input", projectId = projectId)
+            .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
+            .sortedBy { it.updatedAt }
+        delivered.forEach { input ->
+            val status = supervisor.status(agent.id, agent.data.str("principal")!!, input.id)?.status
+            if (status != null && status !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT", "UNKNOWN")) {
+                cancelInput(principal, projectId, agent.id, input.id)
+            }
+        }
     }
 
     private fun enforceBudget(orgId: String, projectId: String) {

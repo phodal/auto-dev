@@ -7,6 +7,7 @@ import cc.unitmesh.autodev.coding.tools.GrepQuery
 import cc.unitmesh.autodev.coding.tools.OperationContext
 import cc.unitmesh.autodev.coding.tools.ProcessOperations
 import cc.unitmesh.autodev.coding.tools.SearchOperations
+import cc.unitmesh.autodev.host.EnvironmentCapabilities
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionEnv
 import cc.unitmesh.autodev.host.jvm.JvmFileOperations
@@ -25,6 +26,7 @@ class LocalMachineEnv(override val target: String, root: Path, allowShell: Boole
     override val files: FileOperations = JvmFileOperations(root)
     override val search: SearchOperations = JvmSearchOperations(root)
     override val process: ProcessOperations? = if (allowShell) JvmProcessOperations(root) else null
+    override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.local
 }
 
 class DaemonMachineEnv(
@@ -59,6 +61,7 @@ class DaemonMachineEnv(
                 GrepLine(line.str("path").orEmpty(), line.int("lineNumber") ?: line.int("line") ?: 0, line.str("text").orEmpty(), line.bool("isMatch") != false)
             }
     }
+    override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
     override val process = if (!allowShell) null else ProcessOperations { command, timeout, _, emit ->
         val result = call("process.run", buildJsonObject { put("command", command); timeout?.let { put("timeout", it) } }, 300_000)
         emit(result.str("output").orEmpty())

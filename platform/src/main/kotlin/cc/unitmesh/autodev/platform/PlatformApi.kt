@@ -127,7 +127,11 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         get("/api/v1/orgs/{org}/machines") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(JsonArray(service.store.list("machine", principal.orgId).map { machine ->
-                JsonObject(machine.data.filterKeys { it != "token_hash" } + ("connection_state" to JsonPrimitive(if (service.machines.isOnline(machine.id) || machine.data.str("source_kind") == "local") "online" else "offline")))
+                JsonObject(machine.data.filterKeys { it != "token_hash" } + mapOf(
+                    "connection_state" to JsonPrimitive(if (service.machines.isOnline(machine.id) || machine.data.str("source_kind") == "local") "online" else "offline"),
+                    "capabilities" to capabilitiesOf(machine).toJson(),
+                    "heartbeat_role" to JsonPrimitive("health_evidence"),
+                ))
             }))
         }
         post("/api/v1/orgs/{org}/machine-pools") {
@@ -196,7 +200,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text") ?: "", body.str("delivery_mode") ?: "queued", body.obj("actor"), body.arr("attachments").map { it.jsonObject }, body.long("deliver_at")))
+            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text") ?: "", body.str("delivery_mode") ?: "queued", body.obj("actor"), body.arr("attachments").map { it.jsonObject }, body.long("deliver_at"), body.obj("required_capabilities")))
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -221,7 +225,31 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text")!!, "steering", body.obj("actor")))
+            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text")!!, "steer", body.obj("actor")))
+        }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/capabilities") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(runtime.environmentCapabilities(principal, call.parameters["project"]!!, call.parameters["agent"]!!))
+        }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(runtime.runFacts(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/reconcile") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(runtime.reconcileUnknown(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.str("outcome") ?: "failed", body.str("note").orEmpty()))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/artifacts") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            val bytes = java.util.Base64.getDecoder().decode(body.str("content_base64") ?: "")
+            call.respond(runtime.deliverRunArtifact(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.str("name") ?: "artifact", bytes, body.bool("fail") == true))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/verify") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(runtime.verifyRun(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.bool("passed") == true))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -469,6 +497,8 @@ private fun openApi() = """
 "/api/v1/login":{"post":{"summary":"Login"}},
 "/api/v1/orgs/{org}/projects/{project}/agents":{"post":{"summary":"Launch an agent"}},
 "/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs":{"post":{"summary":"Send input"}},
+"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}":{"get":{"summary":"Read run completion, artifact delivery and verification facts"}},
+"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/reconcile":{"post":{"summary":"Audit an UNKNOWN or FAILED head and unblock the queue"}},
 "/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config":{"post":{"summary":"Change a running agent config"}},
 "/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve":{"post":{"summary":"Resolve an interaction"}},
 "/api/v1/orgs/{org}/machines":{"post":{"summary":"Register a BYO machine"}},

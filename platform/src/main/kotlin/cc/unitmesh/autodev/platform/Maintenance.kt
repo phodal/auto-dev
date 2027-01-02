@@ -19,6 +19,7 @@ class Maintenance(
 
     suspend fun runOnce(now: Long = System.currentTimeMillis()) {
         enqueueWebhooks()
+        runtime.expireOpenInteractions(now)
         runtime.deliverReadyInputs(now)
         runtime.publishCompletedAnswers()
         service.store.list("machine").forEach { machine ->

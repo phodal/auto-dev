@@ -15,7 +15,10 @@ data class MachineJob(
     val result: CompletableDeferred<JsonObject> = CompletableDeferred(),
 )
 
-/** In-memory job queue for outbound daemons. Offline machines fail instead of switching targets. */
+/**
+ * In-memory job queue for outbound daemons. Offline machines fail instead of switching targets.
+ * Heartbeats are health evidence only. They never grant session scheduling or lease ownership.
+ */
 class MachineHub {
     private val online = ConcurrentHashMap<String, Long>()
     private val pending = ConcurrentHashMap<String, ArrayDeque<MachineJob>>()
