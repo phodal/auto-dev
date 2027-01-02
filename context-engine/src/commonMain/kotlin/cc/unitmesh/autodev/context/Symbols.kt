@@ -33,7 +33,7 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
     while (index < lines.size) {
         val raw = lines[index]
         if (raw.length > 2_000) {
-            depth += braceDelta(raw)
+            depth += braceDelta(raw, rust = true)
             index++
             continue
         }
@@ -46,19 +46,19 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
         }
         TYPE.find(stripped)?.let { match ->
             val name = match.groupValues[1]
-            val end = if (stripped.contains('{')) blockEnd(lines, index) else lineNo
+            val end = if (stripped.contains('{')) blockEnd(lines, index, rust = true) else lineNo
             out += span(path, lines, qualify(scopes, name), lineNo, end, "type")
             if (stripped.contains('{')) scopes += Scope(name, depth + 1, "type")
         }
         ENUM.find(stripped)?.let { match ->
             val name = match.groupValues[1]
-            val end = blockEnd(lines, index)
+            val end = blockEnd(lines, index, rust = true)
             out += span(path, lines, qualify(scopes, name), lineNo, end, "enum")
             scopes += Scope(name, depth + 1, "enum")
         }
         FN.find(stripped)?.let { match ->
             val name = match.groupValues[1]
-            val end = if (stripped.contains('{') || lines.getOrNull(index + 1)?.trim() == "{") blockEnd(lines, index) else statementEnd(lines, index)
+            val end = functionEnd(lines, index)
             out += span(path, lines, qualify(scopes, name), lineNo, end)
             if (end > lineNo) scopes += Scope(name, depth + 1, "fn")
         }
@@ -70,7 +70,7 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, statementEnd(lines, index), "alias")
         }
         MACRO.find(stripped)?.let { match ->
-            out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, blockEnd(lines, index), "macro")
+            out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, blockEnd(lines, index, rust = true), "macro")
         }
         val owner = scopes.lastOrNull()
         if (owner != null && depth == owner.depth && !stripped.startsWith("//") && !stripped.startsWith("#")) {
@@ -83,7 +83,7 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                 VARIANT.find(stripped)?.let { match ->
                     val name = match.groupValues[1]
                     val end = when {
-                        stripped.contains('{') -> blockEnd(lines, index)
+                        stripped.contains('{') -> blockEnd(lines, index, rust = true)
                         stripped.contains('(') && !stripped.contains(')') -> statementEnd(lines, index)
                         else -> lineNo
                     }
@@ -92,7 +92,7 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                 }
             }
         }
-        depth += braceDelta(raw)
+        depth += braceDelta(raw, rust = true)
         while (scopes.isNotEmpty() && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
         index++
     }
@@ -105,7 +105,7 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
     var depth = 0
     lines.forEachIndexed { index, raw ->
         if (raw.length > 2_000) {
-            depth += braceDelta(raw)
+            depth += braceDelta(raw, rust = false)
             return@forEachIndexed
         }
         val stripped = raw.trim()
@@ -120,10 +120,11 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
         }
         if (name.isNotEmpty() && name !in JS_SKIP) {
             val end = if (stripped.contains('{')) blockEnd(lines, index) else index + 1
-            out += span(path, lines, qualify(scopes, name), index + 1, end)
+            val qualified = if (handler != null) name else qualify(scopes, name)
+            out += span(path, lines, qualified, index + 1, end)
             if (end > index + 1) scopes += Scope(name, depth + 1, "fn")
         }
-        depth += braceDelta(raw)
+        depth += braceDelta(raw, rust = false)
         while (scopes.isNotEmpty() && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
     }
     return out
@@ -213,7 +214,7 @@ private fun genericSymbols(path: String, lines: List<String>): List<SymbolSpan> 
     }
 }
 
-private fun braceDelta(line: String): Int {
+private fun braceDelta(line: String, rust: Boolean): Int {
     var delta = 0
     var quote: Char? = null
     var index = 0
@@ -224,6 +225,8 @@ private fun braceDelta(line: String): Int {
             else if (c == quote) quote = null
         } else if (c == '/' && line.getOrNull(index + 1) == '/') {
             break
+        } else if (rust && c == '\'' && line.getOrNull(index + 1)?.let { it.isLetter() || it == '_' } == true) {
+            // Rust lifetime, not a character literal.
         } else when (c) {
             '"', '\'' -> quote = c
             '{' -> delta++
@@ -234,11 +237,22 @@ private fun braceDelta(line: String): Int {
     return delta
 }
 
-private fun blockEnd(lines: List<String>, start: Int): Int {
+private fun functionEnd(lines: List<String>, start: Int): Int {
+    var parens = 0
+    for (index in start until lines.size) {
+        val line = lines[index]
+        parens += line.count { it == '(' } - line.count { it == ')' }
+        if (parens <= 0 && line.contains('{')) return blockEnd(lines, index, rust = true)
+        if (parens <= 0 && line.trimEnd().endsWith(';')) return index + 1
+    }
+    return start + 1
+}
+
+private fun blockEnd(lines: List<String>, start: Int, rust: Boolean = false): Int {
     var depth = 0
     var seen = false
     for (index in start until lines.size) {
-        val delta = braceDelta(lines[index])
+        val delta = braceDelta(lines[index], rust)
         if (lines[index].contains('{')) seen = true
         depth += delta
         if (seen && depth <= 0) return index + 1

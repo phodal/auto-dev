@@ -66,7 +66,7 @@ internal fun buildIndex(workspace: ContextWorkspace): CodeIndex {
         if (source.text.any { it == '\u0000' }) continue
         val lines = source.text.split('\n')
         val extracted = extractSymbols(path, lines)
-        val found = extracted.ifEmpty { fallbackSpans(path, lines) }
+        val found = if (classify(path) == FileKind.DOCUMENT) fallbackSpans(path, lines) else extracted.ifEmpty { fallbackSpans(path, lines) }
         val indexed = IndexedFile(
             path = path,
             text = source.text,
