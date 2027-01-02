@@ -89,7 +89,7 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 `run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。
 
-Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。
+Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。`int__<name>__post_message` 在供应商出站投递接通前返回明确的能力错误，不会把本地事件记成已发送。
 
 ## Managed Agent 控制面
 

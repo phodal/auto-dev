@@ -737,9 +737,8 @@ class PlatformRuntime(
     }
 
     fun postIntegration(integration: Record, text: String): String {
-        val kind = integration.data.str("kind")
-        event(integration.projectId!!, integration.data.str("agent_id") ?: integration.id, "integration_post", jsonOf("kind" to kind, "text" to text))
-        return "posted to $kind"
+        val kind = integration.data.str("kind") ?: "custom"
+        throw PlatformException(501, "Integration outbound delivery is unavailable for $kind")
     }
 
     fun event(projectId: String, agentId: String, kind: String, payload: JsonObject) {

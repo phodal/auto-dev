@@ -4,8 +4,11 @@ import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.ModelRequest
+import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.ToolCall
 import cc.unitmesh.autodev.ai.Transcript
+import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -132,6 +135,33 @@ class PlatformReviewFixTest {
         )
         assertEquals("toolUse", decoded.stopReason?.wire)
         assertEquals("call-2", decoded.calls.single().id)
+    }
+
+    @Test fun integrationPostDoesNotClaimDelivery() {
+        val dir = Files.createTempDirectory("autodev-review-integration-post")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val created = service.createIntegration(
+            owner,
+            boot.str("project_id")!!,
+            "slackbot",
+            "slack_thread",
+            jsonOf("signing_secret" to "slack-secret"),
+        )
+        val integration = store.get("integration", created.str("id")!!)!!
+        val failure = assertFailsWith<PlatformException> { runtime.postIntegration(integration, "hello") }
+        assertEquals(501, failure.status)
+        assertTrue(failure.message!!.contains("unavailable"))
+        assertTrue(store.events(integration.id).none { it.second.str("event_kind") == "integration_post" })
+        runtime.close()
+        sessions.close()
+        store.close()
     }
 }
 
