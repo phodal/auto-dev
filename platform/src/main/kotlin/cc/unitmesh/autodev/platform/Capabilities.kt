@@ -36,7 +36,11 @@ internal fun parseRequiredCapabilities(source: JsonObject?): EnvironmentCapabili
     return EnvironmentCapabilities(
         historyRecovery = source.bool("history_recovery") == true,
         logicalRecovery = source.bool("logical_recovery") == true,
-        liveRecovery = source.str("live_recovery") ?: "none",
+        liveRecovery = source.str("live_recovery")?.also { mode ->
+            if (mode !in setOf("native_session", "semantic_continuation", "none")) {
+                throw PlatformException(400, "Unsupported live_recovery $mode")
+            }
+        } ?: "none",
         sideEffectSafeRecovery = source.bool("side_effect_safe_recovery") == true,
         credentialEgress = source.bool("credential_egress") == true,
         networkIsolation = source.bool("network_isolation") == true,

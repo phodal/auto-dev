@@ -253,7 +253,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/verify") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(runtime.verifyRun(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.bool("passed") == true))
+            call.respond(runtime.verifyRun(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
