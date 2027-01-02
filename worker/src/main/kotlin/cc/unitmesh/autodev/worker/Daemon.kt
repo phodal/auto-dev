@@ -143,12 +143,13 @@ internal suspend fun executeDaemonJob(
     running: MutableMap<String, AbortSignal> = mutableMapOf(),
 ): JsonObject {
     val callId = payload.str("callId") ?: "daemon"
+    val invocationId = payload.str("invocationId") ?: callId
     val context = OperationContext(callId, AbortSignal())
     if (kind == "process.cancel") {
-        running[callId]?.abort()
+        running[invocationId]?.abort()
         return buildJsonObject { put("ok", true) }
     }
-    if (kind == "process.run") running[callId] = context.signal
+    if (kind == "process.run") running[invocationId] = context.signal
     return when (kind) {
         "files.read" -> buildJsonObject { put("ok", true); put("content", files.read(payload.str("path")!!, context)) }
         "files.readBytes" -> buildJsonObject { put("ok", true); put("content", Base64.getEncoder().encodeToString(files.readBytes(payload.str("path")!!, context))) }
@@ -206,7 +207,7 @@ internal suspend fun executeDaemonJob(
                     throw failure
                 }
             } finally {
-                running.remove(callId)
+                running.remove(invocationId)
             }
         }
         else -> buildJsonObject { put("ok", false); put("error", "Unknown job $kind") }

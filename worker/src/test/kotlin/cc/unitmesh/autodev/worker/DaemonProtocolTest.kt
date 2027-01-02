@@ -121,6 +121,46 @@ class DaemonProtocolTest {
         assertTrue(!running.containsKey("c1"))
     }
 
+    @Test fun overlappingProcessJobsWithTheSameCallIdCancelIndependently() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-cancel-unique")
+        val files = JvmFileOperations(workspace)
+        val search = JvmSearchOperations(workspace)
+        val process = JvmProcessOperations(workspace)
+        val running = ConcurrentHashMap<String, cc.unitmesh.autodev.ai.AbortSignal>()
+        val first = async {
+            executeDaemonJob(
+                "process.run",
+                buildJsonObject { put("command", "sleep 20"); put("callId", "shared"); put("invocationId", "inv-1") },
+                files, search, process, running,
+            )
+        }
+        val second = async {
+            executeDaemonJob(
+                "process.run",
+                buildJsonObject { put("command", "sleep 20"); put("callId", "shared"); put("invocationId", "inv-2") },
+                files, search, process, running,
+            )
+        }
+        withTimeout(3_000) { while (!running.containsKey("inv-1") || !running.containsKey("inv-2")) delay(20) }
+        executeDaemonJob(
+            "process.cancel",
+            buildJsonObject { put("callId", "shared"); put("invocationId", "inv-1") },
+            files, search, process, running,
+        )
+        val firstResult = withTimeout(5_000) { first.await() }
+        assertEquals("false", firstResult["ok"]!!.jsonPrimitive.content)
+        assertTrue(second.isActive)
+        assertTrue(running.containsKey("inv-2"))
+        executeDaemonJob(
+            "process.cancel",
+            buildJsonObject { put("callId", "shared"); put("invocationId", "inv-2") },
+            files, search, process, running,
+        )
+        val secondResult = withTimeout(5_000) { second.await() }
+        assertEquals("false", secondResult["ok"]!!.jsonPrimitive.content)
+        assertTrue(running.isEmpty())
+    }
+
     @Test fun daemonPollsCancelWhileProcessIsRunning() = runBlocking {
         val workspace = Files.createTempDirectory("autodev-daemon-cancel-poll")
         val token = "mdt_cancel_fixture"

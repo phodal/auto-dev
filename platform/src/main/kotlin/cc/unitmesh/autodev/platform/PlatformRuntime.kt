@@ -161,7 +161,13 @@ class PlatformRuntime(
         return jsonOf("request_id" to requestId, "status" to state.uppercase(), "agent_id" to agentId, "mode" to modeName)
     }
 
-    suspend fun cancelInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+    suspend fun cancelInput(
+        principal: Principal,
+        projectId: String,
+        agentId: String,
+        requestId: String,
+        cascade: Boolean = true,
+    ): JsonObject {
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -182,7 +188,7 @@ class PlatformRuntime(
             "cancel_requested" to JsonPrimitive(true),
         ))
         service.store.put("input", requestId, data, input.orgId, projectId)
-        if (executing) cancelActiveSubagentInputs(currentAgent)
+        if (cascade && executing) cancelActiveSubagentInputs(currentAgent)
         return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status, "cancel_requested" to true)
     }
 
@@ -1115,7 +1121,7 @@ class PlatformRuntime(
         delivered.forEach { input ->
             val status = supervisor.status(agent.id, agent.data.str("principal")!!, input.id)?.status
             if (status != null && status !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT", "UNKNOWN")) {
-                cancelInput(principal, projectId, agent.id, input.id)
+                cancelInput(principal, projectId, agent.id, input.id, cascade = false)
             }
         }
         cancelActiveSubagentInputs(agent)
@@ -1123,6 +1129,12 @@ class PlatformRuntime(
 
     private fun rejectStopped(agent: Record) {
         if (agent.data.str("state") == "stopped") throw PlatformException(409, "Agent is stopped")
+    }
+
+    private suspend fun inputNeedsCancel(agent: Record, input: Record): Boolean {
+        val state = input.data.str("state")
+        if (state in setOf("queued", "scheduled")) return true
+        return inputIsActivelyExecuting(agent, input)
     }
 
     private suspend fun inputIsActivelyExecuting(agent: Record, input: Record): Boolean {
@@ -1142,10 +1154,10 @@ class PlatformRuntime(
             .filter { it.data.str("parent_agent_id") == parent.id && it.data.str("state") != "stopped" }
             .forEach { child ->
                 service.store.list("input", projectId = child.projectId)
-                    .filter { it.data.str("agent_id") == child.id && it.data.str("state") in setOf("queued", "scheduled", "delivered") }
+                    .filter { it.data.str("agent_id") == child.id && inputNeedsCancel(child, it) }
                     .forEach { input ->
                         try {
-                            cancelInput(principal, child.projectId!!, child.id, input.id)
+                            cancelInput(principal, child.projectId!!, child.id, input.id, cascade = false)
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {

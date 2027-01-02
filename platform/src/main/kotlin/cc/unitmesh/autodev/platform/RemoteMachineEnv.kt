@@ -72,36 +72,37 @@ class DaemonMachineEnv(
     }
     override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
     override val process = if (!allowShell) null else ProcessOperations { command, timeout, context, emit ->
-        val callId = context.callId
+        val invocationId = newId("prc")
         try {
             val result = call(
                 "process.run",
                 buildJsonObject {
                     put("command", command)
-                    put("callId", callId)
+                    put("callId", context.callId)
+                    put("invocationId", invocationId)
                     timeout?.let { put("timeout", it) }
                 },
                 300_000,
             )
             if (context.signal.aborted) {
-                cancelRemoteProcess(callId)
+                cancelRemoteProcess(invocationId)
             }
             emit(result.str("output").orEmpty())
             result.int("exitCode")
         } catch (cancelled: CancellationException) {
-            cancelRemoteProcess(callId)
+            cancelRemoteProcess(invocationId)
             throw cancelled
         }
     }
 
-    private suspend fun cancelRemoteProcess(callId: String) {
+    private suspend fun cancelRemoteProcess(invocationId: String) {
         withContext(NonCancellable) {
             try {
-                call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000)
+                call("process.cancel", buildJsonObject { put("invocationId", invocationId); put("callId", invocationId) }, 5_000)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                remoteLog.warning("Remote process cancel failed for $callId: ${failure.message}")
+                remoteLog.warning("Remote process cancel failed for $invocationId: ${failure.message}")
             }
         }
     }

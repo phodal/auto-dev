@@ -180,6 +180,9 @@ class PlatformP2FixTest {
                 }
             }
             assertEquals("process.run", runJob!!.kind)
+            val invocationId = runJob!!.payload.str("invocationId")
+            assertTrue(!invocationId.isNullOrBlank())
+            assertTrue(invocationId != "call-1")
             running.cancel()
             var cancelJob: MachineJob? = null
             withTimeout(3_000) {
@@ -189,6 +192,7 @@ class PlatformP2FixTest {
                 }
             }
             assertEquals("process.cancel", cancelJob!!.kind)
+            assertEquals(invocationId, cancelJob!!.payload.str("invocationId"))
             hub.complete(cancelJob!!.id, buildJsonObject { put("ok", true) })
             withTimeout(3_000) { running.join() }
             assertTrue(running.isCancelled)
@@ -268,6 +272,58 @@ class PlatformP2FixTest {
                     assertTrue(childAfter.str("state") in setOf("queued", "delivered"))
                     assertTrue(childAfter.str("cancel_requested") != "true")
                     assertEquals("idle", fixture.store.get("agent", child)!!.data.str("state") ?: "idle")
+                } finally {
+                    draining.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    @Test fun nestedSubagentCancelVisitsEachDescendantOnce() {
+        withRuntime("autodev-p2-nested-cancel", hang = true) { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            runBlocking {
+                val parent = fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "parent-work")
+                val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+                val draining = launch {
+                    while (true) {
+                        fixture.runtime.drainOnce()
+                        delay(20)
+                    }
+                }
+                try {
+                    withTimeout(3_000) {
+                        while (fixture.store.list("input", projectId = fixture.project).none {
+                                it.data.str("agent_id") == parent.str("id") && it.data.str("state") == "delivered"
+                            }
+                        ) delay(20)
+                    }
+                    val child = fixture.runtime.spawn(parentRecord, compiled, "fork", "child-work")
+                    val grandchild = fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "grand-work")
+                    fixture.store.put(
+                        "agent", grandchild.str("id")!!,
+                        JsonObject(grandchild + ("parent_agent_id" to JsonPrimitive(child))),
+                        fixture.owner.orgId, fixture.project,
+                    )
+                    withTimeout(3_000) {
+                        while (fixture.store.list("input", projectId = fixture.project).count {
+                                it.data.str("agent_id") in setOf(child, grandchild.str("id")) && it.data.str("state") == "delivered"
+                            } < 2
+                        ) delay(20)
+                    }
+                    val parentInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == parent.str("id") }
+                    withTimeout(3_000) {
+                        fixture.runtime.cancelInput(fixture.owner, fixture.project, parent.str("id")!!, parentInput.id)
+                    }
+                    val childInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == child }
+                    val grandInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == grandchild.str("id") }
+                    assertTrue(childInput.data.str("cancel_requested") == "true" || childInput.data.str("state") == "canceled")
+                    assertTrue(grandInput.data.str("cancel_requested") == "true" || grandInput.data.str("state") == "canceled")
                 } finally {
                     draining.cancelAndJoin()
                 }
