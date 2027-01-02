@@ -100,6 +100,29 @@ class ContextEngineTest {
     }
 
     @Test
+    fun searchReadsUndecoratedBlockCommentText() {
+        val engine = ContextEngine(
+            workspace = object : ContextWorkspace {
+                override fun files() = listOf(
+                    SourceFile(
+                        "repair.kt",
+                        """
+                        /**
+                        quorum_recovery
+                        */
+                        fun repair() {}
+                        fun unrelated() {}
+                        """.trimIndent(),
+                    ),
+                )
+                override fun head() = "abc123"
+            },
+        )
+        val hits = engine.search("quorum_recovery", 4).hits
+        assertEquals("repair", hits.first().symbol, hits.toString())
+    }
+
+    @Test
     fun searchFollowsSelfAndThisCalls() {
         val engine = ContextEngine(
             workspace = object : ContextWorkspace {

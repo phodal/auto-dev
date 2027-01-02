@@ -115,21 +115,31 @@ private fun rankingBody(index: CodeIndex, symbol: SymbolSpan, file: IndexedFile?
 }
 
 private fun attachedComments(lines: List<String>, start: Int): String {
-    val comments = mutableListOf<String>()
+    val comments = ArrayDeque<String>()
     var index = start - 2
+    var block = false
+    var retained = 0
     while (index >= 0) {
-        val trimmed = lines[index].trim()
-        if (trimmed.isEmpty()) break
-        if (trimmed.startsWith("///") || trimmed.startsWith("//") || trimmed.startsWith("/*") ||
-            trimmed.startsWith("*") || trimmed.startsWith("#") && !trimmed.startsWith("#[")
-        ) {
-            comments += lines[index]
-            index--
-            continue
+        val raw = lines[index]
+        val trimmed = raw.trim()
+        if (!block) {
+            if (trimmed.isEmpty()) break
+            val comment = trimmed.startsWith("//") ||
+                trimmed.startsWith("*") ||
+                trimmed.contains("/*") ||
+                trimmed.contains("*/") ||
+                trimmed.startsWith("#") && !trimmed.startsWith("#[")
+            if (!comment) break
         }
-        break
+        comments.addFirst(raw)
+        retained += raw.length + 1
+        if (trimmed.contains("*/") && !trimmed.contains("/*")) block = true
+        if (block && trimmed.contains("/*")) block = false
+        index--
+        // Ranking keeps only the last 320 characters of the attached comment.
+        if (retained >= 320) break
     }
-    return comments.asReversed().joinToString("\n")
+    return comments.joinToString("\n")
 }
 
 private fun callBody(index: CodeIndex, docs: List<SymbolSpan>, symbol: SymbolSpan): String {
@@ -159,12 +169,12 @@ private fun passageTexts(index: CodeIndex, symbol: SymbolSpan): List<String> {
 private fun packLines(lines: List<String>): List<String> {
     val pieces = mutableListOf<String>()
     for (line in lines) {
-        var rest = line
-        while (rest.length > 1100) {
-            pieces += rest.take(1100)
-            rest = rest.drop(1100)
+        var offset = 0
+        while (line.length - offset > 1100) {
+            pieces += line.substring(offset, offset + 1100)
+            offset += 1100
         }
-        pieces += rest
+        pieces += line.substring(offset)
     }
     if (pieces.isEmpty()) return listOf("")
     val chunks = mutableListOf<String>()
