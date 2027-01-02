@@ -18,48 +18,75 @@ internal fun rankSymbols(index: CodeIndex, query: String, extra: List<String> = 
             SymbolSpan(file.path.substringAfterLast('/'), file.path, 1, minOf(file.lines.size, 40), file.path)
         }
     }
-    val avgLen = docs.map { symbolLength(index, it) }.average().coerceAtLeast(1.0)
-    val df = mutableMapOf<String, Int>()
-    val tfs = docs.map { symbol ->
-        val tf = symbolTf(index, symbol)
-        tf.keys.forEach { df[it] = (df[it] ?: 0) + 1 }
-        tf
+    val definitions = bm25(docs, queryTerms) { symbol -> symbol.name + " " + symbol.signature + " " + symbol.path }
+    val passages = bm25(docs, queryTerms) { symbol ->
+        val file = index.byPath[symbol.path]
+        if (file == null) symbol.signature else excerpt(file.lines, symbol.start, symbol.end)
     }
-    val n = docs.size.coerceAtLeast(1)
+    val defRank = ranks(definitions)
+    val passRank = ranks(passages)
     val queryIds = identifiers(query)
-    val lowerFiles = index.files.associate { it.path to it.text.lowercase() }
-    return docs.mapIndexed { i, symbol ->
-        var score = 0.0
-        val tf = tfs[i]
-        val len = symbolLength(index, symbol).toDouble()
-        for (term in queryTerms) {
-            val freq = tf[term] ?: 0
-            if (freq == 0) continue
-            val idf = ln(1.0 + (n - (df[term] ?: 0) + 0.5) / ((df[term] ?: 0) + 0.5))
-            score += idf * (freq * (K1 + 1)) / (freq + K1 * (1 - B + B * len / avgLen))
-        }
+    val fileBest = mutableMapOf<String, Double>()
+    val scored = docs.mapIndexed { i, symbol ->
+        val lexical = 0.8 * rankVote(defRank[i]) + 0.2 * rankVote(passRank[i])
+        var score = lexical
         var reason = "lexical"
-        if (queryIds.any { it.equals(symbol.name, ignoreCase = true) }) {
-            score += 8.0
+        val named = queryIds.any { id ->
+            (id.contains('_') || id.contains("::") || id.any(Char::isUpperCase)) &&
+                (id.equals(symbol.bare, ignoreCase = true) || id.equals(symbol.name, ignoreCase = true))
+        }
+        if (named) {
+            score += 10.0
             reason = "symbol"
         }
-        val haystack = (lowerFiles[symbol.path].orEmpty() + " " + symbol.signature).lowercase()
-        if (queryTerms.any { term -> term.length >= 2 && haystack.contains(term) } && score == 0.0) {
-            score += 0.5
-        }
+        val file = index.byPath[symbol.path]
+        val haystack = ((file?.text ?: "") + " " + symbol.signature).lowercase()
         extraLiterals(queryTerms).forEach { literal ->
             if (haystack.contains(literal.lowercase())) {
                 score += 6.0
                 reason = "quantity"
             }
         }
-        val file = index.byPath[symbol.path]
-        if (file?.kind == FileKind.TEST && queryTerms.any { it.contains("test") || it == "测试" }) {
-            score += 1.5
-        }
+        if (file?.kind == FileKind.TEST && queryTerms.any { it.contains("test") || it == "测试" }) score += 1.5
+        if (score > 0.0) fileBest[symbol.path] = maxOf(fileBest[symbol.path] ?: 0.0, lexical)
         RankedSymbol(symbol, score, reason)
+    }
+    return scored.map { hit ->
+        val support = 0.08 * (fileBest[hit.symbol.path] ?: 0.0)
+        hit.copy(score = hit.score + if (hit.score > 0.0) support else 0.0)
     }.filter { it.score > 0.0 }
         .sortedWith(compareByDescending<RankedSymbol> { it.score }.thenBy { it.symbol.path }.thenBy { it.symbol.start })
+}
+
+private fun rankVote(rank: Int?): Double = if (rank == null) 0.0 else 10.0 / (9.0 + rank)
+
+private fun ranks(scores: List<Double>): Map<Int, Int> {
+    val order = scores.indices.filter { scores[it] > 0.0 }.sortedByDescending { scores[it] }
+    return order.mapIndexed { index, doc -> doc to index + 1 }.toMap()
+}
+
+private fun bm25(docs: List<SymbolSpan>, queryTerms: Set<String>, text: (SymbolSpan) -> String): List<Double> {
+    val tfs = docs.map { symbol ->
+        val counts = mutableMapOf<String, Int>()
+        for (term in terms(text(symbol), 20_000)) counts[term] = (counts[term] ?: 0) + 1
+        counts
+    }
+    val df = mutableMapOf<String, Int>()
+    tfs.forEach { tf -> tf.keys.forEach { df[it] = (df[it] ?: 0) + 1 } }
+    val lengths = tfs.map { tf -> tf.values.sum().coerceAtLeast(1) }
+    val avg = lengths.average().coerceAtLeast(1.0)
+    val n = docs.size.coerceAtLeast(1)
+    return docs.indices.map { i ->
+        var score = 0.0
+        val len = lengths[i].toDouble()
+        for (term in queryTerms) {
+            val freq = tfs[i][term] ?: 0
+            if (freq == 0) continue
+            val idf = ln(1.0 + (n - (df[term] ?: 0) + 0.5) / ((df[term] ?: 0) + 0.5))
+            score += idf * (freq * (K1 + 1)) / (freq + K1 * (1 - B + B * len / avg))
+        }
+        score
+    }
 }
 
 internal fun fuseFiles(ranked: List<RankedSymbol>, index: CodeIndex, query: String, limit: Int): List<String> {
@@ -82,14 +109,14 @@ internal fun fuseFiles(ranked: List<RankedSymbol>, index: CodeIndex, query: Stri
 }
 
 internal fun followCalls(index: CodeIndex, seeds: List<RankedSymbol>, limit: Int): List<RankedSymbol> {
-    val names = seeds.take(8).map { it.symbol.name }.toSet()
+    val names = seeds.take(8).map { it.symbol.bare }.toSet()
     if (names.isEmpty()) return emptyList()
     val extra = mutableListOf<RankedSymbol>()
     for (file in index.files) {
         file.lines.forEachIndexed { i, line ->
             val hit = names.firstOrNull { name -> containsIdentifier(line, name) } ?: return@forEachIndexed
             val owner = file.symbols.lastOrNull { it.start <= i + 1 } 
-            if (owner != null && owner.name == hit && owner.start == i + 1) return@forEachIndexed
+            if (owner != null && owner.bare == hit && owner.start == i + 1) return@forEachIndexed
             extra += RankedSymbol(
                 SymbolSpan(owner?.name ?: hit, file.path, (i + 1 - 1).coerceAtLeast(1), minOf(file.lines.size, i + 3), line.trim()),
                 score = 1.0,
