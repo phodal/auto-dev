@@ -78,6 +78,11 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                 FIELD.find(stripped)?.let { match ->
                     out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, lineNo, "field")
                 }
+                if (stripped.contains('{') && stripped.contains('}')) {
+                    INLINE_FIELD.findAll(stripped.substringAfter('{').substringBefore('}')).forEach { match ->
+                        out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, lineNo, "field")
+                    }
+                }
             }
             if (owner.kind == "enum") {
                 VARIANT.find(stripped)?.let { match ->
@@ -88,7 +93,16 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                         else -> lineNo
                     }
                     out += span(path, lines, qualify(scopes, name), lineNo, end, "variant")
-                    if (stripped.contains('{')) scopes += Scope(name, depth + 1, "variant")
+                    if (stripped.contains('{')) {
+                        val variantScope = scopes + Scope(name, depth + 1, "variant")
+                        if (stripped.contains('}')) {
+                            INLINE_FIELD.findAll(stripped.substringAfter('{').substringBefore('}')).forEach { field ->
+                                out += span(path, lines, qualify(variantScope, field.groupValues[1]), lineNo, lineNo, "field")
+                            }
+                        } else {
+                            scopes += Scope(name, depth + 1, "variant")
+                        }
+                    }
                 }
             }
         }
@@ -109,20 +123,25 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             return@forEachIndexed
         }
         val stripped = raw.trim()
+        val klass = JS_CLASS.find(stripped)
         val handler = JS_HANDLER.find(stripped)
         val declared = JS_FN.find(stripped)
         val assigned = JS_ASSIGN.find(stripped)
+        val method = if (scopes.lastOrNull()?.kind == "type") JS_METHOD.find(stripped) else null
         val name = when {
+            klass != null -> klass.groupValues[1]
             handler != null -> handler.groupValues[1]
             declared != null -> declared.groupValues[1].ifEmpty { declared.groupValues[2] }
             assigned != null -> assigned.groupValues[1]
+            method != null -> method.groupValues[1]
             else -> ""
         }
         if (name.isNotEmpty() && name !in JS_SKIP) {
-            val end = if (stripped.contains('{')) blockEnd(lines, index) else index + 1
+            val end = if (stripped.contains('{')) blockEnd(lines, index) else jsEnd(lines, index)
             val qualified = if (handler != null) name else qualify(scopes, name)
-            out += span(path, lines, qualified, index + 1, end)
-            if (end > index + 1) scopes += Scope(name, depth + 1, "fn")
+            val kind = if (klass != null) "type" else "function"
+            out += span(path, lines, qualified, index + 1, end, kind)
+            if (end > index + 1) scopes += Scope(name, depth + 1, if (klass != null) "type" else "fn")
         }
         depth += braceDelta(raw, rust = false)
         while (scopes.isNotEmpty() && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
@@ -175,10 +194,30 @@ private fun sqlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
     lines.forEachIndexed { index, raw ->
         SQL.find(raw.trim())?.let { match ->
             val name = match.groupValues[1]
-            out += span(path, lines, name, index + 1, statementEnd(lines, index), "type")
+            out += span(path, lines, name, index + 1, sqlEnd(lines, index), "type")
         }
     }
     return out
+}
+
+private fun sqlEnd(lines: List<String>, start: Int): Int {
+    for (index in start until lines.size) {
+        if (lines[index].contains(';')) return index + 1
+    }
+    return start + 1
+}
+
+private fun jsEnd(lines: List<String>, start: Int): Int {
+    var depth = 0
+    for (index in start until lines.size) {
+        val line = lines[index]
+        depth += line.count { it == '(' || it == '[' || it == '{' }
+        depth -= line.count { it == ')' || it == ']' || it == '}' }
+        val trimmed = line.trimEnd()
+        if (trimmed.endsWith('{') || "=> {" in line || ") {" in line) return blockEnd(lines, index)
+        if (depth <= 0 && trimmed.endsWith(';')) return index + 1
+    }
+    return start + 1
 }
 
 private fun yamlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
@@ -281,14 +320,17 @@ private val ALIAS = Regex("""^(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_]\w*)""")
 private val MACRO = Regex("""^macro_rules!\s+([A-Za-z_]\w*)""")
 private val FIELD = Regex("""^(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:""")
 private val VARIANT = Regex("""^([A-Z][A-Za-z0-9_]*)\b""")
+private val JS_CLASS = Regex("""^(?:export\s+)?class\s+([A-Za-z_]\w*)""")
+private val JS_METHOD = Regex("""^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_FN = Regex("""^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)|^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_HANDLER = Regex("""\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
-private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
+private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
+private val INLINE_FIELD = Regex("""([A-Za-z_]\w*)\s*:""")
 private val JS_SKIP = setOf("if", "for", "while", "switch", "catch", "function", "return", "with")
 private val PY_CLASS = Regex("""^class\s+([A-Za-z_]\w*)""")
 private val PY_FN = Regex("""^(?:async\s+)?def\s+([A-Za-z_]\w*)""")
 private val PY_CONST = Regex("""^([A-Z][A-Z0-9_]*)\s*=""")
-private val SQL = Regex("""^CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX)(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z_]\w*)""", RegexOption.IGNORE_CASE)
+private val SQL = Regex("""^CREATE\s+(?:VIRTUAL\s+TABLE|TABLE|VIEW|INDEX|UNIQUE\s+INDEX)(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z_]\w*)""", RegexOption.IGNORE_CASE)
 private val GENERIC = Regex(
     """(?:^|\s)(?:(?:public|private|protected|internal|pub|export|async|suspend|override|open|static|final)\s+){0,8}(?:(?:fun|function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)|(?:class|interface|object|struct|enum|trait|record)\s+([A-Za-z_][A-Za-z0-9_]*))""",
 )

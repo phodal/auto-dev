@@ -29,6 +29,21 @@ class ContextEngineTest {
     )
 
     @Test
+    fun javascriptClassAndMethodAreIndexed() {
+        val symbols = extractSymbols(
+            "pay.js",
+            listOf(
+                "class PaymentProcessor {",
+                "  process() {",
+                "    return 1;",
+                "  }",
+                "}",
+            ),
+        )
+        assertTrue(symbols.any { it.name == "PaymentProcessor" && it.kind == "type" }, symbols.toString())
+        assertTrue(symbols.any { it.name == "PaymentProcessor::process" }, symbols.toString())
+    }
+
     fun searchFindsDefinitionCallAndTest() {
         val hits = engine().search("retry_payment", 8).hits
         val paths = hits.map { it.path }.toSet()
