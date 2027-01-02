@@ -63,7 +63,7 @@ class PlatformRuntime(
     private val processes = ProcessHub()
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meteredUsage = ConcurrentHashMap<String, MutableList<JsonObject>>()
-    private val activeMeterRequests = ConcurrentHashMap<String, String>()
+    private val meterQueues = ConcurrentHashMap<String, ArrayDeque<String>>()
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -233,6 +233,7 @@ class PlatformRuntime(
         ))
         service.store.put("input", requestId, data, input.orgId, projectId)
         if (cascade && executing) cancelActiveSubagentInputs(currentAgent)
+        if (terminal) dequeueMeterRequest(agentId, requestId)
         return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status, "cancel_requested" to true)
     }
 
@@ -282,12 +283,14 @@ class PlatformRuntime(
                             "usage_settled" to JsonPrimitive(true),
                         ),
                     )
+                    dequeueMeterRequest(agent.id, input.id)
                     return@forEach
                 }
                 settleUsage(agent, input.id, status.answer)
             } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
                 val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
                 mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
+                dequeueMeterRequest(agent.id, input.id)
             }
             if (status.status != "COMPLETED") return@forEach
             val latest = service.store.get("input", input.id) ?: input
@@ -355,7 +358,7 @@ class PlatformRuntime(
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
         val payload = input.data.str("text").orEmpty()
-        activeMeterRequests[agent.id] = requestId
+        enqueueMeterRequest(agent.id, requestId)
         val view = supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
             ?: throw PlatformException(404, "Agent session is not provisioned")
         val estimate = estimateTurnCost(agent, requestId, payload, null, consumeMetered = false)
@@ -1614,12 +1617,62 @@ class PlatformRuntime(
 
     private fun meterKey(agentId: String, requestId: String) = "$agentId\u0000$requestId"
 
-    private fun currentMeterRequest(agentId: String, sessionId: String?): String {
-        activeMeterRequests[agentId]?.let { return it }
-        val delivered = service.store.listWhere(
+    private suspend fun currentMeterRequest(agentId: String, sessionId: String?): String {
+        val queue = meterQueue(agentId)
+        synchronized(queue) {
+            pruneMeterQueue(agentId, queue)
+        }
+        val needsRebuild = synchronized(queue) { queue.isEmpty() }
+        if (needsRebuild) {
+            val rebuilt = rebuildMeterQueue(agentId)
+            synchronized(queue) {
+                if (queue.isEmpty()) rebuilt.forEach { requestId -> if (requestId !in queue) queue.addLast(requestId) }
+            }
+        }
+        return synchronized(queue) { queue.firstOrNull() } ?: sessionId ?: agentId
+    }
+
+    private fun enqueueMeterRequest(agentId: String, requestId: String) {
+        val queue = meterQueue(agentId)
+        synchronized(queue) {
+            pruneMeterQueue(agentId, queue)
+            if (requestId !in queue) queue.addLast(requestId)
+        }
+    }
+
+    private fun dequeueMeterRequest(agentId: String, requestId: String) {
+        val queue = meterQueues[agentId] ?: return
+        synchronized(queue) {
+            queue.remove(requestId)
+            pruneMeterQueue(agentId, queue)
+            if (queue.isEmpty()) meterQueues.remove(agentId, queue)
+        }
+    }
+
+    private fun meterQueue(agentId: String): ArrayDeque<String> =
+        meterQueues.computeIfAbsent(agentId) { ArrayDeque() }
+
+    private fun pruneMeterQueue(agentId: String, queue: ArrayDeque<String>) {
+        queue.removeAll { requestId ->
+            val input = service.store.get("input", requestId)
+            input == null || input.data.bool("usage_settled") == true ||
+                input.data.str("run_status") in terminalRunStatuses ||
+                input.data.str("state") == "canceled"
+        }
+        if (queue.isEmpty()) meterQueues.remove(agentId, queue)
+    }
+
+    private suspend fun rebuildMeterQueue(agentId: String): List<String> {
+        val pending = service.store.listWhere(
             "input", equals = mapOf("agent_id" to agentId), states = setOf("delivered"),
-        ).filter { it.data.bool("usage_settled") != true }
-        return delivered.maxByOrNull { it.updatedAt }?.id ?: sessionId ?: agentId
+        ).filter { input ->
+            input.data.bool("usage_settled") != true &&
+                input.data.str("run_status") !in terminalRunStatuses &&
+                input.data.str("state") != "canceled"
+        }
+        return pending.map { input ->
+            input.id to (sessions.inboxEntry(agentId, input.id)?.position ?: input.updatedAt)
+        }.sortedBy { it.second }.map { it.first }
     }
 
     private fun usageWithEstimate(request: ModelRequest, reply: cc.unitmesh.autodev.ai.Message, usage: JsonObject?): JsonObject {
@@ -1692,7 +1745,7 @@ class PlatformRuntime(
             "actual_cost" to JsonPrimitive(actual.amount.toString()),
             "cost_source" to JsonPrimitive(actual.source),
         ))
-        if (activeMeterRequests[agent.id] == requestId) activeMeterRequests.remove(agent.id)
+        dequeueMeterRequest(agent.id, requestId)
     }
 
     private data class CostEstimate(val amount: Double, val source: String)

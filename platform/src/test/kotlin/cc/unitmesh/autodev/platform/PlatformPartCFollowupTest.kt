@@ -430,6 +430,84 @@ class PlatformPartCFollowupTest {
         }
     }
 
+    @Test fun nextTurnDoesNotStealMeteringFromRunningTurn() {
+        val release = CompletableDeferred<Unit>()
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-next-turn-meter",
+            stream = ModelStream { request, _ ->
+                val nextTurn = request.messages.any { it.role == "user" && it.text.contains("later") }
+                if (nextTurn) {
+                    Message.assistant(
+                        model,
+                        listOf(textBlock("second-done")),
+                        usage = buildJsonObject {
+                            put("input", 250)
+                            put("output", 0)
+                            put("totalTokens", 250)
+                        },
+                    )
+                } else if (request.messages.none { it.role == "toolResult" }) {
+                    release.await()
+                    Message.assistant(
+                        model,
+                        listOf(buildJsonObject {
+                            put("type", "toolCall"); put("id", "c1"); put("name", "get_current_time")
+                            put("arguments", buildJsonObject { })
+                        }),
+                        StopReason.TOOL_USE,
+                        buildJsonObject {
+                            put("input", 100)
+                            put("output", 0)
+                            put("totalTokens", 100)
+                        },
+                    )
+                } else {
+                    Message.assistant(
+                        model,
+                        listOf(textBlock("first-done")),
+                        usage = buildJsonObject {
+                            put("input", 100)
+                            put("output", 0)
+                            put("totalTokens", 100)
+                        },
+                    )
+                }
+            },
+        ) { fixture ->
+            val agent = launchFollowupAgent(
+                fixture,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"get_current_time":{}}}""",
+            )
+            val record = fixture.store.get("agent", agent)!!
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-head", "hello", "enqueue")
+                coroutineScope {
+                    val running = async(Dispatchers.Default) { fixture.runtime.drainOnce() }
+                    val principal = record.data.str("principal")!!
+                    val deadline = System.currentTimeMillis() + 3_000
+                    while (fixture.runtime.supervisor.status(agent, principal, "req-head")?.status != "RUNNING" &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(20)
+                    }
+                    fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-next", "later", "next_turn")
+                    assertEquals("delivered", fixture.store.get("input", "req-next")!!.data.str("state"))
+                    assertEquals("RUNNING", fixture.runtime.supervisor.status(agent, principal, "req-head")?.status)
+                    release.complete(Unit)
+                    running.await()
+                }
+                fixture.runtime.drainOnce()
+            }
+            val first = fixture.store.get("input", "req-head")!!
+            val second = fixture.store.get("input", "req-next")!!
+            assertEquals(200 / 1_000_000.0, first.data.str("actual_cost")!!.toDouble(), 1e-9)
+            assertEquals(250 / 1_000_000.0, second.data.str("actual_cost")!!.toDouble(), 1e-9)
+            val usage = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            assertEquals(450 / 1_000_000.0, usage, 1e-9)
+        }
+    }
+
     @Test fun consecutiveTurnsDoNotCrossChargeMeteredUsage() {
         val model = Model("faux-1", "local", "openai-completions")
         withFollowupRuntime(
