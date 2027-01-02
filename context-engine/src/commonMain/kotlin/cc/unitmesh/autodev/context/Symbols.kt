@@ -14,7 +14,7 @@ internal fun extractSymbols(path: String, lines: List<String>): List<SymbolSpan>
     }
 }
 
-private data class Scope(val name: String, val depth: Int, val kind: String)
+private data class Scope(val name: String, val depth: Int, val kind: String, val pending: Boolean = false)
 
 private fun qualify(scopes: List<Scope>, name: String): String =
     (scopes.map { it.name } + name).joinToString("::")
@@ -22,7 +22,10 @@ private fun qualify(scopes: List<Scope>, name: String): String =
 private fun span(path: String, lines: List<String>, name: String, start: Int, end: Int, kind: String = "function"): SymbolSpan {
     val from = start.coerceIn(1, lines.size.coerceAtLeast(1))
     val to = end.coerceIn(from, lines.size.coerceAtLeast(from))
-    return SymbolSpan(name, path, from, to, lines.getOrNull(from - 1).orEmpty().trim(), name.substringAfterLast("::"), kind)
+    val bare = name.substringAfterLast("::")
+    val marked = lines.getOrNull(from - 2)?.contains("#[test") == true || lines.getOrNull(from - 1)?.contains("#[test") == true
+    val isTest = marked || bare.startsWith("test_") || bare.endsWith("_test") || classify(path) == FileKind.TEST
+    return SymbolSpan(name, path, from, to, lines.getOrNull(from - 1).orEmpty().trim(), bare, kind, isTest)
 }
 
 private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
@@ -48,7 +51,14 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             val name = match.groupValues[1]
             val end = if (stripped.contains('{')) blockEnd(lines, index, rust = true) else lineNo
             out += span(path, lines, qualify(scopes, name), lineNo, end, "type")
-            if (stripped.contains('{')) scopes += Scope(name, depth + 1, "type")
+            if (stripped.contains('{') && braceDelta(stripped, rust = true) == 0 && stripped.contains('}')) {
+                val owner = qualify(scopes, name)
+                INLINE_FIELD.findAll(stripped.substringAfter('{').substringBeforeLast('}')).forEach { field ->
+                    out += span(path, lines, "$owner::${field.groupValues[1]}", lineNo, lineNo, "field")
+                }
+            } else if (stripped.contains('{')) {
+                scopes += Scope(name, depth + 1, "type")
+            }
         }
         ENUM.find(stripped)?.let { match ->
             val name = match.groupValues[1]
@@ -78,6 +88,11 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                 FIELD.find(stripped)?.let { match ->
                     out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, lineNo, "field")
                 }
+                if (stripped.contains('{') && stripped.contains('}')) {
+                    INLINE_FIELD.findAll(stripped.substringAfter('{').substringBefore('}')).forEach { match ->
+                        out += span(path, lines, qualify(scopes, match.groupValues[1]), lineNo, lineNo, "field")
+                    }
+                }
             }
             if (owner.kind == "enum") {
                 VARIANT.find(stripped)?.let { match ->
@@ -88,7 +103,16 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                         else -> lineNo
                     }
                     out += span(path, lines, qualify(scopes, name), lineNo, end, "variant")
-                    if (stripped.contains('{')) scopes += Scope(name, depth + 1, "variant")
+                    if (stripped.contains('{')) {
+                        val variantScope = scopes + Scope(name, depth + 1, "variant")
+                        if (braceDelta(stripped, rust = true) == 0 && stripped.contains('}')) {
+                            INLINE_FIELD.findAll(stripped.substringAfter('{').substringBeforeLast('}')).forEach { field ->
+                                out += span(path, lines, qualify(variantScope, field.groupValues[1]), lineNo, lineNo, "field")
+                            }
+                        } else {
+                            scopes += Scope(name, depth + 1, "variant")
+                        }
+                    }
                 }
             }
         }
@@ -109,23 +133,36 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             return@forEachIndexed
         }
         val stripped = raw.trim()
-        val handler = JS_HANDLER.find(stripped)
+        val klass = JS_CLASS.find(stripped)
+        val handler = if (depth == 0 && raw.isNotEmpty() && !raw.first().isWhitespace()) JS_HANDLER.find(stripped) else null
         val declared = JS_FN.find(stripped)
         val assigned = JS_ASSIGN.find(stripped)
+        val method = if (scopes.lastOrNull()?.kind == "type") JS_METHOD.find(stripped) else null
         val name = when {
+            klass != null -> klass.groupValues[1]
             handler != null -> handler.groupValues[1]
             declared != null -> declared.groupValues[1].ifEmpty { declared.groupValues[2] }
             assigned != null -> assigned.groupValues[1]
+            method != null -> method.groupValues[1]
             else -> ""
         }
         if (name.isNotEmpty() && name !in JS_SKIP) {
-            val end = if (stripped.contains('{')) blockEnd(lines, index) else index + 1
+            val bodyBrace = bodyBrace(stripped)
+            val end = if (bodyBrace) blockEnd(lines, index) else jsEnd(lines, index)
             val qualified = if (handler != null) name else qualify(scopes, name)
-            out += span(path, lines, qualified, index + 1, end)
-            if (end > index + 1) scopes += Scope(name, depth + 1, "fn")
+            val kind = if (klass != null) "type" else "function"
+            out += span(path, lines, qualified, index + 1, end, kind)
+            val block = klass != null || declared != null || method != null
+            if (end > index + 1 || (block && !bodyBrace)) {
+                scopes += Scope(name, depth + 1, if (klass != null) "type" else "fn", pending = block && !bodyBrace)
+            }
         }
         depth += braceDelta(raw, rust = false)
-        while (scopes.isNotEmpty() && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
+        val opened = scopes.lastOrNull()
+        if (opened?.pending == true && depth >= opened.depth) {
+            scopes[scopes.lastIndex] = opened.copy(pending = false)
+        }
+        while (scopes.isNotEmpty() && !scopes.last().pending && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
     }
     return out
 }
@@ -175,10 +212,82 @@ private fun sqlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
     lines.forEachIndexed { index, raw ->
         SQL.find(raw.trim())?.let { match ->
             val name = match.groupValues[1]
-            out += span(path, lines, name, index + 1, statementEnd(lines, index), "type")
+            out += span(path, lines, name, index + 1, sqlEnd(lines, index), "type")
         }
     }
     return out
+}
+
+private fun sqlEnd(lines: List<String>, start: Int): Int {
+    var quote: Char? = null
+    for (index in start until lines.size) {
+        val line = lines[index]
+        var i = 0
+        while (i < line.length) {
+            val c = line[i]
+            if (quote != null) {
+                if (c == quote) quote = null
+            } else if (c == '-' && line.getOrNull(i + 1) == '-') {
+                break
+            } else if (c == '\'' || c == '"') {
+                quote = c
+            } else if (c == ';') {
+                return index + 1
+            }
+            i++
+        }
+    }
+    return start + 1
+}
+
+private fun bodyBrace(line: String): Boolean {
+    val arrow = line.indexOf("=>")
+    val brace = line.indexOf('{')
+    if (brace < 0) return false
+    if (arrow >= 0) return brace > arrow
+    return true
+}
+
+private fun jsEnd(lines: List<String>, start: Int): Int {
+    var depth = 0
+    for (index in start until lines.size) {
+        val line = lines[index]
+        depth += jsDepth(line)
+        val trimmed = line.trimEnd()
+        if (bodyBrace(trimmed) && (trimmed.endsWith('{') || "=> {" in line || ") {" in line)) return blockEnd(lines, index)
+        if (depth <= 0 && trimmed.endsWith(';')) return index + 1
+        val next = lines.getOrNull(index + 1)?.trim().orEmpty()
+        if (index > start && depth <= 0 && nextDeclaration(next)) return index + 1
+        if (index == start && depth <= 0 && !trimmed.endsWith("=>") && !trimmed.endsWith(",") && nextDeclaration(next)) {
+            return index + 1
+        }
+    }
+    return start + 1
+}
+
+private fun nextDeclaration(line: String): Boolean =
+    line.startsWith("function ") || line.startsWith("class ") || line.startsWith("const ") ||
+        line.startsWith("let ") || line.startsWith("var ") || line.startsWith("export ") || line.startsWith("async ")
+
+private fun jsDepth(line: String): Int {
+    var depth = 0
+    var quote: Char? = null
+    var index = 0
+    while (index < line.length) {
+        val c = line[index]
+        if (quote != null) {
+            if (c == '\\') index++
+            else if (c == quote) quote = null
+        } else if (c == '/' && line.getOrNull(index + 1) == '/') {
+            break
+        } else when (c) {
+            '"', '\'', '`' -> quote = c
+            '(', '[', '{' -> depth++
+            ')', ']', '}' -> depth--
+        }
+        index++
+    }
+    return depth
 }
 
 private fun yamlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
@@ -281,14 +390,17 @@ private val ALIAS = Regex("""^(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_]\w*)""")
 private val MACRO = Regex("""^macro_rules!\s+([A-Za-z_]\w*)""")
 private val FIELD = Regex("""^(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:""")
 private val VARIANT = Regex("""^([A-Z][A-Za-z0-9_]*)\b""")
+private val JS_CLASS = Regex("""^(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_]\w*)""")
+private val JS_METHOD = Regex("""^(?:static\s+)?(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_FN = Regex("""^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)|^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
-private val JS_HANDLER = Regex("""\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
-private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
+private val JS_HANDLER = Regex("""^[^=]*\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>""")
+private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|\{[^}]*\}|[A-Za-z_]\w*)\s*=>""")
+private val INLINE_FIELD = Regex("""([A-Za-z_]\w*)\s*:(?!:)""")
 private val JS_SKIP = setOf("if", "for", "while", "switch", "catch", "function", "return", "with")
 private val PY_CLASS = Regex("""^class\s+([A-Za-z_]\w*)""")
 private val PY_FN = Regex("""^(?:async\s+)?def\s+([A-Za-z_]\w*)""")
 private val PY_CONST = Regex("""^([A-Z][A-Z0-9_]*)\s*=""")
-private val SQL = Regex("""^CREATE\s+(?:TABLE|INDEX|UNIQUE\s+INDEX)(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z_]\w*)""", RegexOption.IGNORE_CASE)
+private val SQL = Regex("""^CREATE\s+(?:VIRTUAL\s+TABLE|TABLE|VIEW|INDEX|UNIQUE\s+INDEX)(?:\s+IF\s+NOT\s+EXISTS)?\s+([A-Za-z_]\w*)""", RegexOption.IGNORE_CASE)
 private val GENERIC = Regex(
     """(?:^|\s)(?:(?:public|private|protected|internal|pub|export|async|suspend|override|open|static|final)\s+){0,8}(?:(?:fun|function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)|(?:class|interface|object|struct|enum|trait|record)\s+([A-Za-z_][A-Za-z0-9_]*))""",
 )

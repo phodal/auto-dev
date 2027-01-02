@@ -6,6 +6,7 @@ plugins {
 
 dependencies {
     api(project(":host"))
+    implementation(project(":storage-sqlite"))
     implementation(libs.ktor.server.core)
     implementation(libs.ktor.server.cio)
     implementation(libs.ktor.server.content)

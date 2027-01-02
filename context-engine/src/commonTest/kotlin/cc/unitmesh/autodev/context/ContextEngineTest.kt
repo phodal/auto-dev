@@ -29,6 +29,111 @@ class ContextEngineTest {
     )
 
     @Test
+    fun memoraQueryKeepsHanUnigramsAndPorterStems() {
+        val query = memoraQuery("浏览器里查看 installed executables")
+        assertTrue("浏" in query, query.toString())
+        assertTrue("浏览" in query, query.toString())
+        assertTrue("execut" in query, query.toString())
+        assertTrue("的" !in query, query.toString())
+        assertEquals("assembl", porter("assembled"))
+        assertEquals("discov", porter("discovering"))
+    }
+
+    @Test
+    fun javascriptClassAndMethodAreIndexed() {
+        val symbols = extractSymbols(
+            "pay.js",
+            listOf(
+                "class PaymentProcessor {",
+                "  process() {",
+                "    return 1;",
+                "  }",
+                "}",
+            ),
+        )
+        assertTrue(symbols.any { it.name == "PaymentProcessor" && it.kind == "type" }, symbols.toString())
+        assertTrue(symbols.any { it.name == "PaymentProcessor::process" }, symbols.toString())
+        val split = extractSymbols(
+            "pay.js",
+            listOf("class PaymentProcessor", "{", "  static create() {", "    return 1;", "  }", "}"),
+        )
+        assertTrue(split.any { it.name == "PaymentProcessor::create" }, split.toString())
+        val arrows = extractSymbols(
+            "pay.js",
+            listOf("const identity = x => x", "function unrelated() {", "  return 1;", "}"),
+        )
+        assertEquals(1, arrows.single { it.name == "identity" }.end)
+        val nested = extractSymbols(
+            "pay.js",
+            listOf(
+                "function welcome() {",
+                "  button.onclick = async (e) => {",
+                "    return 1;",
+                "  };",
+                "}",
+                "home.onclick = () => welcome();",
+                "home.onclick = back.onclick = () => welcome();",
+            ),
+        )
+        assertTrue(nested.any { it.name == "welcome" }, nested.toString())
+        assertTrue(nested.any { it.name == "onclick" && it.start == 6 }, nested.toString())
+        assertTrue(nested.none { it.name == "onclick" && it.start == 2 }, nested.toString())
+        assertTrue(nested.none { it.name == "onclick" && it.start == 7 }, nested.toString())
+        val table = extractSymbols(
+            "schema.sql",
+            listOf("CREATE TABLE t (", "  marker TEXT DEFAULT ';',", "  value INTEGER", ");"),
+        )
+        assertEquals(4, table.single { it.name == "t" }.end)
+    }
+
+    @Test
+    fun documentOnlySearchDoesNotReturnDocuments() {
+        val engine = ContextEngine(
+            workspace = object : ContextWorkspace {
+                override fun files() = listOf(SourceFile("README.md", "# Payment guide\nAlways call retry_payment.\n"))
+                override fun head() = "abc123"
+            },
+        )
+        assertTrue(engine.search("retry_payment", 8).hits.isEmpty())
+    }
+
+    @Test
+    fun searchFollowsSelfAndThisCalls() {
+        val engine = ContextEngine(
+            workspace = object : ContextWorkspace {
+                override fun files() = listOf(
+                    SourceFile(
+                        "lib.rs",
+                        """
+                        pub fn helper() -> u8 { 1 }
+                        pub fn entry_point() -> u8 { self::helper() }
+                        pub struct Foo;
+                        impl Foo {
+                            pub fn helper(&self) -> u8 { 2 }
+                            pub fn run(&self) -> u8 { Self::helper(self) }
+                        }
+                        """.trimIndent(),
+                    ),
+                    SourceFile(
+                        "studio.rs",
+                        """
+                        impl Studio {
+                            pub fn load_recent(&mut self) {}
+                            pub fn welcome(&mut self) { this.load_recent(); }
+                        }
+                        """.trimIndent(),
+                    ),
+                )
+                override fun head() = "abc123"
+            },
+        )
+        val rust = engine.search("entry_point", 8).hits
+        assertTrue(rust.any { it.symbol == "helper" || it.symbol?.endsWith("::helper") == true }, rust.toString())
+        val method = engine.search("welcome", 8).hits
+        assertTrue(method.any { it.symbol == "Studio::load_recent" }, method.toString())
+    }
+
+    @Test
     fun searchFindsDefinitionCallAndTest() {
         val hits = engine().search("retry_payment", 8).hits
         val paths = hits.map { it.path }.toSet()

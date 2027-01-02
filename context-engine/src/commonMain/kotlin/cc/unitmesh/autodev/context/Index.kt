@@ -10,6 +10,7 @@ internal data class SymbolSpan(
     val signature: String,
     val bare: String = name.substringAfterLast("::").substringAfterLast('.'),
     val kind: String = "function",
+    val isTest: Boolean = false,
 )
 
 internal data class IndexedFile(

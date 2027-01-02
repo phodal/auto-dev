@@ -10,8 +10,11 @@ import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
+import io.ktor.utils.io.readUTF8Line
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -163,11 +166,19 @@ class PlatformRemainingTest {
         assertTrue(firstEvents.contains("\"sequence\":1"))
         assertTrue(!after.contains("\"sequence\":1"))
 
-        val stream = client.get("/api/v1/orgs/$org/projects/$project/agents/${agent.str("id")}/events/stream") {
+        client.prepareGet("/api/v1/orgs/$org/projects/$project/agents/${agent.str("id")}/events/stream") {
             header(HttpHeaders.Authorization, "Bearer $token")
+        }.execute { response ->
+            assertEquals(HttpStatusCode.OK, response.status)
+            val channel = response.bodyAsChannel()
+            val seen = StringBuilder()
+            kotlinx.coroutines.withTimeout(5_000) {
+                while (!seen.contains("agent_created")) {
+                    seen.append(channel.readUTF8Line() ?: break).append('\n')
+                }
+            }
+            assertTrue(seen.contains("agent_created"), seen.toString())
         }
-        assertEquals(HttpStatusCode.OK, stream.status)
-        assertTrue(stream.bodyAsText().contains("agent_created"))
 
         runtime.drainOnce()
         assertTrue(otel.get().contains("resourceSpans"))

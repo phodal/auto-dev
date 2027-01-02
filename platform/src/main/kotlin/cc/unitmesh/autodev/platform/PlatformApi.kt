@@ -16,7 +16,12 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.sse.sse
+import io.ktor.sse.ServerSentEvent
 import io.ktor.serialization.kotlinx.json.json
+import cc.unitmesh.autodev.gateway.DEFAULT_SSE_QUEUE_CAPACITY
+import cc.unitmesh.autodev.gateway.SseQueueOverflow
+import cc.unitmesh.autodev.gateway.sendBounded
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,9 +29,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 
-fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) {
+fun Application.platformApi(
+    service: PlatformService,
+    runtime: PlatformRuntime,
+    sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+) {
     install(ContentNegotiation) { json(platformJson) }
     install(SSE)
+    install(io.ktor.server.http.HttpRequestLifecycle) { cancelCallOnClose = true }
     intercept(ApplicationCallPipeline.Monitoring) {
         try {
             proceed()
@@ -79,7 +89,14 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         }
         post("/api/v1/orgs/{org}/projects") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(service.createProject(principal, call.receive<JsonObject>().str("name")!!))
+            val body = call.receive<JsonObject>()
+            call.respond(service.createProject(principal, body.str("name")!!, body.str("source_repo")))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/repo") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val updated = service.setProjectRepo(principal, call.parameters["project"]!!, call.receive<JsonObject>().str("source_repo")!!)
+            runtime.invalidateWorktrees(call.parameters["project"]!!)
+            call.respond(updated)
         }
         get("/api/v1/orgs/{org}/projects") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -259,10 +276,40 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(runtime.changeConfig(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.receive<JsonObject>().str("config_id")!!))
         }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(JsonArray(runtime.listInvocations(principal, call.parameters["project"]!!, agentId = call.parameters["agent"]!!).map { it.viewJson() }))
+        }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations/{invocation}") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
+            call.respond(runtime.getInvocation(principal, call.parameters["project"]!!, call.parameters["invocation"]!!).viewJson())
+        }
+        get("/api/v1/orgs/{org}/projects/{project}/sessions/{session}/invocations") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(JsonArray(runtime.listInvocations(principal, call.parameters["project"]!!, sessionId = call.parameters["session"]!!).map { it.viewJson() }))
+        }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(runtime.workspaceStatus(principal, call.parameters["project"]!!, call.parameters["agent"]!!))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/enter") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(runtime.enterWorkspace(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.bool("acknowledge_dirty") == true))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/destroy") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = runCatching { call.receive<JsonObject>() }.getOrNull()
+            call.respond(runtime.destroyWorkspace(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body?.bool("force") == true))
+
+        }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
-            val after = call.request.queryParameters["after_sequence"]?.toLongOrNull() ?: 0
+            val after = call.request.queryParameters["after_offset"]?.toLongOrNull()
+                ?: call.request.queryParameters["after_sequence"]?.toLongOrNull()
+                ?: 0
             call.respond(JsonArray(service.store.events(call.parameters["agent"]!!, after).map { (seq, event) ->
                 JsonObject(event + ("sequence" to JsonPrimitive(seq)))
             }))
@@ -271,15 +318,30 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization) ?: call.request.queryParameters["access_token"]?.let { "Bearer $it" })
             if (principal.orgId != call.parameters["org"]) throw PlatformException(404, "Organization not found")
             runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
-            var after = call.request.queryParameters["after_sequence"]?.toLongOrNull()
-                ?: call.request.header("Last-Event-ID")?.toLongOrNull()
+            val last = call.request.header("Last-Event-ID") ?: call.request.header(HttpHeaders.LastEventID)
+            var after = last?.toLongOrNull()
+                ?: call.request.queryParameters["after_offset"]?.toLongOrNull()
+                ?: call.request.queryParameters["after_sequence"]?.toLongOrNull()
                 ?: 0
-            repeat(50) {
-                service.store.events(call.parameters["agent"]!!, after).forEach { (seq, event) ->
-                    send(io.ktor.sse.ServerSentEvent(data = event.toString(), id = seq.toString()))
-                    after = seq
+            sendBounded(sseQueueCapacity) { offer ->
+                var replayed = 0
+                var catchingUp = true
+                while (true) {
+                    val page = service.store.events(call.parameters["agent"]!!, after)
+                    page.forEach { (seq, event) ->
+                        val payload = JsonObject(event + ("sequence" to JsonPrimitive(seq)))
+                        if (!offer(ServerSentEvent(data = payload.toString(), id = seq.toString()))) throw SseQueueOverflow()
+                        after = seq
+                        replayed++
+                        if (catchingUp && replayed % sseQueueCapacity == 0) kotlinx.coroutines.delay(5)
+                    }
+                    if (page.isEmpty()) {
+                        catchingUp = false
+                        if (!offer(ServerSentEvent(comments = "keepalive"))) throw SseQueueOverflow()
+                    }
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    kotlinx.coroutines.delay(50)
                 }
-                kotlinx.coroutines.delay(100)
             }
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace") {

@@ -35,7 +35,10 @@ fun main(args: Array<String>) = runBlocking {
     }
     val store = PlatformStore.open(options.dataDir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(options.dataDir.resolve("sessions.db"))
-    val service = PlatformService(store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir, options.allowPrivate, options.allowLocalShell)
+    val service = PlatformService(
+        store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir,
+        options.allowPrivate, options.allowLocalShell, options.allowedRepoRoots,
+    )
     val stream = if (options.faux) ModelStream { _, _ ->
         Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("faux platform reply")))
     } else null
@@ -69,7 +72,15 @@ fun main(args: Array<String>) = runBlocking {
     awaitCancellation()
 }
 
-internal data class PlatformOptions(val dataDir: Path, val host: String, val port: Int, val allowPrivate: Boolean, val faux: Boolean, val allowLocalShell: Boolean)
+internal data class PlatformOptions(
+    val dataDir: Path,
+    val host: String,
+    val port: Int,
+    val allowPrivate: Boolean,
+    val faux: Boolean,
+    val allowLocalShell: Boolean,
+    val allowedRepoRoots: List<Path>,
+)
 
 internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
     var dataDir = Path.of(System.getProperty("user.home"), ".autodev4", "platform")
@@ -78,6 +89,7 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
     var allowPrivate = false
     var faux = false
     var allowLocalShell = false
+    val allowedRepoRoots = mutableListOf<Path>()
     var index = 0
     while (index < args.size) {
         when (val flag = args[index++]) {
@@ -86,9 +98,10 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
             "--port" -> port = args[index++].toInt()
             "--allow-private-network" -> allowPrivate = true
             "--allow-local-shell" -> allowLocalShell = true
+            "--allowed-repo-root" -> allowedRepoRoots.add(Path.of(args[index++]))
             "--faux" -> faux = true
             else -> error("Unknown option $flag")
         }
     }
-    return PlatformOptions(dataDir, host, port, allowPrivate, faux, allowLocalShell)
+    return PlatformOptions(dataDir, host, port, allowPrivate, faux, allowLocalShell, allowedRepoRoots)
 }

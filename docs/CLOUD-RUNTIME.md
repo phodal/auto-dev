@@ -55,7 +55,7 @@ flowchart LR
 | `POST /v1/sessions/{id}/submissions` | 提交 `{"requestId":"r1","text":"检查当前改动"}`。持久化后返回 202、`Location` 和状态。相同 ID 与文本重发沿用原句柄，文本冲突返回 409。客户端不能指定执行目标。 |
 | `GET /v1/sessions/{id}/submissions/{request}` | 返回 `status`、`attemptId`、`untilMillis`、`answer` 等字段。只有完成的请求返回归档回答。 |
 | `POST /v1/sessions/{id}/submissions/{request}/decision` | 提交 `{"id":"decision-1","approved":true}`。首次和相同决定重发返回 200。冲突、已关闭或租约忙返回 409，重新查询状态后再决定是否重发。 |
-| `GET /v1/sessions/{id}/watch` | SSE 发送对话快照和增量。重连使用 `Last-Event-ID` 的 `journalSeq:revision`。兼容 `/sessions/{id}/watch`。审批及队列状态通过上面的查询接口读取。 |
+| `GET /v1/sessions/{id}/watch` | SSE 发送对话快照和增量。每个客户端有独立有界队列，慢客户端不会阻塞执行或其他订阅者。队列溢出时发送 gap/resync 后断开。重连使用 `Last-Event-ID` 的 `journalSeq:revision`，也可用 `afterSeq` 或 `after_offset`。兼容 `/sessions/{id}/watch`。审批及队列状态通过上面的查询接口读取。 |
 
 `QUEUED` 表示已受理。只有到达队首后才开始计算可选的请求级审批期限。`WAITING` 会释放租约，恰好到期时超时优先。批准只允许继续处理这一请求，工具仍按最终参数授权。`READY`、`RUNNING`、`VERIFYING` 表示等待领取、执行和核对。`DENIED`、`TIMED_OUT`、`CANCELLED` 和 `COMPLETED` 会让后续请求可调度。`UNKNOWN` 或 `FAILED` 保留队首并停止自动推进，后续请求保持排队。运维人员需先核对原操作和会话证据。本版没有提供人工解除阻塞的 API。
 
@@ -74,4 +74,4 @@ Supervisor 的工作流保存队列位置和请求引用。每次转移在同一
 | Host 已提交，队列未确认 | 核对提交、父任务、选中叶 ID 与末条消息，复用结果。即使兄弟分支内容相同也不代为确认。 |
 | 旧会话连续接管 | 同步 Gateway 用 `resumeIfNeeded` 检查活动提交和选中分支。仅清理可证实已完成提交下仍在等待的直属前台安全模型任务。后台任务与不确定的写入不随之清理。 |
 
-租约只能拒绝过期提交，无法撤回已经发到外部的请求。当前每会话单写者，多个会话共享工作区时需要宿主另行协调。独立 Worker 没有跨重启的结果查询。个人服务支持短时配对与设备退出。跨主机高可用、工作区迁移、逐工具异步审批、云端插话与取消接口、人工核对界面均未覆盖。
+租约只能拒绝过期提交，无法撤回已经发到外部的请求。当前每会话单写者，多个会话共享工作区时需要宿主另行协调。独立 Worker 把调用状态写入本地 SQLite，重启后未完成调用变为 `UNKNOWN`，可通过 invocation 查询接口核对。个人服务支持短时配对与设备退出。跨主机高可用、工作区迁移、逐工具异步审批、云端插话与取消接口、人工核对界面均未覆盖。
