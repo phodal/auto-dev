@@ -107,6 +107,19 @@ private fun bodyOf(index: CodeIndex, symbol: SymbolSpan, file: IndexedFile?): St
     return excerpt(file.lines, symbol.start, symbol.end)
 }
 
+private fun callBody(index: CodeIndex, docs: List<SymbolSpan>, symbol: SymbolSpan): String {
+    val file = index.byPath[symbol.path] ?: return symbol.signature
+    val nested = docs.filter { other ->
+        other.path == symbol.path && other != symbol &&
+            other.start >= symbol.start && other.end <= symbol.end &&
+            (other.start > symbol.start || other.end < symbol.end)
+    }
+    if (nested.isEmpty()) return excerpt(file.lines, symbol.start, symbol.end)
+    return (symbol.start..symbol.end).joinToString("\n") { line ->
+        if (nested.any { line >= it.start && line <= it.end }) "" else file.lines.getOrElse(line - 1) { "" }
+    }
+}
+
 private fun passageTexts(index: CodeIndex, symbol: SymbolSpan): List<String> {
     val file = index.byPath[symbol.path] ?: return listOf(symbol.signature)
     val text = excerpt(file.lines, symbol.start, symbol.end)
@@ -275,7 +288,7 @@ private fun fieldVotes(
     val columns = listOf<(SymbolSpan) -> String>(
         { it.signature },
         { bodyOf(index, it, index.byPath[it.path]) },
-        { callNames(bodyOf(index, it, index.byPath[it.path])).joinToString(" ") },
+        { callNames(callBody(index, docs, it)).joinToString(" ") },
         { "" },
     )
     columns.forEachIndexed { field, text ->
@@ -343,35 +356,81 @@ private fun supportEnclosing(docs: List<SymbolSpan>, scores: Map<SymbolSpan, Can
 
 private data class CallEdge(val from: SymbolSpan, val to: SymbolSpan, val confidence: Double)
 
-private data class CallSite(val name: String, val qualifier: String?, val method: Boolean)
+private data class CallSite(val name: String, val qualifier: String?, val receiver: String?, val method: Boolean)
+
+private val SELF_RECEIVERS = setOf("self", "this", "Self")
+private val LOCAL_QUALIFIERS = setOf("self", "crate", "super")
+
+private fun ownerOf(symbol: SymbolSpan): String =
+    symbol.name.substringBeforeLast("::", missingDelimiterValue = "")
+
+private fun typedMethods(options: List<SymbolSpan>, owner: String, name: String): List<SymbolSpan> {
+    if (owner.isEmpty()) return emptyList()
+    return options.filter { candidate ->
+        candidate.bare == name && (
+            candidate.name == "$owner::$name" ||
+                candidate.name.endsWith("::$owner::$name")
+            )
+    }
+}
 
 private fun callGraph(index: CodeIndex, docs: List<SymbolSpan>): List<CallEdge> {
     val functions = docs.filter { it.kind == "function" || it.kind == "macro" }
     val byBare = functions.groupBy { it.bare }
     val edges = mutableListOf<CallEdge>()
     for (symbol in docs) {
-        val body = bodyOf(index, symbol, index.byPath[symbol.path]).substringAfter('\n', "")
+        val body = callBody(index, docs, symbol)
+        val owner = ownerOf(symbol)
         for (site in callSites(body)) {
-            if (site.method || site.name == symbol.bare) continue
+            if (site.name == symbol.bare) continue
             val options = byBare[site.name].orEmpty().filter { it != symbol }
-            val qualified = site.qualifier?.let { qualifier ->
-                options.filter { candidate ->
-                    candidate.name == "$qualifier::${site.name}" ||
-                        candidate.name.endsWith("::$qualifier::${site.name}") ||
-                        candidate.path.substringAfterLast('/').substringBeforeLast('.') == qualifier
-                }
-            }.orEmpty()
-            val local = options.filter { it.path == symbol.path }
-            val target = when {
-                qualified.size == 1 -> qualified.first() to 1.0
-                site.qualifier == null && local.size == 1 -> local.first() to 0.9
-                site.qualifier == null && options.size == 1 -> options.first() to 0.35
-                else -> null
-            } ?: continue
+            val target = resolveCall(symbol, owner, site, options) ?: continue
             edges += CallEdge(symbol, target.first, target.second)
         }
     }
     return edges.distinctBy { Triple(it.from, it.to, it.confidence) }
+}
+
+private fun resolveCall(
+    symbol: SymbolSpan,
+    owner: String,
+    site: CallSite,
+    options: List<SymbolSpan>,
+): Pair<SymbolSpan, Double>? {
+    if (site.method) {
+        val receiver = site.receiver ?: return null
+        val typed = when {
+            receiver in SELF_RECEIVERS -> typedMethods(options, owner, site.name)
+            receiver.first().isUpperCase() -> typedMethods(options, receiver, site.name)
+            else -> emptyList()
+        }
+        return when {
+            typed.size == 1 -> typed.first() to if (receiver in SELF_RECEIVERS) 0.9 else 0.75
+            else -> typed.filter { it.path == symbol.path }.singleOrNull()?.let { it to 0.9 }
+        }
+    }
+    val qualifier = when (site.qualifier) {
+        "Self" -> owner.ifEmpty { null }
+        else -> site.qualifier
+    }
+    val qualified = qualifier?.let { name ->
+        options.filter { candidate ->
+            candidate.name == "$name::${site.name}" ||
+                candidate.name.endsWith("::$name::${site.name}") ||
+                candidate.path.substringAfterLast('/').substringBeforeLast('.') == name
+        }
+    }.orEmpty()
+    val local = options.filter { it.path == symbol.path }
+    val moduleLocal = local.filter { ownerOf(it).isEmpty() }
+    val localQualifier = site.qualifier == null || site.qualifier in LOCAL_QUALIFIERS
+    return when {
+        qualified.size == 1 -> qualified.first() to 1.0
+        site.qualifier == "Self" -> typedMethods(options, owner, site.name).singleOrNull()?.let { it to 0.9 }
+        site.qualifier in LOCAL_QUALIFIERS && moduleLocal.size == 1 -> moduleLocal.first() to 0.9
+        localQualifier && local.size == 1 -> local.first() to if (ownerOf(local.first()) == symbol.name) 0.95 else 0.9
+        localQualifier && options.size == 1 -> options.first() to 0.35
+        else -> null
+    }
 }
 
 private fun callNames(body: String): List<String> = callSites(body).map { it.name }
@@ -380,6 +439,7 @@ private fun callSites(body: String): List<CallSite> {
     val found = mutableListOf<CallSite>()
     val token = StringBuilder()
     var qualifier: String? = null
+    var receiver: String? = null
     var method = false
     var index = 0
     while (index < body.length) {
@@ -388,17 +448,27 @@ private fun callSites(body: String): List<CallSite> {
             token.append(c)
         } else {
             if (token.length >= 2 && c == '(') {
-                found += CallSite(token.toString(), qualifier, method)
+                found += CallSite(token.toString(), qualifier, receiver, method)
             }
             if (c == ':' && body.getOrNull(index + 1) == ':' && token.isNotEmpty()) {
                 qualifier = token.toString()
+                receiver = null
                 method = false
                 token.clear()
                 index += 2
                 continue
             }
-            method = c == '.'
-            if (c != ':' && c != '.') qualifier = null
+            if (c == '.' && token.isNotEmpty()) {
+                receiver = token.toString()
+                qualifier = null
+                method = true
+                token.clear()
+                index++
+                continue
+            }
+            method = false
+            receiver = null
+            if (c != ':') qualifier = null
             token.clear()
         }
         index++
