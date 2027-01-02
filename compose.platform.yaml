@@ -1,0 +1,16 @@
+services:
+  platform:
+    image: eclipse-temurin:21-jdk
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - platform-data:/data
+    command: >
+      bash -lc "./gradlew :platform:installDist &&
+      ./platform/build/install/autodev4-platform/bin/autodev4-platform
+      --data-dir /data --host 0.0.0.0 --port 8080 --faux"
+    ports:
+      - "8080:8080"
+
+volumes:
+  platform-data:

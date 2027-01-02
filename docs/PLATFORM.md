@@ -14,6 +14,14 @@ export AUTODEV4_PLATFORM="$PWD/platform/build/install/autodev4-platform/bin/auto
 
 `--faux` 使用本地固定回复，便于无模型密钥时验收控制面。生产环境去掉该开关，并在组织中配置模型供应商与密钥。`--allow-private-network` 仅用于本地测试 webhook 与 MCP。
 
+也可以用 Compose 启动同一入口：
+
+```sh
+docker compose -f compose.platform.yaml up --build
+```
+
+示例配置见 [`examples/platform-agent/agent.json`](../examples/platform-agent/agent.json)。
+
 打开 [http://127.0.0.1:8080](http://127.0.0.1:8080) 使用控制台。首次部署调用 `POST /api/v1/bootstrap`。
 
 ## 机器

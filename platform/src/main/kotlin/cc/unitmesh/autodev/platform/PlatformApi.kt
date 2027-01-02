@@ -176,6 +176,23 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val body = call.receive<JsonObject>()
             call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text")!!, body.str("delivery_mode") ?: "queued", body.obj("actor")))
         }
+        get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.project(principal, call.parameters["project"]!!)
+            call.respond(JsonArray(service.store.list("input", projectId = call.parameters["project"]).filter { it.data.str("agent_id") == call.parameters["agent"] && it.data.str("state") == "queued" }.map { it.data }))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/cancel") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.project(principal, call.parameters["project"]!!)
+            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
+            service.store.put("input", input.id, JsonObject(input.data + ("state" to JsonPrimitive("canceled"))), input.orgId, input.projectId)
+            call.respond(jsonOf("id" to input.id, "state" to "canceled"))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text")!!, "steering", body.obj("actor")))
+        }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(runtime.changeConfig(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.receive<JsonObject>().str("config_id")!!))

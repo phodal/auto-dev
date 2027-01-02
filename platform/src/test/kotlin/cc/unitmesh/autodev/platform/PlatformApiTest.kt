@@ -103,6 +103,20 @@ class PlatformApiTest {
             setBody("""{"url":"http://127.0.0.1:9/hook","secret":"s","event_types":["agent_input"]}""")
         }
         assertEquals(HttpStatusCode.OK, webhook.status)
+        val denied = compileAgentConfig(parseConfigSource("""{"instruction":"x","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{"permission":{"mode":"always_deny"}}}}""", "json"))
+        assertEquals("always_deny", denied.tools.getValue("web_fetch").permission)
+        val skill = client.post("/api/v1/orgs/$org/skills") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"name":"review","description":"Review changes","body":"Read the diff first."}""")
+        }
+        assertEquals(HttpStatusCode.OK, skill.status)
+        val cron = client.post("/api/v1/orgs/$org/projects/$project/cron-triggers") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"cron":"0 9 * * 1-5","timezone":"UTC","agent_id":"$agentId","message":"daily"}""")
+        }
+        assertEquals(HttpStatusCode.OK, cron.status)
         delay(10)
         runtime.close()
         store.close()

@@ -74,7 +74,9 @@ class PlatformRuntime(
         }
         val view = supervisor.submit(agentId, agent.data.str("principal")!!, requestId, payload)
             ?: throw PlatformException(404, "Agent session is not provisioned")
+        service.store.put("input", requestId, jsonOf("id" to requestId, "agent_id" to agentId, "text" to payload, "mode" to mode, "state" to "queued"), agent.orgId, projectId)
         event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to mode, "actor" to actor))
+        exportTrace(agentId)
         return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agentId)
     }
 
@@ -340,6 +342,17 @@ class PlatformRuntime(
     }
 
     fun trace(agentId: String) = traces[agentId].orEmpty()
+
+    private suspend fun exportTrace(agentId: String) {
+        val agent = service.store.get("agent", agentId) ?: return
+        val exporters = service.store.list("otel", agent.orgId)
+        if (exporters.isEmpty()) return
+        val body = jsonOf("resourceSpans" to listOf(jsonOf("agent_id" to agentId, "spans" to trace(agentId)))).toString()
+        exporters.forEach { exporter ->
+            val endpoint = exporter.data.str("endpoint") ?: return@forEach
+            runCatching { http.postJson(endpoint, body, allowPrivate = service.allowPrivateNetwork) }
+        }
+    }
 
     private fun agent(principal: Principal, projectId: String, agentId: String): Record {
         service.project(principal, projectId)
