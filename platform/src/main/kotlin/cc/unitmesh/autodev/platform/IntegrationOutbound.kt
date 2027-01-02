@@ -104,27 +104,14 @@ private fun resolveIntegrationTarget(
 ): JsonObject {
     val merged = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
     settings.forEach { (key, value) -> merged[key] = value }
-    thread?.forEach { (key, value) ->
-        val text = (value as? JsonPrimitive)?.content
-        if (key != "integration_id" && key != "kind" && !text.isNullOrBlank() && text != "null") merged[key] = value
-    }
-    if (target != null) {
-        val requestedIntegration = target.str("integration_id") ?: target.str("integration")
-        if (!requestedIntegration.isNullOrBlank() &&
-            requestedIntegration != integration.id &&
-            requestedIntegration != integration.data.str("name")
-        ) {
-            throw PlatformException(403, "Target is outside the current integration")
-        }
-        listOf("channel", "channel_id", "thread_ts", "message_id", "issue_number", "pull_number", "comment_id").forEach { key ->
-            val requested = target.str(key) ?: return@forEach
-            val allowed = setOfNotNull(settings.str(key), thread?.str(key), merged[key]?.let { (it as? JsonPrimitive)?.content })
-            if (allowed.isNotEmpty() && requested !in allowed) {
-                throw PlatformException(403, "Target is outside the current integration")
-            }
-            merged[key] = JsonPrimitive(requested)
+    // Apply inbound thread context only for the integration that produced it.
+    if (thread?.str("integration_id") == integration.id) {
+        thread.forEach { (key, value) ->
+            val text = (value as? JsonPrimitive)?.content
+            if (key != "integration_id" && key != "kind" && !text.isNullOrBlank() && text != "null") merged[key] = value
         }
     }
+    // Model-provided target fields are ignored. Destination comes from verified inbound context or fixed settings.
     return JsonObject(merged)
 }
 

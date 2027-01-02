@@ -25,19 +25,42 @@ object Integrations {
                 "thread_ts" to (body.obj("event")?.str("thread_ts") ?: body.obj("event")?.str("ts") ?: body.str("thread_ts") ?: body.str("ts")),
             ),
         )
-        "discord_thread", "discord" -> IntegrationEvent(
-            text = body.str("content") ?: body.obj("d")?.str("content") ?: body.str("text") ?: body.toString(),
-            actor = jsonOf(
-                "provider" to "discord",
-                "provider_user_id" to (body.obj("author")?.str("id") ?: body.obj("d")?.obj("author")?.str("id") ?: "unknown"),
-                "display_name" to (body.obj("author")?.str("username") ?: "discord-user"),
-            ),
-            kind = "discord_thread",
-            thread = jsonOf(
-                "channel_id" to (body.str("channel_id") ?: body.obj("d")?.str("channel_id")),
-                "message_id" to (body.str("id") ?: body.obj("d")?.str("id")),
-            ),
-        )
+        "discord_thread", "discord" -> {
+            val interaction = isDiscordInteraction(body)
+            IntegrationEvent(
+                text = body.str("content")
+                    ?: body.obj("d")?.str("content")
+                    ?: body.obj("data")?.str("name")
+                    ?: body.str("text")
+                    ?: body.toString(),
+                actor = jsonOf(
+                    "provider" to "discord",
+                    "provider_user_id" to (
+                        body.obj("author")?.str("id")
+                            ?: body.obj("member")?.obj("user")?.str("id")
+                            ?: body.obj("user")?.str("id")
+                            ?: body.obj("d")?.obj("author")?.str("id")
+                            ?: "unknown"
+                        ),
+                    "display_name" to (
+                        body.obj("author")?.str("username")
+                            ?: body.obj("member")?.obj("user")?.str("username")
+                            ?: body.obj("user")?.str("username")
+                            ?: "discord-user"
+                        ),
+                ),
+                kind = "discord_thread",
+                thread = jsonOf(
+                    "channel_id" to (body.str("channel_id") ?: body.obj("d")?.str("channel_id")),
+                    "message_id" to if (interaction) {
+                        body.obj("message")?.str("id")
+                    } else {
+                        body.str("id") ?: body.obj("d")?.str("id")
+                    },
+                    "interaction" to interaction,
+                ),
+            )
+        }
         "github_pr", "github" -> IntegrationEvent(
             text = body.str("text")
                 ?: body.obj("pull_request")?.str("title")
@@ -58,11 +81,27 @@ object Integrations {
                         ?: body.obj("issue")?.str("number")
                         ?: body.obj("pull_request")?.str("number")
                     ),
-                "comment_id" to (body.obj("comment")?.int("id")?.toString() ?: body.obj("comment")?.str("id")),
-                "review_comment" to (body.obj("comment")?.str("pull_request_review_id") != null || body.obj("comment")?.int("pull_request_review_id") != null),
+                "comment_id" to (
+                    body.obj("comment")?.int("in_reply_to_id")?.toString()
+                        ?: body.obj("comment")?.str("in_reply_to_id")
+                        ?: body.obj("comment")?.int("id")?.toString()
+                        ?: body.obj("comment")?.str("id")
+                    ),
+                "review_comment" to (
+                    body.obj("comment")?.str("pull_request_review_id") != null ||
+                        body.obj("comment")?.int("pull_request_review_id") != null ||
+                        body.obj("comment")?.str("in_reply_to_id") != null ||
+                        body.obj("comment")?.int("in_reply_to_id") != null
+                    ),
             ),
         )
         else -> IntegrationEvent(body.str("text") ?: body.str("message") ?: body.toString(), body.obj("actor"), "custom")
+    }
+
+    fun isDiscordInteraction(body: JsonObject): Boolean {
+        if (body.str("token").isNullOrBlank() && body.obj("data") == null) return false
+        val type = body.int("type") ?: body.str("type")?.toIntOrNull()
+        return type != null && type in 1..5
     }
 
     fun verifySlack(secret: String, timestamp: String?, signature: String?, body: String, nowSeconds: Long = System.currentTimeMillis() / 1000): Boolean {

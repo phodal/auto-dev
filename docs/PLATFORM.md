@@ -95,7 +95,7 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 `run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。容器机器上的 `run_command` 进入该容器的执行环境，不会在平台宿主机上启动 shell。
 
-Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`，Discord 使用应用公钥校验 Ed25519 签名。入站 `signing_secret` 仍可写在集成 settings 中，也可以改用组织 secret 的 `signing_secret_id`；两者不能同时提供。使用 `signing_secret_id` 时必须先把该 secret grant 给项目，创建和每次验签都会检查授权。验签通过后，平台会保存 Slack `thread_ts`/`ts`、Discord 频道与消息、GitHub issue/PR 评论上下文；该会话随后通过 `int__<name>__post_message` 回复时默认回到原线程。
+Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`，Discord 使用应用公钥校验 Ed25519 签名。入站 `signing_secret` 仍可写在集成 settings 中，也可以改用组织 secret 的 `signing_secret_id`；两者不能同时提供。使用 `signing_secret_id` 时必须先把该 secret grant 给项目，创建和每次验签都会检查授权。由已验签入站事件启动的 Agent，会保存该来源的 Slack `thread_ts`/`ts`、Discord 频道与消息、GitHub issue/PR 评论上下文；该会话随后通过同一集成的 `int__<name>__post_message` 回复时默认回到原线程。只有不是由入站事件启动的 Agent，才使用集成 settings 里的固定频道、仓库和 issue/PR。模型不能通过工具参数改写发送目标。
 
 出站投递由 `int__<name>__post_message` 和平台内部的集成发送路径完成。凭据只通过组织 secret 引用：先 `POST /api/v1/orgs/{org}/secrets` 写入 token 或 webhook 密钥，并声明 `allowed_hosts`，再 grant 给项目，最后在集成 settings 里填写 `secret_id`。平台不会把真实 token 写进事件、工具结果或日志。缺少 `secret_id`、密钥未授权、集成被禁用，或供应商返回失败时，调用显式失败，不会记成已发送。
 

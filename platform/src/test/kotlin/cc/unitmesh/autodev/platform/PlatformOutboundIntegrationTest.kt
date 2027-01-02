@@ -302,19 +302,19 @@ class PlatformOutboundIntegrationTest {
                     fixture.runtime.launch(
                         fixture.owner, fixture.project, config.str("id"), null, "",
                         parsed.actor,
-                        parsed.thread,
+                        parsed.thread?.let { JsonObject(it + ("integration_id" to kotlinx.serialization.json.JsonPrimitive(integration.id))) },
                     )
                 }
                 val agent = fixture.store.get("agent", launched.str("id")!!)!!
                 assertEquals("111.000", agent.data.obj("integration_thread")?.str("thread_ts"))
                 runBlocking { fixture.runtime.postIntegration(integration, "reply", agent) }
                 assertTrue(fake.slackBody.get().contains("111.000"), fake.slackBody.get())
-                val denied = assertFailsWith<PlatformException> {
-                    runBlocking {
-                        fixture.runtime.postIntegration(integration, "nope", agent, jsonOf("thread_ts" to "999.000"))
-                    }
+                runBlocking {
+                    fixture.runtime.postIntegration(integration, "ignored-target", agent, jsonOf("thread_ts" to "999.000", "channel" to "COTHER"))
                 }
-                assertEquals(403, denied.status)
+                assertTrue(fake.slackBody.get().contains("111.000"), fake.slackBody.get())
+                assertFalse(fake.slackBody.get().contains("999.000"), fake.slackBody.get())
+                assertFalse(fake.slackBody.get().contains("COTHER"), fake.slackBody.get())
             }
         }
     }
@@ -343,6 +343,123 @@ class PlatformOutboundIntegrationTest {
             assertEquals(400, traversal.status)
         }
     }
+
+    @Test fun modelTargetAliasesCannotChangeConfiguredDestination() {
+        FakeProvider().use { fake ->
+            withRuntime("outbound-alias", allowPrivate = true) { fixture ->
+                val slack = fixture.configured("slackbot", "slack_thread", jsonOf(
+                    "secret_id" to fixture.tokenSecret("slack-bot-token", fake.host),
+                    "channel_id" to "C123",
+                    "api_base" to fake.base,
+                ))
+                runBlocking {
+                    fixture.runtime.postIntegration(slack, "alias-slack", target = jsonOf("channel" to "COTHER", "thread_ts" to "999.000"))
+                }
+                assertTrue(fake.slackBody.get().contains("C123"), fake.slackBody.get())
+                assertFalse(fake.slackBody.get().contains("COTHER"), fake.slackBody.get())
+                assertFalse(fake.slackBody.get().contains("999.000"), fake.slackBody.get())
+
+                val discord = fixture.configured("discordbot", "discord_thread", jsonOf(
+                    "secret_id" to fixture.tokenSecret("discord-bot-token", fake.host),
+                    "channel" to "999",
+                    "api_base" to fake.base,
+                ))
+                runBlocking {
+                    fixture.runtime.postIntegration(discord, "alias-discord", target = jsonOf("channel_id" to "111", "message_id" to "555"))
+                }
+                assertTrue(fake.discordBody.get().contains("alias-discord"), fake.discordBody.get())
+                assertFalse(fake.discordBody.get().contains("555"), fake.discordBody.get())
+
+                val github = fixture.configured("reviews", "github_pr", jsonOf(
+                    "secret_id" to fixture.tokenSecret("github-token", fake.host),
+                    "owner" to "acme",
+                    "repo" to "app",
+                    "pull_number" to "7",
+                    "api_base" to fake.base,
+                ))
+                runBlocking {
+                    fixture.runtime.postIntegration(github, "alias-github", target = jsonOf("issue_number" to "99"))
+                }
+                assertEquals("/repos/acme/app/issues/7/comments", fake.githubPath.get())
+                assertTrue(fake.githubBody.get().contains("alias-github"), fake.githubBody.get())
+            }
+        }
+    }
+
+    @Test fun githubReviewReplyUsesTopLevelCommentId() {
+        val parsed = Integrations.parse(
+            "github_pr",
+            platformJson.parseToJsonElement(
+                """{"comment":{"id":22,"in_reply_to_id":11,"body":"follow up","pull_request_review_id":3},"pull_request":{"number":7},"repository":{"name":"app","owner":{"login":"acme"}},"sender":{"login":"octo"}}""",
+            ).jsonObject,
+        )
+        assertEquals("11", parsed.thread?.str("comment_id"))
+        assertEquals(true, parsed.thread?.bool("review_comment"))
+    }
+
+    @Test fun discordInteractionDoesNotTreatInteractionIdAsMessageId() {
+        val interaction = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement(
+                """{"id":"interaction-1","type":2,"token":"tok","channel_id":"999","data":{"name":"ask"},"member":{"user":{"id":"U1","username":"dee"}}}""",
+            ).jsonObject,
+        )
+        assertEquals("999", interaction.thread?.str("channel_id"))
+        assertEquals(null, interaction.thread?.str("message_id"))
+        assertEquals(true, interaction.thread?.bool("interaction"))
+
+        val withMessage = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement(
+                """{"id":"interaction-2","type":3,"token":"tok","channel_id":"999","message":{"id":"msg-9"},"data":{"custom_id":"go"}}""",
+            ).jsonObject,
+        )
+        assertEquals("msg-9", withMessage.thread?.str("message_id"))
+
+        val ordinary = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement("""{"id":"msg-1","channel_id":"999","content":"hi","author":{"id":"U1","username":"dee"}}""").jsonObject,
+        )
+        assertEquals("msg-1", ordinary.thread?.str("message_id"))
+        assertEquals(false, ordinary.thread?.bool("interaction"))
+    }
+
+    @Test fun threadContextIsBoundToSourceIntegration() {
+        FakeProvider().use { fake ->
+            withRuntime("outbound-cross-int", allowPrivate = true) { fixture ->
+                val source = fixture.configured("slackbot", "slack_thread", jsonOf(
+                    "secret_id" to fixture.tokenSecret("slack-bot-token", fake.host),
+                    "channel" to "C123",
+                    "api_base" to fake.base,
+                ))
+                val other = fixture.configured("slacktwo", "slack_thread", jsonOf(
+                    "secret_id" to fixture.tokenSecret("slack-bot-token", fake.host),
+                    "channel" to "C999",
+                    "api_base" to fake.base,
+                ))
+                val parsed = Integrations.parse(
+                    "slack_thread",
+                    platformJson.parseToJsonElement("""{"event":{"text":"from slack","user":"U9","channel":"C123","thread_ts":"111.000"}}""").jsonObject,
+                )
+                val config = fixture.service.createConfig(
+                    fixture.owner, fixture.project,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+                    "json",
+                )
+                val launched = runBlocking {
+                    fixture.runtime.launch(
+                        fixture.owner, fixture.project, config.str("id"), null, "",
+                        parsed.actor,
+                        parsed.thread?.let { JsonObject(it + ("integration_id" to kotlinx.serialization.json.JsonPrimitive(source.id))) },
+                    )
+                }
+                val agent = fixture.store.get("agent", launched.str("id")!!)!!
+                runBlocking { fixture.runtime.postIntegration(other, "cross", agent) }
+                assertTrue(fake.slackBody.get().contains("C999"), fake.slackBody.get())
+                assertFalse(fake.slackBody.get().contains("111.000"), fake.slackBody.get())
+            }
+        }
+    }
 }
 
 private fun assertDelivered(fixture: OutboundFixture, integration: Record, text: String) {
@@ -365,6 +482,7 @@ private class FakeProvider(private val status: Int = 200) : AutoCloseable {
     val githubBody = AtomicReference("")
     val githubAuth = AtomicReference("")
     val githubUa = AtomicReference("")
+    val githubPath = AtomicReference("")
     val customBody = AtomicReference("")
     val customSig = AtomicReference("")
 
@@ -384,10 +502,17 @@ private class FakeProvider(private val status: Int = 200) : AutoCloseable {
         }
         server.createContext("/repos/acme/app/issues/7/comments") { exchange ->
             hits.incrementAndGet()
+            githubPath.set(exchange.requestURI.path)
             githubAuth.set(exchange.requestHeaders.getFirst("Authorization").orEmpty())
             githubUa.set(exchange.requestHeaders.getFirst("User-Agent").orEmpty())
             githubBody.set(exchange.requestBody.readBytes().decodeToString())
             respond(exchange, """{"id":1}""", if (status in 200..299) 201 else status)
+        }
+        server.createContext("/repos/acme/app/issues/99/comments") { exchange ->
+            hits.incrementAndGet()
+            githubPath.set(exchange.requestURI.path)
+            githubBody.set(exchange.requestBody.readBytes().decodeToString())
+            respond(exchange, """{"id":99}""", 201)
         }
         server.createContext("/custom") { exchange ->
             hits.incrementAndGet()
