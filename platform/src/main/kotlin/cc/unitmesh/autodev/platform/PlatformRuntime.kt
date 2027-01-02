@@ -168,12 +168,12 @@ class PlatformRuntime(
         if (input.data.str("state") in setOf("queued", "scheduled")) {
             val data = JsonObject(input.data + ("state" to JsonPrimitive("canceled")))
             service.store.put("input", requestId, data, input.orgId, projectId)
-            cancelActiveSubagentInputs(agent(principal, projectId, agentId))
             return jsonOf("id" to requestId, "state" to "canceled")
         }
         if (input.data.str("state") != "delivered") throw PlatformException(409, "Input cannot be canceled")
-        val principalId = agent(principal, projectId, agentId).data.str("principal")!!
-        val canceled = supervisor.cancel(agentId, principalId, requestId)
+        val currentAgent = agent(principal, projectId, agentId)
+        val executing = inputIsActivelyExecuting(currentAgent, input)
+        val canceled = supervisor.cancel(agentId, currentAgent.data.str("principal")!!, requestId)
             ?: throw PlatformException(404, "Input not found")
         val terminal = canceled.status == "CANCELLED"
         val data = JsonObject(input.data + mapOf(
@@ -182,7 +182,7 @@ class PlatformRuntime(
             "cancel_requested" to JsonPrimitive(true),
         ))
         service.store.put("input", requestId, data, input.orgId, projectId)
-        cancelActiveSubagentInputs(agent(principal, projectId, agentId))
+        if (executing) cancelActiveSubagentInputs(currentAgent)
         return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status, "cancel_requested" to true)
     }
 
@@ -1123,6 +1123,17 @@ class PlatformRuntime(
 
     private fun rejectStopped(agent: Record) {
         if (agent.data.str("state") == "stopped") throw PlatformException(409, "Agent is stopped")
+    }
+
+    private suspend fun inputIsActivelyExecuting(agent: Record, input: Record): Boolean {
+        if (input.data.str("state") != "delivered") return false
+        val status = supervisor.status(agent.id, agent.data.str("principal") ?: return false, input.id)?.status
+        if (status == null) return true
+        if (status in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")) return false
+        if (status in setOf("UNKNOWN", "FAILED") && supervisor.audit(agent.id, agent.data.str("principal")!!, input.id) != null) {
+            return false
+        }
+        return true
     }
 
     private suspend fun cancelActiveSubagentInputs(parent: Record) {

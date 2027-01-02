@@ -394,7 +394,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             if (job == null) call.respond(HttpStatusCode.NoContent) else call.respond(jsonOf("id" to job.id, "kind" to job.kind, "payload" to job.payload))
         }
         post("/daemon/v1/cancel") {
-            val machine = service.authenticateMachine(call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ").orEmpty())
+            val machine = service.authenticateMachine(
+                call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ").orEmpty(),
+                touch = false,
+            )
             val job = service.machines.pollCancel(machine.id)
             if (job == null) call.respond(HttpStatusCode.NoContent) else call.respond(jsonOf("id" to job.id, "kind" to job.kind, "payload" to job.payload))
         }

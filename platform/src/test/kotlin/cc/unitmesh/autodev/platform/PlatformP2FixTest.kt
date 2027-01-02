@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -235,6 +236,62 @@ class PlatformP2FixTest {
             fixture.store.get("agent", childRecord.id)
         }
     }
+
+    @Test fun cancellingQueuedParentInputDoesNotCancelRunningSubagent() {
+        withRuntime("autodev-p2-queued-cancel", hang = true) { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            runBlocking {
+                val parent = fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "parent-work")
+                val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+                val draining = launch { fixture.runtime.drainOnce() }
+                try {
+                    withTimeout(3_000) {
+                        while (fixture.store.list("input", projectId = fixture.project).none {
+                                it.data.str("agent_id") == parent.str("id") && it.data.str("state") == "delivered"
+                            }
+                        ) delay(20)
+                    }
+                    val child = fixture.runtime.spawn(parentRecord, compiled, "fork", "child-work")
+                    val queued = fixture.runtime.submit(
+                        fixture.owner, fixture.project, parent.str("id")!!, "req-queued", "later", "enqueue",
+                    )
+                    assertEquals("QUEUED", queued.str("status"))
+                    val childInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == child }
+                    fixture.runtime.cancelInput(fixture.owner, fixture.project, parent.str("id")!!, "req-queued")
+                    assertEquals("canceled", fixture.store.get("input", "req-queued")!!.data.str("state"))
+                    val childAfter = fixture.store.get("input", childInput.id)!!.data
+                    assertTrue(childAfter.str("state") in setOf("queued", "delivered"))
+                    assertTrue(childAfter.str("cancel_requested") != "true")
+                    assertEquals("idle", fixture.store.get("agent", child)!!.data.str("state") ?: "idle")
+                } finally {
+                    draining.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    @Test fun cancelPollAuthenticationDoesNotWriteMachineRow() {
+        val dir = Files.createTempDirectory("autodev-p2-cancel-auth")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val machine = service.createMachine(owner, "cancel-box")
+        val token = machine.str("token")!!
+        service.authenticateMachine(token)
+        val before = store.get("machine", machine.str("id")!!)!!
+        Thread.sleep(5)
+        repeat(20) { service.authenticateMachine(token, touch = false) }
+        val after = store.get("machine", machine.str("id")!!)!!
+        assertEquals(before.updatedAt, after.updatedAt)
+        assertEquals(before.data, after.data)
+        store.close()
+    }
 }
 
 private class RuntimeFixture(
@@ -252,12 +309,13 @@ private class RuntimeFixture(
     }
 }
 
-private fun withRuntime(prefix: String, block: (RuntimeFixture) -> Unit) {
+private fun withRuntime(prefix: String, hang: Boolean = false, block: (RuntimeFixture) -> Unit) {
     val dir = Files.createTempDirectory(prefix)
     val store = PlatformStore.open(dir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
     val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
     val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+        if (hang) awaitCancellation()
         Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
     })
     val boot = service.bootstrap("owner@example.com", "password", "acme")

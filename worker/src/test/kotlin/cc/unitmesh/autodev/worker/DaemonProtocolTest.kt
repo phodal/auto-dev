@@ -170,6 +170,97 @@ class DaemonProtocolTest {
             server.stop(100, 1_000)
         }
     }
+
+    @Test fun shortFileJobsDoNotPollCancel() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-no-cancel-poll")
+        val token = "mdt_nocancel_fixture"
+        val results = ConcurrentLinkedQueue<String>()
+        val pending = ConcurrentLinkedQueue<String>()
+        pending += """{"id":"job-write","kind":"files.write","payload":{"path":"note.txt","content":"ok"}}"""
+        val cancelPolls = java.util.concurrent.atomic.AtomicInteger()
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/daemon/v1/connect") {
+                    call.respondText("""{"machine_id":"mch","poll_seconds":1}""", ContentType.Application.Json)
+                }
+                post("/daemon/v1/poll") {
+                    val job = pending.poll()
+                    if (job == null) call.respond(HttpStatusCode.NoContent) else call.respondText(job, ContentType.Application.Json)
+                }
+                post("/daemon/v1/cancel") {
+                    cancelPolls.incrementAndGet()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+                post("/daemon/v1/jobs/{id}/result") {
+                    results += call.receiveText()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val daemon = async { runDaemon("http://127.0.0.1:$port", token, workspace, allowShell = false) }
+        try {
+            withTimeout(8_000) { while (results.isEmpty()) delay(20) }
+            delay(150)
+            assertEquals(0, cancelPolls.get())
+            assertEquals("ok", Files.readString(workspace.resolve("note.txt")))
+        } finally {
+            daemon.cancelAndJoin()
+            server.stop(100, 1_000)
+        }
+    }
+
+    @Test fun cancelAckSurvivesFastProcessExit() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-cancel-ack")
+        val token = "mdt_ack_fixture"
+        val results = ConcurrentLinkedQueue<String>()
+        val pending = ConcurrentLinkedQueue<String>()
+        pending += """{"id":"job-run","kind":"process.run","payload":{"command":"sleep 20","callId":"c-ack"}}"""
+        val started = AtomicBoolean(false)
+        val cancelOffered = AtomicBoolean(false)
+        val ackPosted = AtomicBoolean(false)
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/daemon/v1/connect") {
+                    call.respondText("""{"machine_id":"mch","poll_seconds":1}""", ContentType.Application.Json)
+                }
+                post("/daemon/v1/poll") {
+                    val job = pending.poll()
+                    if (job == null) call.respond(HttpStatusCode.NoContent) else {
+                        started.set(true)
+                        call.respondText(job, ContentType.Application.Json)
+                    }
+                }
+                post("/daemon/v1/cancel") {
+                    if (started.get() && cancelOffered.compareAndSet(false, true)) {
+                        call.respondText(
+                            """{"id":"job-cancel","kind":"process.cancel","payload":{"callId":"c-ack"}}""",
+                            ContentType.Application.Json,
+                        )
+                    } else call.respond(HttpStatusCode.NoContent)
+                }
+                post("/daemon/v1/jobs/{id}/result") {
+                    if (call.parameters["id"] == "job-cancel") {
+                        delay(300)
+                        ackPosted.set(true)
+                    }
+                    results += call.parameters["id"] + ":" + call.receiveText()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val daemon = async { runDaemon("http://127.0.0.1:$port", token, workspace, allowShell = true) }
+        try {
+            withTimeout(8_000) { while (!ackPosted.get()) delay(20) }
+            assertTrue(results.any { it.startsWith("job-cancel:") })
+        } finally {
+            daemon.cancelAndJoin()
+            server.stop(100, 1_000)
+        }
+    }
 }
 
 private fun runDaemonMain(workspace: Path?, token: String?): Pair<Int, String> {

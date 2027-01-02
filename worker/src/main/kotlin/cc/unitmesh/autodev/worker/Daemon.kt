@@ -16,10 +16,12 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -66,34 +68,36 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                             }
                         }
                     }
-                    val cancels = launch {
+                    val cancels = if (job.str("kind") == "process.run") launch {
                         while (isActive) {
                             delay(50)
                             try {
                                 val response = client.post("$baseUrl/daemon/v1/cancel") { header("Authorization", "Bearer $token") }
                                 if (response.status == HttpStatusCode.NoContent) continue
                                 val cancelJob = json.parseToJsonElement(response.bodyAsText()).jsonObject
-                                val cancelResult = executeDaemonJob(
-                                    cancelJob.str("kind")!!, cancelJob["payload"]!!.jsonObject, files, search, process, running,
-                                )
-                                try {
-                                    client.post("$baseUrl/daemon/v1/jobs/${cancelJob.str("id")}/result") {
-                                        header("Authorization", "Bearer $token")
-                                        contentType(ContentType.Application.Json)
-                                        setBody(cancelResult.toString())
+                                withContext(NonCancellable) {
+                                    val cancelResult = executeDaemonJob(
+                                        cancelJob.str("kind")!!, cancelJob["payload"]!!.jsonObject, files, search, process, running,
+                                    )
+                                    try {
+                                        client.post("$baseUrl/daemon/v1/jobs/${cancelJob.str("id")}/result") {
+                                            header("Authorization", "Bearer $token")
+                                            contentType(ContentType.Application.Json)
+                                            setBody(cancelResult.toString())
+                                        }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        // Result post can retry on the next cancel poll if needed.
                                     }
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (_: Exception) {
-                                    // Result post can retry on the next cancel poll if needed.
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
-                                // Keep listening while the current job is still running.
+                                // Keep listening while the current process job is still running.
                             }
                         }
-                    }
+                    } else null
                     try {
                         executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
                     } catch (cancelled: CancellationException) {
@@ -102,7 +106,7 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                         buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
                     } finally {
                         heartbeat.cancel()
-                        cancels.cancel()
+                        cancels?.cancel()
                     }
                 }
                 var submitted = false
