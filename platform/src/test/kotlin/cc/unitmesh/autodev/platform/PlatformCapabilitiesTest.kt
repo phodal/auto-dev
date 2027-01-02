@@ -87,7 +87,8 @@ class PlatformCapabilitiesTest {
         val events = client.get("/api/v1/orgs/$org/projects/$project/agents/$agentId/events") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }.bodyAsText()
-        assertTrue(events.contains("attachment") || events.contains("shot.png") || events.contains("agent_input"))
+        assertTrue(events.contains("shot.png"))
+        assertTrue(events.contains("Lin") || events.contains("U1"))
 
         val switched = runtime.switchMachine(store.get("agent", agentId)!!, machineB.str("id")!!)
         assertEquals(machineB.str("id"), switched.str("machine_id"))

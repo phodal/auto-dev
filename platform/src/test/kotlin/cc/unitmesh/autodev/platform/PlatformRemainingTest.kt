@@ -135,7 +135,7 @@ class PlatformRemainingTest {
         val tools = PlatformTools(service, runtime, HttpFetch(true)).registrations(agentRecord, compiled)
         assertTrue(tools.any { it.tool.name == "mcp__docs__echo" })
         val mcpResult = tools.first { it.tool.name == "mcp__docs__echo" }.tool.execute("t", jsonOf("q" to "hi"), cc.unitmesh.autodev.ai.AbortSignal()) { }
-        assertTrue(mcpResult.toString().contains("mcp-ok") || mcpAuth.get().contains("mcp-token"))
+        assertTrue(mcpResult.toString().contains("mcp-ok"))
         assertEquals("Bearer mcp-token", mcpAuth.get())
 
         val fetched = HttpFetch(true).get("http://127.0.0.1:${page.address.port}/page").second
@@ -165,10 +165,10 @@ class PlatformRemainingTest {
             header(HttpHeaders.Authorization, "Bearer $token")
         }
         assertEquals(HttpStatusCode.OK, stream.status)
-        assertTrue(stream.bodyAsText().contains("agent_created") || stream.bodyAsText().contains("agent_input"))
+        assertTrue(stream.bodyAsText().contains("agent_created"))
 
         runtime.drainOnce()
-        assertTrue(otel.get().contains("resourceSpans") || store.list("otel", org).isNotEmpty())
+        assertTrue(otel.get().contains("resourceSpans"))
 
         val later = System.currentTimeMillis() + 60_000
         authed("/api/v1/orgs/$org/projects/$project/agents/${agent.str("id")}/inputs", """{"request_id":"later1","text":"timed","deliver_at":$later}""")
@@ -219,8 +219,9 @@ class PlatformRemainingTest {
             )
             runtime.drainOnce()
         }
-        val askEvents = authed("/api/v1/orgs/$org/projects/$project/agents/${askAgent.str("id")}/events").bodyAsText()
-        assertTrue(askEvents.contains("agent_input") || askEvents.contains("hello-from-local-page") || askEvents.contains("done"))
+        val askStatus = runtime.supervisor.status(askAgent.str("id")!!, boot.str("user_id")!!, store.list("input", projectId = project).last { it.data.str("agent_id") == askAgent.str("id") }.id)
+        assertEquals("done", askStatus?.answer)
+        assertTrue(store.list("interaction", projectId = project).none { it.data.str("agent_id") == askAgent.str("id") && it.data.str("tool") == "web_fetch" })
 
         page.stop(0)
         runtime.close()

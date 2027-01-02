@@ -144,7 +144,7 @@ class PlatformCoverageTest {
         val child = runtime.spawn(agentRecord, compiled, "fork", "investigate")
         runtime.messageAgent(agentRecord, child, "please continue")
         val childView = runtime.readAgent(agentRecord, child)
-        assertTrue(childView.contains("please continue") || childView.contains("investigate"))
+        assertTrue(childView.contains("please continue"))
         runtime.stopAgent(agentRecord, child)
 
         runtime.close()
@@ -246,7 +246,8 @@ class PlatformCoverageTest {
                 runtime.drainOnce()
             }
             val output = captured.toString()
-            assertTrue(output.contains("follow-up") || store.list("input").any { it.data.str("text") == "follow-up" })
+            assertTrue(store.list("input").any { it.data.str("text") == "follow-up" })
+            assertTrue(output.contains("follow-up"))
         } finally {
             System.setIn(previousIn)
             System.setOut(previousOut)

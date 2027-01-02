@@ -121,7 +121,7 @@ class PlatformContractTest {
             authed("/api/v1/orgs/$org/projects/$project/agents", """{"config":"${config2.str("id")}"}""").bodyAsText()
         ).jsonObject
         runtime.messageAgent(agentRecord, peer.str("id")!!, "please review")
-        assertTrue(runtime.readAgent(agentRecord, peer.str("id")!!).contains("please review") || store.events(peer.str("id")!!).isNotEmpty())
+        assertTrue(runtime.readAgent(agentRecord, peer.str("id")!!).contains("please review"))
 
         val pool = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/machine-pools", """{"name":"local-pool","provider":"local"}""").bodyAsText()).jsonObject
         val created = runtime.createPoolMachine(agentRecord, pool.str("id"))
@@ -147,6 +147,8 @@ class PlatformContractTest {
 
         val parsed = Integrations.parse("discord_thread", platformJson.parseToJsonElement("""{"content":"hi","author":{"id":"1","username":"a"}}""").jsonObject)
         assertEquals("hi", parsed.text)
+        assertEquals("discord", parsed.actor?.str("provider"))
+        assertEquals("1", parsed.actor?.str("provider_user_id"))
 
         runtime.close()
         store.close()

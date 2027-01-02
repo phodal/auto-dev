@@ -63,8 +63,9 @@ class PlatformRuntimeToolsTest {
 
         val started = runtime.runCommand(agentRecord, jsonOf("command" to "echo background-ok", "wait_ms" to 0))
         val processId = platformJson.parseToJsonElement(started).jsonObject.str("process_id")!!
-        waitUntil(3_000) { runtime.processState(processId).contains("background-ok") || runtime.processState(processId).contains("exited") }
-        assertTrue(runtime.processState(processId).contains("background-ok") || runtime.listProcesses(agentRecord).isNotEmpty())
+        waitUntil(3_000) { runtime.processState(processId).contains("background-ok") }
+        assertTrue(runtime.processState(processId).contains("background-ok"))
+        assertTrue(runtime.listProcesses(agentRecord).isNotEmpty())
         runtime.watchProcess(processId, "background")
         runtime.stopProcess(processId)
 
@@ -99,8 +100,11 @@ class PlatformRuntimeToolsTest {
         Maintenance(service, runtime, HttpFetch(true)).runOnce()
         delay(50)
         Maintenance(service, runtime, HttpFetch(true)).runOnce()
+        delay(50)
+        Maintenance(service, runtime, HttpFetch(true)).runOnce()
         server.stop(0)
-        assertTrue(received.get().contains("agent_input") || store.list("webhook_delivery").any { it.data.str("state") == "delivered" })
+        assertTrue(received.get().contains("agent_input"))
+        assertTrue(store.list("webhook_delivery").any { it.data.str("state") == "delivered" })
 
         val scheduleId = runtime.schedule(agentRecord, "later", 0)
         Maintenance(service, runtime, HttpFetch(true)).runOnce(System.currentTimeMillis() + 1_000)
