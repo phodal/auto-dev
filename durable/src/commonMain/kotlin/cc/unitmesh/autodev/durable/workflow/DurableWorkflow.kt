@@ -180,7 +180,10 @@ class DurableWorkflow(
     suspend fun abandonUnknown(): Checkpoint = store.commit(lease) {
         val current = load()
         if (current.status.terminal) return@commit current
-        save(current.copy(status = RunStatus.UNKNOWN, untilMillis = null))
+        val step = plan.phases.single { it.key == current.phase } as? Phase.Step
+        val uncertain = current.status in setOf(RunStatus.RUNNING, RunStatus.VERIFYING) &&
+            step?.replay == ReplayPolicy.AT_MOST_ONCE
+        save(current.copy(status = if (uncertain) RunStatus.UNKNOWN else RunStatus.CANCELLED, untilMillis = null))
     }
 
     private fun DurableTransaction.enter(state: Checkpoint, next: Phase?): Checkpoint {

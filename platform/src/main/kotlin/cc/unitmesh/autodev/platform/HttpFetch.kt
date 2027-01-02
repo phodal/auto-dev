@@ -78,13 +78,27 @@ internal fun pinnedExchange(
                 socket.getOutputStream().write(request.toByteArray())
                 if (payload.isNotEmpty()) socket.getOutputStream().write(payload)
                 socket.getOutputStream().flush()
-                return readHttpResponse(socket.getInputStream().readBytes())
+                return readHttpResponse(readBounded(socket.getInputStream(), 1_048_576))
             }
         } catch (failure: Exception) {
             last = failure
         }
     }
     throw last ?: IllegalStateException("No reachable address for $url")
+}
+
+private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        total += n
+        require(total <= limit) { "HTTP response exceeds $limit bytes" }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
 }
 
 private fun readHttpResponse(bytes: ByteArray): Pair<Int, String> {

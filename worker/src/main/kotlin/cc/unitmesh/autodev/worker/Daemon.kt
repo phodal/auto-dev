@@ -115,6 +115,7 @@ internal suspend fun executeDaemonJob(
         "files.read" -> buildJsonObject { put("ok", true); put("content", files.read(payload.str("path")!!, context)) }
         "files.readBytes" -> buildJsonObject { put("ok", true); put("content", Base64.getEncoder().encodeToString(files.readBytes(payload.str("path")!!, context))) }
         "files.write" -> {
+            context.checkActive()
             files.write(payload.str("path")!!, payload.str("content").orEmpty(), payload.str("expected"), context)
             buildJsonObject { put("ok", true) }
         }
@@ -153,7 +154,10 @@ internal suspend fun executeDaemonJob(
             val shell = process ?: throw IllegalStateException("Shell is disabled on this machine")
             val output = StringBuilder()
             try {
-                val code = shell.run(payload.str("command")!!, payload.str("timeout")?.toDoubleOrNull(), context) { output.append(it) }
+                val limit = 16_384
+                val code = shell.run(payload.str("command")!!, payload.str("timeout")?.toDoubleOrNull(), context) { chunk ->
+                    if (output.length < limit) output.append(chunk.take(limit - output.length))
+                }
                 buildJsonObject { put("ok", true); put("exitCode", code); put("output", output.toString()) }
             } finally {
                 running.remove(callId)

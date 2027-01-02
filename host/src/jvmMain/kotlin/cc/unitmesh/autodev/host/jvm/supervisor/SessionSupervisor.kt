@@ -103,6 +103,10 @@ class SessionSupervisor(
             withContext(Dispatchers.IO) {
                 open(spec).use { session ->
                     val workflow = workflow(spec, session.lease, entry)
+                    val head = store.dueHead(session.lease)
+                    if (checkpoint(entry) == null && head?.requestId != entry.requestId) {
+                        return@use view(entry)
+                    }
                     if (checkpoint(entry) == null) {
                         workflow.start(buildJsonObject {
                             put("position", entry.position)
@@ -157,6 +161,7 @@ class SessionSupervisor(
                         mergeReceiptAudit(previousAudit, requestId, outcome, pending),
                     )
                     updateInbox(entry.position, finished = true)
+                    retireActiveSubmission(sessionId, requestId)
                 }
                 view(checkNotNull(store.inboxEntry(sessionId, requestId)))
             }
@@ -281,8 +286,10 @@ class SessionSupervisor(
             when (state.status) {
                 RunStatus.WAITING -> updateInbox(entry.position, checkNotNull(state.untilMillis))
                 RunStatus.UNKNOWN, RunStatus.FAILED -> updateInbox(entry.position)
-                RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.DENIED, RunStatus.TIMED_OUT ->
+                RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.DENIED, RunStatus.TIMED_OUT -> {
                     updateInbox(entry.position, finished = true)
+                    retireActiveSubmission(entry.sessionId, entry.requestId)
+                }
                 else -> updateInbox(entry.position, timestampMillis)
             }
         },
@@ -425,6 +432,11 @@ class SessionSupervisor(
             retireSupersededModels(request, attempt)
         }
     }
+}
+
+private fun DurableTransaction.retireActiveSubmission(sessionId: String, requestId: String) {
+    val active = document(activeSubmission(sessionId)) ?: return
+    if (active.string("requestId") == requestId) putDocument(activeSubmission(sessionId), null)
 }
 
 /** Check the signed, final arguments of interrupted effects before allowing any further model request. */

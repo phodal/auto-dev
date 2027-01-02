@@ -38,7 +38,7 @@ fun compileAgentConfig(source: JsonObject): CompiledAgentConfig {
     source.obj("tools")?.forEach { (name, value) ->
         val spec = value as? JsonObject ?: throw IllegalArgumentException("tools.$name must be an object")
         if (spec.str("type") == "custom") custom[name] = spec
-        val permission = spec.obj("permission")?.str("mode") ?: spec.str("permission") ?: defaultPermission(name)
+        val permission = permissionOf(name, spec)
         require(permission in permissionModes) { "Unsupported permission mode for $name" }
         tools[name] = ToolPolicy(spec.bool("enabled") != false, permission, spec.bool("deferred") == true)
     }
@@ -72,6 +72,16 @@ fun compileAgentConfig(source: JsonObject): CompiledAgentConfig {
         customTools = custom,
         source = source,
     )
+}
+
+private fun permissionOf(name: String, spec: JsonObject): String {
+    val raw = spec["permission"] ?: return defaultPermission(name)
+    val mode = when (raw) {
+        is JsonObject -> raw.str("mode")
+        is JsonPrimitive -> if (raw.isString) raw.content else null
+        else -> null
+    } ?: throw IllegalArgumentException("tools.$name.permission must be a supported string or object with a string mode")
+    return mode
 }
 
 private fun defaultPermission(name: String) = when (name) {

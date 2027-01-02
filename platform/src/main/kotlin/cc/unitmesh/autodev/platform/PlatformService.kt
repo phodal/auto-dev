@@ -25,6 +25,7 @@ class PlatformService(
     val machines: MachineHub,
     val dataDir: Path,
     val allowPrivateNetwork: Boolean = false,
+    val allowLocalShell: Boolean = true,
 ) {
     fun bootstrap(email: String, password: String, orgName: String): JsonObject {
         require(store.list("user").isEmpty()) { "Platform is already bootstrapped" }
@@ -204,10 +205,12 @@ class PlatformService(
     fun authenticateMachine(token: String): Record {
         val machine = store.find("machine") { it.data.str("token_hash") == sha256Hex(token) }
             ?: throw PlatformException(401, "Invalid machine token")
-        if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine is disabled")
-        machines.heartbeat(machine.id)
-        store.put("machine", machine.id, JsonObject(machine.data + ("connection_state" to JsonPrimitive("online"))), machine.orgId)
-        return machine
+        val updated = store.update("machine", machine.id) { current ->
+            if (current.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine is disabled")
+            JsonObject(current.data + ("connection_state" to JsonPrimitive("online")))
+        } ?: throw PlatformException(401, "Invalid machine token")
+        machines.heartbeat(updated.id)
+        return updated
     }
 
     fun createConfig(principal: Principal, projectId: String, source: String, format: String): JsonObject {

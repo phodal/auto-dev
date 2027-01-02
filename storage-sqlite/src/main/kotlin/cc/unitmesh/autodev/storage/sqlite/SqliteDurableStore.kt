@@ -795,6 +795,19 @@ class SqliteDurableStore private constructor(
         }
     }
 
+    override suspend fun unconfirmedReceiptKeys(sessionId: String) = exclusive {
+        connection.prepareStatement(
+            "SELECT attempt_id, call_id FROM receipts WHERE session_id = ? AND result_json IS NULL"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add("${rows.getString("attempt_id")}/${rows.getString("call_id")}")
+                }
+            }
+        }
+    }
+
     override suspend fun listReceipts(sessionId: String): List<DurableReceipt> = exclusive {
         connection.prepareStatement(
             "SELECT attempt_id, call_id, signature, intent_json, result_json FROM receipts WHERE session_id = ?"

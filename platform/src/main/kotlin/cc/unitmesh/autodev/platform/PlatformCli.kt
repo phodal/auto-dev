@@ -52,18 +52,23 @@ suspend fun platformCli(args: List<String>) {
                 val me = platformJson.parseToJsonElement(client.get("$base/api/v1/me") { header("Authorization", "Bearer $token") }.bodyAsText()).jsonObject
                 val project = me.arr("projects").first().jsonObject.str("id")!!
                 val source = Files.readString(Path.of(args.getOrElse(1) { "agent.json" }))
-                val configBody = client.post("$base/api/v1/orgs/$org/projects/$project/agent-configs") {
+                val configResponse = client.post("$base/api/v1/orgs/$org/projects/$project/agent-configs") {
                     header("Authorization", "Bearer $token")
                     contentType(ContentType.Application.Json)
                     setBody("""{"source":${platformJson.encodeToString(kotlinx.serialization.json.JsonPrimitive(source))},"source_format":"json"}""")
-                }.bodyAsText()
+                }
+                val configBody = configResponse.bodyAsText()
+                require(configResponse.status.value in 200..299) { "Config creation failed: $configBody" }
                 val configId = platformJson.parseToJsonElement(configBody).jsonObject.str("id")
+                    ?: error("Config creation failed: $configBody")
                 val launched = client.post("$base/api/v1/orgs/$org/projects/$project/agents") {
                     header("Authorization", "Bearer $token")
                     contentType(ContentType.Application.Json)
                     setBody("""{"config":"$configId","message":${platformJson.encodeToString(kotlinx.serialization.json.JsonPrimitive(args.getOrElse(2) { "开始" }))}}""")
-                }.bodyAsText()
-                println(launched)
+                }
+                val launchedBody = launched.bodyAsText()
+                require(launched.status.value in 200..299) { "Launch failed: $launchedBody" }
+                println(launchedBody)
             }
             "chat" -> {
                 val saved = platformJson.parseToJsonElement(Files.readString(config)).jsonObject

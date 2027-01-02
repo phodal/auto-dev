@@ -33,15 +33,27 @@ class Maintenance(
         service.store.list("machine").forEach { machine ->
             if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id, now)) {
                 service.machines.markOffline(machine.id)
-                service.store.put("machine", machine.id, kotlinx.serialization.json.JsonObject(machine.data + ("connection_state" to JsonPrimitive("offline"))), machine.orgId)
+                service.store.update("machine", machine.id) { current ->
+                    if (current.data.str("lifecycle_state") == "disabled") current.data
+                    else kotlinx.serialization.json.JsonObject(current.data + ("connection_state" to JsonPrimitive("offline")))
+                }
             }
         }
         service.store.list("schedule").filter { it.data.str("state") == "scheduled" && (it.data.long("due_at") ?: Long.MAX_VALUE) <= now }
             .forEach { schedule ->
-                val agent = service.store.get("agent", schedule.data.str("agent_id")!!) ?: return@forEach
-                val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
-                runtime.submit(principal, agent.projectId!!, agent.id, newId("req"), schedule.data.str("message").orEmpty(), "queued")
-                service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + ("state" to JsonPrimitive("delivered"))), schedule.orgId, schedule.projectId)
+                try {
+                    val agent = service.store.get("agent", schedule.data.str("agent_id")!!) ?: return@forEach
+                    val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
+                    runtime.submit(principal, agent.projectId!!, agent.id, newId("req"), schedule.data.str("message").orEmpty(), "queued")
+                    service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + ("state" to JsonPrimitive("delivered"))), schedule.orgId, schedule.projectId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + mapOf(
+                        "state" to JsonPrimitive("failed"),
+                        "last_error" to JsonPrimitive(failure.message ?: "Scheduled message failed"),
+                    )), schedule.orgId, schedule.projectId)
+                }
             }
         service.store.list("cron").filter { it.data.bool("enabled") != false && (it.data.long("next_run_at") ?: Long.MAX_VALUE) <= now }
             .forEach { cron ->
@@ -49,7 +61,7 @@ class Maintenance(
                 try {
                     val principal = Principal("org", cron.orgId!!, cron.orgId, null, "admin")
                     val message = cron.data.str("message").orEmpty()
-                    val agentId = cron.data.str("agent_id")
+                    val agentId = cron.data.str("agent_id")?.takeIf { it.isNotBlank() }
                     if (agentId != null) runtime.submit(principal, projectId, agentId, newId("req"), message, "queued")
                     else runtime.launch(principal, projectId, null, cron.data.str("profile_id"), message)
                     service.store.put("cron", cron.id, kotlinx.serialization.json.JsonObject(cron.data + ("next_run_at" to JsonPrimitive(nextCron(cron.data.str("cron")!!, cron.data.str("timezone") ?: "UTC", now)))), cron.orgId, projectId)

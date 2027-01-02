@@ -35,7 +35,7 @@ fun main(args: Array<String>) = runBlocking {
     }
     val store = PlatformStore.open(options.dataDir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(options.dataDir.resolve("sessions.db"))
-    val service = PlatformService(store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir, options.allowPrivate)
+    val service = PlatformService(store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir, options.allowPrivate, options.allowLocalShell)
     val stream = if (options.faux) ModelStream { _, _ ->
         Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("faux platform reply")))
     } else null
@@ -69,7 +69,7 @@ fun main(args: Array<String>) = runBlocking {
     awaitCancellation()
 }
 
-internal data class PlatformOptions(val dataDir: Path, val host: String, val port: Int, val allowPrivate: Boolean, val faux: Boolean)
+internal data class PlatformOptions(val dataDir: Path, val host: String, val port: Int, val allowPrivate: Boolean, val faux: Boolean, val allowLocalShell: Boolean)
 
 internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
     var dataDir = Path.of(System.getProperty("user.home"), ".autodev4", "platform")
@@ -77,6 +77,7 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
     var port = 8080
     var allowPrivate = false
     var faux = false
+    var allowLocalShell = false
     var index = 0
     while (index < args.size) {
         when (val flag = args[index++]) {
@@ -84,9 +85,10 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
             "--host" -> host = args[index++]
             "--port" -> port = args[index++].toInt()
             "--allow-private-network" -> allowPrivate = true
+            "--allow-local-shell" -> allowLocalShell = true
             "--faux" -> faux = true
             else -> error("Unknown option $flag")
         }
     }
-    return PlatformOptions(dataDir, host, port, allowPrivate, faux)
+    return PlatformOptions(dataDir, host, port, allowPrivate, faux, allowLocalShell)
 }

@@ -40,6 +40,14 @@ class PlatformStore private constructor(private val connection: Connection) : Au
     }
 
     @Synchronized
+    fun update(kind: String, id: String, transform: (Record) -> JsonObject?): Record? {
+        val current = get(kind, id) ?: return null
+        val next = transform(current) ?: return current
+        put(kind, id, next, current.orgId, current.projectId)
+        return get(kind, id)
+    }
+
+    @Synchronized
     fun get(kind: String, id: String): Record? =
         connection.prepareStatement("SELECT kind, id, org_id, project_id, data, updated_at FROM records WHERE kind=? AND id=?").use { statement ->
             statement.setString(1, kind)

@@ -38,8 +38,10 @@ object UrlPolicy {
         ) {
             return true
         }
+        val bytes = address.address
+        // Shared address space 100.64.0.0/10 is not covered by isSiteLocalAddress.
+        if (bytes.size == 4 && bytes[0] == 100.toByte() && (bytes[1].toInt() and 0xc0) == 0x40) return true
         if (address is Inet6Address) {
-            val bytes = address.address
             // Unique local addresses fc00::/7 are not covered by isSiteLocalAddress.
             if (bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc) return true
         }

@@ -41,6 +41,7 @@ class DaemonMachineEnv(
         override suspend fun readBytes(path: String, context: OperationContext) =
             Base64.getDecoder().decode(call("files.readBytes", buildJsonObject { put("path", path) }).str("content").orEmpty())
         override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
+            context.checkActive()
             call("files.write", buildJsonObject { put("path", path); put("content", content); expectedContent?.let { put("expected", it) } })
         }
     }
@@ -95,6 +96,32 @@ class DaemonMachineEnv(
         if (result.bool("ok") == false) throw IllegalStateException(result.str("error") ?: "Machine call failed")
         return result
     }
+}
+
+class LiveMachineEnv(
+    override val target: String,
+    private val resolve: () -> ExecutionEnv,
+) : ExecutionEnv {
+    override val files = object : FileOperations {
+        override suspend fun read(path: String, context: OperationContext) = resolve().files.read(path, context)
+        override suspend fun readBytes(path: String, context: OperationContext) = resolve().files.readBytes(path, context)
+        override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) =
+            resolve().files.write(path, content, expectedContent, context)
+    }
+    override val search = object : SearchOperations {
+        override suspend fun list(path: String, context: OperationContext) = resolve().search.list(path, context)
+        override suspend fun find(path: String, pattern: String, maxResults: Int, context: OperationContext) =
+            resolve().search.find(path, pattern, maxResults, context)
+        override suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext) =
+            resolve().search.grep(path, query, maxResults, context)
+    }
+    override val process = resolve().process?.let {
+        ProcessOperations { command, timeout, context, emit ->
+            val process = resolve().process ?: throw IllegalStateException("Shell is disabled")
+            process.run(command, timeout, context, emit)
+        }
+    }
+    override val capabilities: EnvironmentCapabilities get() = resolve().capabilities
 }
 
 fun interface MachineEnvFactory {

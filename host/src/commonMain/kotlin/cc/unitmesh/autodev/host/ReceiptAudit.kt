@@ -25,8 +25,9 @@ internal suspend fun DurableStore.auditedReceiptKeys(sessionId: String): Set<Str
 }
 
 internal suspend fun DurableStore.hasBlockingUnconfirmedReceipt(sessionId: String): Boolean {
+    if (!hasUnconfirmedReceipt(sessionId)) return false
     val audited = auditedReceiptKeys(sessionId)
-    return listReceipts(sessionId).any { it.result == null && receiptKey(it) !in audited }
+    return unconfirmedReceiptKeys(sessionId).any { it !in audited }
 }
 
 /** Call ids whose unconfirmed receipts a human already audited. Later calls stay blocking. */

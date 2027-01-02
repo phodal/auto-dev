@@ -11,13 +11,17 @@ import cc.unitmesh.autodev.ai.string
 import cc.unitmesh.autodev.ai.textBlock
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
+import io.ktor.utils.io.readRemaining
+import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -41,10 +45,16 @@ class BedrockConverse(
     private val region: String,
     private val sessionToken: String? = null,
 ) : ModelStream, AutoCloseable {
-    private val client = HttpClient(CIO)
+    private val client = HttpClient(CIO) {
+        install(HttpTimeout) {
+            requestTimeoutMillis = 120_000
+            socketTimeoutMillis = 120_000
+        }
+    }
 
     override suspend fun stream(request: ModelRequest, emit: suspend (AssistantFrame) -> Unit): Message {
         val url = bedrockConverseUrl(request.model.fields.string("baseUrl"), region, request.model.id)
+        requireBedrockTransport(url)
         val body = converseBody(request).toString()
         val headers = sign("POST", url, body)
         val response = client.post(url) {
@@ -52,7 +62,7 @@ class BedrockConverse(
             headers.forEach { (key, value) -> header(key, value) }
             setBody(body)
         }
-        val text = response.bodyAsText()
+        val text = response.readBoundedText()
         if (response.status.value !in 200..299) {
             return Message.assistant(request.model, listOf(textBlock(text.take(500))), StopReason.ERROR, error = "Bedrock HTTP ${response.status.value}")
         }
@@ -128,43 +138,53 @@ internal fun converseBody(request: ModelRequest): JsonObject = buildJsonObject {
             })
         }
     }
-    put("messages", buildJsonArray {
-        request.messages.filter { it.role != "system" }.forEach { message ->
-            when (message.role) {
-                "user" -> add(buildJsonObject {
-                    put("role", "user")
-                    put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
-                })
-                "assistant" -> add(buildJsonObject {
-                    put("role", "assistant")
-                    put("content", buildJsonArray {
-                        if (message.text.isNotBlank()) add(buildJsonObject { put("text", message.text) })
-                        message.calls.forEach { call ->
-                            add(buildJsonObject {
-                                putJsonObject("toolUse") {
-                                    put("toolUseId", call.id)
-                                    put("name", call.name)
-                                    put("input", call.arguments)
-                                }
-                            })
-                        }
-                    })
-                })
-                "toolResult" -> add(buildJsonObject {
-                    put("role", "user")
-                    put("content", buildJsonArray {
+    val messages = mutableListOf<JsonObject>()
+    request.messages.filter { it.role != "system" }.forEach { message ->
+        when (message.role) {
+            "user" -> messages += buildJsonObject {
+                put("role", "user")
+                put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
+            }
+            "assistant" -> messages += buildJsonObject {
+                put("role", "assistant")
+                put("content", buildJsonArray {
+                    if (message.text.isNotBlank()) add(buildJsonObject { put("text", message.text) })
+                    message.calls.forEach { call ->
                         add(buildJsonObject {
-                            putJsonObject("toolResult") {
-                                put("toolUseId", message.fields.string("toolCallId").orEmpty())
-                                put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
-                                if (message.fields["isError"] == JsonPrimitive(true)) put("status", "error")
+                            putJsonObject("toolUse") {
+                                put("toolUseId", call.id)
+                                put("name", call.name)
+                                put("input", call.arguments)
                             }
                         })
-                    })
+                    }
                 })
             }
+            "toolResult" -> {
+                val last = messages.lastOrNull()
+                val block = buildJsonObject {
+                    putJsonObject("toolResult") {
+                        put("toolUseId", message.fields.string("toolCallId").orEmpty())
+                        put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
+                        if (message.fields["isError"] == JsonPrimitive(true)) put("status", "error")
+                    }
+                }
+                if (last?.string("role") == "user" && last["content"]?.jsonArray?.any { it.jsonObject.containsKey("toolResult") } == true) {
+                    val merged = last["content"]!!.jsonArray + block
+                    messages[messages.lastIndex] = buildJsonObject {
+                        put("role", "user")
+                        put("content", JsonArray(merged))
+                    }
+                } else {
+                    messages += buildJsonObject {
+                        put("role", "user")
+                        put("content", buildJsonArray { add(block) })
+                    }
+                }
+            }
         }
-    })
+    }
+    put("messages", JsonArray(messages))
 }
 
 internal fun decodeConverse(request: ModelRequest, json: JsonObject): Message {
@@ -183,6 +203,21 @@ internal fun decodeConverse(request: ModelRequest, json: JsonObject): Message {
         else -> if (blocks.any { it.string("type") == "toolCall" }) StopReason.TOOL_USE else StopReason.STOP
     }
     return Message.assistant(request.model, blocks.ifEmpty { listOf(textBlock("")) }, stop)
+}
+
+private fun requireBedrockTransport(url: String) {
+    val uri = URI(url)
+    val host = uri.host?.lowercase().orEmpty()
+    val loopback = host in setOf("127.0.0.1", "localhost", "::1")
+    require(uri.scheme == "https" || (uri.scheme == "http" && loopback)) {
+        "Bedrock requests require HTTPS except on loopback"
+    }
+}
+
+private suspend fun io.ktor.client.statement.HttpResponse.readBoundedText(): String {
+    val bytes = bodyAsChannel().readRemaining(1_048_577).readByteArray()
+    require(bytes.size <= 1_048_576) { "Bedrock response exceeds 1048576 bytes" }
+    return bytes.decodeToString()
 }
 
 private fun hmac(key: ByteArray, value: String): ByteArray {

@@ -145,8 +145,18 @@ class PlatformTools(
         }
         service.store.list("integration", projectId = agent.projectId).forEach { integration ->
             val name = integration.data.str("name") ?: return@forEach
-            add("int__${name}__post_message", Effect.WRITE, platformTool("int__${name}__post_message", "Post a message through $name") { args ->
-                runtime.postIntegration(integration, args.str("text") ?: args.str("message").orEmpty())
+            add("int__${name}__post_message", Effect.WRITE, AgentTool(ToolDeclaration("int__${name}__post_message", "Post a message through $name", buildJsonObject {
+                put("type", "object")
+                put("additionalProperties", true)
+            })) { _, args, _, _ ->
+                try {
+                    ToolResult.text(runtime.postIntegration(integration, args.str("text") ?: args.str("message").orEmpty()))
+                } catch (failure: PlatformException) {
+                    ToolResult(buildJsonObject {
+                        put("content", kotlinx.serialization.json.JsonArray(listOf(cc.unitmesh.autodev.ai.textBlock(failure.message ?: "Integration outbound delivery is unavailable"))))
+                        put("isError", true)
+                    })
+                }
             })
         }
         return tools

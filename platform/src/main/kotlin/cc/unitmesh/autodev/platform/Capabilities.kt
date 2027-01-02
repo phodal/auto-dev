@@ -2,6 +2,8 @@ package cc.unitmesh.autodev.platform
 
 import cc.unitmesh.autodev.host.EnvironmentCapabilities
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -34,17 +36,33 @@ internal fun parseRequiredCapabilities(source: JsonObject?): EnvironmentCapabili
         )
     }
     return EnvironmentCapabilities(
-        historyRecovery = source.bool("history_recovery") == true,
-        logicalRecovery = source.bool("logical_recovery") == true,
-        liveRecovery = source.str("live_recovery")?.also { mode ->
-            if (mode !in setOf("native_session", "semantic_continuation", "none")) {
-                throw PlatformException(400, "Unsupported live_recovery $mode")
-            }
-        } ?: "none",
-        sideEffectSafeRecovery = source.bool("side_effect_safe_recovery") == true,
-        credentialEgress = source.bool("credential_egress") == true,
-        networkIsolation = source.bool("network_isolation") == true,
+        historyRecovery = requiredBool(source, "history_recovery"),
+        logicalRecovery = requiredBool(source, "logical_recovery"),
+        liveRecovery = requiredLiveRecovery(source),
+        sideEffectSafeRecovery = requiredBool(source, "side_effect_safe_recovery"),
+        credentialEgress = requiredBool(source, "credential_egress"),
+        networkIsolation = requiredBool(source, "network_isolation"),
     )
+}
+
+private fun requiredBool(source: JsonObject, key: String): Boolean {
+    if (key !in source) return false
+    val value = source[key] as? JsonPrimitive
+        ?: throw PlatformException(400, "$key must be a boolean")
+    if (value.isString) throw PlatformException(400, "$key must be a boolean")
+    return value.booleanOrNull ?: throw PlatformException(400, "$key must be a boolean")
+}
+
+private fun requiredLiveRecovery(source: JsonObject): String {
+    if ("live_recovery" !in source) return "none"
+    val raw = source["live_recovery"] as? JsonPrimitive
+        ?: throw PlatformException(400, "live_recovery must be a string")
+    if (!raw.isString) throw PlatformException(400, "live_recovery must be a string")
+    val mode = raw.content
+    if (mode !in setOf("native_session", "semantic_continuation", "none")) {
+        throw PlatformException(400, "Unsupported live_recovery $mode")
+    }
+    return mode
 }
 
 internal fun capabilitiesOf(machine: Record): EnvironmentCapabilities =

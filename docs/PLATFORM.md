@@ -12,7 +12,7 @@ export AUTODEV4_PLATFORM="$PWD/platform/build/install/autodev4-platform/bin/auto
 "$AUTODEV4_PLATFORM" --data-dir "$PWD/.tmp/platform" --port 8080 --faux
 ```
 
-`--faux` 使用本地固定回复，便于无模型密钥时验收控制面。生产环境去掉该开关，并在组织中配置模型供应商与密钥。`--allow-private-network` 仅用于本地测试 webhook 与 MCP。
+`--faux` 使用本地固定回复，便于无模型密钥时验收控制面。生产环境去掉该开关，并在组织中配置模型供应商与密钥。`--allow-private-network` 仅用于本地测试 webhook 与 MCP。本地或池机器上的 shell 默认关闭，因为命令会以平台进程用户运行；只有受信任的单租户部署才应加上 `--allow-local-shell`。
 
 也可以用 Compose 启动同一入口：
 

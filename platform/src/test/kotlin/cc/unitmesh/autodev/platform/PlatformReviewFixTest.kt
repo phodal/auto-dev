@@ -225,6 +225,119 @@ class PlatformReviewFixTest {
         sessions.close()
         store.close()
     }
+
+    @Test fun sharedAddressSpaceIsPrivate() {
+        assertFailsWith<IllegalArgumentException> { UrlPolicy.checkPublicHttp("http://100.64.0.1/") }
+        assertFailsWith<IllegalArgumentException> { UrlPolicy.checkPublicHttp("http://100.127.255.254/") }
+    }
+
+    @Test fun malformedPermissionIsRejected() {
+        assertFailsWith<IllegalArgumentException> {
+            compileAgentConfig(parseConfigSource(
+                """{"instruction":"x","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{"permission":{"mode":true}}}}""",
+                "json",
+            ))
+        }
+    }
+
+    @Test fun malformedCapabilityTypesAreRejected() {
+        val failure = assertFailsWith<PlatformException> {
+            parseRequiredCapabilities(jsonOf("history_recovery" to "true"))
+        }
+        assertEquals(400, failure.status)
+    }
+
+    @Test fun yamlKeepsEscapedQuotes() {
+        val compiled = compileAgentConfig(parseConfigSource(
+            """
+            instruction: "keep \"quoted\" text # not a comment"
+            model:
+              provider_config: local
+              name: faux-1
+            """.trimIndent(),
+            "yaml",
+        ))
+        assertEquals("keep \"quoted\" text # not a comment", compiled.instruction)
+    }
+
+    @Test fun localShellCanBeDisabled() {
+        val dir = Files.createTempDirectory("autodev-review-local-shell")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true, false)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val config = service.createConfig(
+            owner,
+            boot.str("project_id")!!,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"run_command":{"permission":{"mode":"always_allow"}}}}""",
+            "json",
+        )
+        val launched = kotlinx.coroutines.runBlocking {
+            runtime.launch(owner, boot.str("project_id")!!, config.str("id"), null, "hi")
+        }
+        val agent = store.get("agent", launched.str("id")!!)!!
+        val failure = assertFailsWith<PlatformException> {
+            kotlinx.coroutines.runBlocking { runtime.runCommand(agent, jsonOf("command" to "id", "wait_ms" to 0)) }
+        }
+        assertEquals(403, failure.status)
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+
+    @Test fun bedrockRejectsCleartextRemoteEndpoints() {
+        val stream = BedrockConverse("AKIAEXAMPLE", "secret", "us-east-1")
+        val model = Model(buildJsonObject {
+            put("id", "faux")
+            put("provider", "bedrock")
+            put("api", "bedrock-converse")
+            put("baseUrl", "http://example.com/model/faux/converse")
+        })
+        assertFailsWith<IllegalArgumentException> {
+            kotlinx.coroutines.runBlocking {
+                stream.stream(ModelRequest(model, listOf(Message.user("hi")), AbortSignal())) {}
+            }
+        }
+        stream.close()
+    }
+
+    @Test fun bedrockGroupsToolResultsFromOneTurn() {
+        val model = Model(buildJsonObject {
+            put("id", "faux")
+            put("provider", "bedrock")
+            put("api", "bedrock-converse")
+        })
+        val first = ToolCall("call-1", "read", buildJsonObject { put("path", "A") })
+        val second = ToolCall("call-2", "read", buildJsonObject { put("path", "B") })
+        val request = ModelRequest(
+            model,
+            listOf(
+                Message.user("read both"),
+                Message.assistant(model, listOf(first.fields, second.fields)),
+                Message(buildJsonObject {
+                    put("role", "toolResult")
+                    put("toolCallId", "call-1")
+                    put("content", kotlinx.serialization.json.JsonArray(listOf(textBlock("a"))))
+                }),
+                Message(buildJsonObject {
+                    put("role", "toolResult")
+                    put("toolCallId", "call-2")
+                    put("content", kotlinx.serialization.json.JsonArray(listOf(textBlock("b"))))
+                }),
+            ),
+            AbortSignal(),
+        )
+        val messages = converseBody(request)["messages"]!!.jsonArray
+        val toolUsers = messages.filter { message ->
+            message.jsonObject["content"]!!.jsonArray.any { "toolResult" in it.jsonObject }
+        }
+        assertEquals(1, toolUsers.size)
+        assertEquals(2, toolUsers.single().jsonObject["content"]!!.jsonArray.size)
+    }
 }
 
 private fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.content

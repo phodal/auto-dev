@@ -35,10 +35,16 @@ private fun indentOf(line: String): Int {
 
 private fun stripYamlComment(line: String): String {
     var quote: Char? = null
+    var escaped = false
     for (index in line.indices) {
         val ch = line[index]
         if (quote != null) {
-            if (ch == quote) quote = null
+            if (quote == '"' && ch == '\\' && !escaped) {
+                escaped = true
+                continue
+            }
+            if (ch == quote && !escaped) quote = null
+            escaped = false
             continue
         }
         if (ch == '"' || ch == '\'') {
@@ -133,10 +139,16 @@ private fun splitYamlKey(text: String): Pair<String, String> {
 
 private fun indexOfUnquotedColon(text: String): Int {
     var quote: Char? = null
+    var escaped = false
     for (index in text.indices) {
         val ch = text[index]
         if (quote != null) {
-            if (ch == quote) quote = null
+            if (quote == '"' && ch == '\\' && !escaped) {
+                escaped = true
+                continue
+            }
+            if (ch == quote && !escaped) quote = null
+            escaped = false
             continue
         }
         if (ch == '"' || ch == '\'') {
