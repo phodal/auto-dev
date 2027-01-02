@@ -12,9 +12,28 @@ const val DEFAULT_SSE_QUEUE_CAPACITY: Int = 64
 private const val SSE_SEND_TIMEOUT_MILLIS = 1_000L
 
 /**
+ * Per-client SSE sink. Replay waits for queue space so a reading client is not
+ * disconnected just because history is larger than the buffer. Live offers use
+ * the bounded queue and treat a full queue as a slow client.
+ */
+class SseClientSink internal constructor(
+    private val queue: Channel<ServerSentEvent>,
+    private val onOverflow: () -> Unit,
+) {
+    suspend fun send(event: ServerSentEvent) {
+        queue.send(event)
+    }
+
+    fun offer(event: ServerSentEvent): Boolean {
+        val accepted = queue.trySend(event).isSuccess
+        if (!accepted) onOverflow()
+        return accepted
+    }
+}
+
+/**
  * Give one SSE client a bounded buffer. A slow reader fills only this queue.
  * Overflow emits an explicit gap and closes that client without touching others.
- * Callers that replay history should yield between batches no larger than capacity.
  */
 class SseQueueOverflow : RuntimeException("SSE client queue overflowed")
 
@@ -23,17 +42,24 @@ suspend fun ServerSSESession.sendBounded(
     authorized: suspend () -> Boolean = { true },
     produce: suspend (offer: suspend (ServerSentEvent) -> Boolean) -> Unit,
 ) {
+    sendBoundedSink(capacity, authorized) { sink ->
+        produce { event -> sink.offer(event) }
+    }
+}
+
+suspend fun ServerSSESession.sendBoundedSink(
+    capacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+    authorized: suspend () -> Boolean = { true },
+    produce: suspend (SseClientSink) -> Unit,
+) {
     require(capacity > 0) { "SSE queue capacity must be positive" }
     val queue = Channel<ServerSentEvent>(capacity)
     coroutineScope {
         var overflow = false
+        val sink = SseClientSink(queue) { overflow = true }
         val producer = launch {
             try {
-                produce { event ->
-                    val accepted = queue.trySend(event).isSuccess
-                    if (!accepted) overflow = true
-                    accepted
-                }
+                produce(sink)
             } catch (_: SseQueueOverflow) {
                 overflow = true
             } finally {

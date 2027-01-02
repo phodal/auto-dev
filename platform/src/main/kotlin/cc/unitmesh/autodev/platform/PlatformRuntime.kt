@@ -11,6 +11,9 @@ import cc.unitmesh.autodev.coding.tools.createLsTool
 import cc.unitmesh.autodev.coding.tools.createReadTool
 import cc.unitmesh.autodev.coding.tools.createWriteTool
 import cc.unitmesh.autodev.durable.DEFAULT_LEASE_TTL_MILLIS
+import cc.unitmesh.autodev.durable.InvocationState
+import cc.unitmesh.autodev.durable.WorkerInvocation
+import cc.unitmesh.autodev.durable.summarizeInvocationText
 import cc.unitmesh.autodev.host.Authorizer
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.EnvironmentCapabilities
@@ -701,43 +704,89 @@ class PlatformRuntime(
             if (!service.allowLocalShell) throw PlatformException(403, "Local shell is disabled")
             val invocationId = newId("inv")
             invocations.start(
-                cc.unitmesh.autodev.durable.WorkerInvocation(
+                WorkerInvocation(
                     invocationId = invocationId,
                     sessionId = agent.id,
                     agentId = agent.id,
                     callId = invocationId,
                     kind = "run_command",
-                    state = cc.unitmesh.autodev.durable.InvocationState.RUNNING,
-                    inputSummary = cc.unitmesh.autodev.durable.summarizeInvocationText(command) ?: command,
+                    state = InvocationState.RUNNING,
+                    inputSummary = summarizeInvocationText(command) ?: command,
                     startedAtMillis = System.currentTimeMillis(),
                 )
             )
-            val live = processes.start(agent.id, command, localWorkspace(machine, agent))
-            if (waitMs > 0) waitUntil(waitMs, 50) { live.state != "running" }
-            val snapshot = processes.snapshot(live)
-            if (live.state != "running") {
-                invocations.finish(
-                    invocationId,
-                    if (live.exitCode == 0) cc.unitmesh.autodev.durable.InvocationState.COMPLETED else cc.unitmesh.autodev.durable.InvocationState.FAILED,
-                    System.currentTimeMillis(),
-                    exitCode = live.exitCode,
-                    outputSummary = cc.unitmesh.autodev.durable.summarizeInvocationText(synchronized(live.output) { live.output.toString() }),
-                )
+            val live = try {
+                processes.start(agent.id, command, localWorkspace(machine, fresh))
+            } catch (cancelled: CancellationException) {
+                finishLocalInvocation(invocationId, InvocationState.UNKNOWN, error = "Invocation was cancelled before a durable result was recorded")
+                throw cancelled
+            } catch (failure: Exception) {
+                finishLocalInvocation(invocationId, InvocationState.FAILED, error = failure.message ?: "process start failed")
+                throw failure
             }
-            return snapshot.toString()
+            processes.onExit(live) { finished ->
+                runBlocking { finishLocalProcessInvocation(invocationId, finished) }
+            }
+            try {
+                if (waitMs > 0) waitUntil(waitMs, 50) { live.state != "running" }
+            } catch (cancelled: CancellationException) {
+                finishLocalInvocation(invocationId, InvocationState.UNKNOWN, error = "Invocation was cancelled before a durable result was recorded")
+                throw cancelled
+            }
+            if (live.state != "running") finishLocalProcessInvocation(invocationId, live)
+            return processes.snapshot(live).toString()
         }
         val env = RecordingExecutionEnv(machineEnv(machine.id, machine, true, fresh), invocations, agent.id, agent.id)
         val processId = newId("prc")
         val output = StringBuilder()
         val code = env.process?.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal())) { chunk ->
-            if (output.length < 512) output.append(chunk.take(512 - output.length))
+            if (output.length < MAX_AGENT_COMMAND_OUTPUT) output.append(chunk.take(MAX_AGENT_COMMAND_OUTPUT - output.length))
         }
         return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString(), "agent_id" to agent.id).toString()
     }
 
     private fun localWorkspace(machine: Record, agent: Record? = null): Path {
         val sessionWorkspace = agent?.data?.str("workspace")
-        return Path.of(sessionWorkspace ?: machine.data.str("workspace")!!)
+        if (agent != null && !sessionWorkspace.isNullOrBlank() && usesSessionWorktree(agent)) {
+            return Path.of(sessionWorkspace)
+        }
+        return Path.of(machine.data.str("workspace") ?: sessionWorkspace!!)
+    }
+
+    private fun usesSessionWorktree(agent: Record): Boolean {
+        val projectId = agent.projectId ?: return false
+        return worktreeManager(projectId) != null
+    }
+
+    private suspend fun finishLocalProcessInvocation(invocationId: String, live: LiveProcess) {
+        val state = when {
+            live.state == "killed" -> InvocationState.CANCELLED
+            live.exitCode == 0 -> InvocationState.COMPLETED
+            else -> InvocationState.FAILED
+        }
+        finishLocalInvocation(
+            invocationId,
+            state,
+            exitCode = live.exitCode,
+            outputSummary = summarizeInvocationText(synchronized(live.output) { live.output.toString() }),
+        )
+    }
+
+    private suspend fun finishLocalInvocation(
+        invocationId: String,
+        state: InvocationState,
+        exitCode: Int? = null,
+        outputSummary: String? = null,
+        error: String? = null,
+    ) {
+        invocations.finish(
+            invocationId,
+            state,
+            System.currentTimeMillis(),
+            exitCode = exitCode,
+            outputSummary = outputSummary,
+            error = error,
+        )
     }
 
     fun processState(processId: String, agent: Record? = null): String {
@@ -1360,5 +1409,6 @@ class PlatformRuntime(
 
     private companion object {
         val runtimeLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.PlatformRuntime")
+        const val MAX_AGENT_COMMAND_OUTPUT = 16_384
     }
 }

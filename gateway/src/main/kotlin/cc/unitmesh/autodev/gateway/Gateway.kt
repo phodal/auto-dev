@@ -66,6 +66,7 @@ fun Application.gateway(
 ) {
     install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
     install(SSE)
+    install(io.ktor.server.http.HttpRequestLifecycle) { cancelCallOnClose = true }
     routing {
         route("/sessions/{id}") {
             install(createRouteScopedPlugin("LocalSessionsOnly") {
@@ -188,14 +189,12 @@ internal fun Route.watchSession(
         val invalid = after == null || after !in 0..(cursor?.journalSeq ?: 0) ||
             (revision != null && revision !in 0..(cursor?.seq ?: 0))
         val snapshot = if (invalid) view.snapshot() else null
-        sendBounded(sseQueueCapacity, authorized = { authorized(call) }) { offer ->
+        sendBoundedSink(sseQueueCapacity, authorized = { authorized(call) }) { sink ->
             if (snapshot != null) {
-                if (!offer(ServerSentEvent(data = snapshot.view.toString(), id = "${snapshot.seq}:${snapshot.revision}"))) {
-                    throw SseQueueOverflow()
-                }
+                sink.send(ServerSentEvent(data = snapshot.view.toString(), id = "${snapshot.seq}:${snapshot.revision}"))
             }
             view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision).collect { delta ->
-                if (!offer(
+                if (!sink.offer(
                     ServerSentEvent(
                         data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
                         id = "${delta.seq}:${delta.revision}",

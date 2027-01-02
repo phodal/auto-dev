@@ -39,6 +39,7 @@ internal fun Application.installCloudRoutes(
 ) {
     install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
     install(SSE)
+    install(io.ktor.server.http.HttpRequestLifecycle) { cancelCallOnClose = true }
     val access = createRouteScopedPlugin("SessionAccess") {
         onCall { call ->
             val principal = authenticate(call)

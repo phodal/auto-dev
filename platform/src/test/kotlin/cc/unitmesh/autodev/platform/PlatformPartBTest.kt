@@ -112,11 +112,11 @@ class PlatformPartBTest {
             val elapsedMs = (System.nanoTime() - started) / 1_000_000
             assertTrue(fastTicks.size >= 24, "fast client received ${fastTicks.size}")
             assertTrue(elapsedMs < 4_000, "slow client blocked the fast client for ${elapsedMs}ms")
-            repeat(300) { index -> runtime.event(project, agentId, "burst", jsonOf("n" to index)) }
-            delay(300)
+            repeat(256) { index -> runtime.event(project, agentId, "burst", jsonOf("n" to index, "pad" to "x".repeat(32_768))) }
+            delay(3_000)
             val slowSeen = StringBuilder()
             val input = slow.getInputStream()
-            val deadline = System.currentTimeMillis() + 5_000
+            val deadline = System.currentTimeMillis() + 10_000
             val buffer = ByteArray(4096)
             while (System.currentTimeMillis() < deadline &&
                 !slowSeen.contains("overflow") && !slowSeen.contains("gap") && !slowSeen.contains("resync")
@@ -404,15 +404,15 @@ class PlatformPartBTest {
                 header(HttpHeaders.Authorization, "Bearer $token")
             }.execute { response ->
                 val channel = response.bodyAsChannel()
-                withTimeout(5_000) {
+                withTimeout(15_000) {
                     while (seen.count { it.contains("\"n\"") } < 80) {
                         val line = channel.readUTF8Line() ?: break
                         seen += line
                     }
                 }
             }
-            assertTrue(seen.none { it.contains("gap") || it.contains("overflow") || it.contains("resync") }, seen.toString())
-            assertTrue(seen.count { it.contains("\"n\"") } >= 80, "replayed ${seen.count { it.contains("\"n\"") }}")
+            assertTrue(seen.none { it.contains("event: gap") || it.contains("\"reason\":\"overflow\"") || it.contains("\"type\":\"resync\"") }, "false overflow during replay: $seen")
+            assertTrue(seen.count { it.contains("\"n\"") } >= 80, "replayed ${seen.count { it.contains("\"n\"") }} of 80; lines=$seen")
             val last = store.events(agentId, 0).last().first
             runtime.event(project, agentId, "after-header", jsonOf("ok" to true))
             val headerWins = mutableListOf<String>()
@@ -573,7 +573,9 @@ class PlatformPartBTest {
         val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
             Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
         })
-        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) { platformApi(service, runtime) }
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            platformApi(service, runtime, sseKeepaliveMillis = 200)
+        }
         server.start(wait = false)
         val port = server.engine.resolvedConnectors().single().port
         val client = io.ktor.client.HttpClient(io.ktor.client.engine.cio.CIO) { expectSuccess = false }

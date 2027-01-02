@@ -20,7 +20,7 @@ import io.ktor.sse.ServerSentEvent
 import io.ktor.serialization.kotlinx.json.json
 import cc.unitmesh.autodev.gateway.DEFAULT_SSE_QUEUE_CAPACITY
 import cc.unitmesh.autodev.gateway.SseQueueOverflow
-import cc.unitmesh.autodev.gateway.sendBounded
+import cc.unitmesh.autodev.gateway.sendBoundedSink
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -33,6 +33,7 @@ fun Application.platformApi(
     service: PlatformService,
     runtime: PlatformRuntime,
     sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+    sseKeepaliveMillis: Long = SSE_KEEPALIVE_MILLIS,
 ) {
     install(ContentNegotiation) { json(platformJson) }
     install(SSE)
@@ -323,21 +324,28 @@ fun Application.platformApi(
                 ?: call.request.queryParameters["after_offset"]?.toLongOrNull()
                 ?: call.request.queryParameters["after_sequence"]?.toLongOrNull()
                 ?: 0
-            sendBounded(sseQueueCapacity) { offer ->
-                var replayed = 0
+            sendBoundedSink(sseQueueCapacity) { sink ->
                 var catchingUp = true
+                var lastKeepalive = System.currentTimeMillis()
                 while (true) {
                     val page = service.store.events(call.parameters["agent"]!!, after)
                     page.forEach { (seq, event) ->
                         val payload = JsonObject(event + ("sequence" to JsonPrimitive(seq)))
-                        if (!offer(ServerSentEvent(data = payload.toString(), id = seq.toString()))) throw SseQueueOverflow()
+                        val frame = ServerSentEvent(data = payload.toString(), id = seq.toString())
+                        if (catchingUp) {
+                            sink.send(frame)
+                        } else if (!sink.offer(frame)) {
+                            throw SseQueueOverflow()
+                        }
                         after = seq
-                        replayed++
-                        if (catchingUp && replayed % sseQueueCapacity == 0) kotlinx.coroutines.delay(5)
                     }
                     if (page.isEmpty()) {
                         catchingUp = false
-                        if (!offer(ServerSentEvent(comments = "keepalive"))) throw SseQueueOverflow()
+                        val now = System.currentTimeMillis()
+                        if (now - lastKeepalive >= sseKeepaliveMillis) {
+                            if (!sink.offer(ServerSentEvent(comments = "keepalive"))) throw SseQueueOverflow()
+                            lastKeepalive = now
+                        }
                     }
                     kotlin.coroutines.coroutineContext.ensureActive()
                     kotlinx.coroutines.delay(50)
@@ -639,3 +647,5 @@ private fun openApi() = """
 "/daemon/v1/poll":{"post":{"summary":"Machine daemon poll"}}
 }}
 """.trimIndent()
+
+private const val SSE_KEEPALIVE_MILLIS = 15_000L
