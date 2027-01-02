@@ -37,7 +37,9 @@ flowchart LR
 1. 服务端选择 `SessionInboxStore`。PostgreSQL 用数据库时钟判断租约、到期时间和审批期限，SQLite 适合同机持久化，内存实现用于嵌入式测试。可写连接打开时创建 `session_inbox` 及队首、到期索引。旧会话不会自动托管。
 2. 在受信任的管理流程中调用 `supervisor.provision(spec)`。`SessionSpec` 固定会话 ID、主体、执行目标、工作区及版本、模型与策略引用。只对未使用的会话初始化，相同配置可以重试。会话 ID 在库内全局唯一。配置引用中不可放凭据。
 3. 由服务实现 [HostFactory](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/jvm/supervisor/SessionSpec.kt)，按引用解析凭据、检查当前权限和工作区版本，返回允许的工具、模型流、授权器及资源释放函数。工作区版本的实际校验由工厂负责。只有确认可安全重复且没有写入的工具才可声明为 `READ`。
-4. 用服务级协程运行 `supervisor.run { sessionId, failure -> … }`，或由外部执行器周期性调用 `drainOnce()`。每页各会话最多交付一个队首。调度器记录本轮开始时的最大入队位置，到达后从头扫描，持续入队也能回访刚解锁的旧请求。`run` 默认并发 4、每 250 毫秒扫描，异常交给回调，回调应避免抛错或记录敏感内容。`drainOnce` 把异常交给调用方。停服时取消并等待调度协程退出，再关闭存储。
+4. 多会话服务应在服务级协程中使用 `supervisor.run { sessionId, failure -> … }`。它默认并发 4、每 250 毫秒扫描，按会话隔离异常。每页各会话最多交付一个队首。调度器记录本轮开始时的最大入队位置，到达后从头扫描，持续入队也能回访刚解锁的旧请求。异常回调应避免抛错或记录敏感内容。停服时取消并等待调度协程退出，再关闭存储。
+
+   单会话嵌入和重启测试可用 `drainOnce()` 执行一轮。首个异常会终止该轮并传给调用方。如果最早的会话在领取前持续出错，例如配置无法解码或会话无法打开，反复调用可能一直阻塞后面的会话。`HostFactory` 在领取后解析能力，解析失败会消耗 `maxAttempts`，预算耗尽后再次领取只核对已有结果，无法确认完成时将该队首设为 `FAILED`。
 5. 在独立的 Ktor 应用上安装 `cloudGateway(supervisor, authenticate)`。鉴权函数验证请求后返回可信主体。HTTP 与执行端可以分进程连接同一数据库，见[运行示例](test-scripts/autodev4-cloud-lab/src/HttpProbe.kt)。客户端断开只结束订阅。服务需要自行配置 TLS、身份系统、资源配额和隔离执行环境。不要向外暴露旧的本地路由。
 
 ## 客户端协议
