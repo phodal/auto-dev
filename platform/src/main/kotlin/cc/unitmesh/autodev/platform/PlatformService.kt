@@ -86,7 +86,13 @@ class PlatformService(
         val membershipRole = if (kind == "org") "admin" else {
             store.get("member", "$orgId:${key.data.str("user_id")}")?.data?.str("role") ?: "member"
         }
-        val role = key.data.str("role") ?: defaultRoleForLegacyKey(kind, membershipRole)
+        val storedRole = key.data.str("role")
+        val membershipDefault = defaultRoleForLegacyKey(kind, membershipRole)
+        val role = when {
+            kind != "user" -> storedRole ?: membershipDefault
+            storedRole == null -> membershipDefault
+            else -> lowerRole(storedRole, membershipDefault)
+        }
         val projectIds = key.data.arr("project_ids").mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
             .takeIf { it.isNotEmpty() }?.toSet()
         return Principal(kind, key.id, orgId, key.data.str("user_id"), role, projectIds)

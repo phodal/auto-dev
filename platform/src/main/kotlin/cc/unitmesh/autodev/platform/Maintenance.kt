@@ -273,15 +273,10 @@ class Maintenance(
         return audit
     }
 
-    private fun sessionFinished(agentId: String?, projectId: String?): Boolean {
+    private fun sessionFinished(agentId: String?, @Suppress("UNUSED_PARAMETER") projectId: String?): Boolean {
         if (agentId == null) return true
         val agent = service.store.get("agent", agentId) ?: return true
-        if (agent.data.str("state") == "stopped") return true
-        if (agent.data.str("state") !in setOf("idle", null)) return false
-        return service.store.listWhere("input", projectId = projectId ?: agent.projectId, equals = mapOf("agent_id" to agentId))
-            .none { input ->
-                input.data.str("state") in setOf("queued", "scheduled", "delivered") &&
-                    input.data.str("run_status") !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")
-            }
+        // Idle, running, waiting, and empty-input sessions can still accept work.
+        return agent.data.str("state") == "stopped"
     }
 }

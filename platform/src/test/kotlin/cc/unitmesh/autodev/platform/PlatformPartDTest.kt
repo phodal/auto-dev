@@ -137,6 +137,7 @@ class PlatformPartDTest {
             service, runtime, HttpFetch(true),
             RetentionPolicy(eventTtlMillis = 10, logTtlMillis = 10, artifactTtlMillis = 10, dryRun = true),
         )
+        store.put("agent", "agt", jsonOf("id" to "agt", "state" to "stopped"), "org", "proj")
         store.appendEvent("proj", "agt", jsonOf("event_kind" to "old"), now = 1)
         store.put("artifact", "art-old", jsonOf("id" to "art-old", "agent_id" to "agt", "name" to "old"), "org", "proj", now = 1)
         store.putBlob("artifact", "art-old", "payload".toByteArray(), "text/plain")
@@ -347,6 +348,7 @@ class PlatformPartDTest {
         val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
         val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
         store.put("agent", "agt-live", jsonOf("id" to "agt-live", "state" to "running"), "org", "proj")
+        store.put("agent", "agt-done", jsonOf("id" to "agt-done", "state" to "stopped"), "org", "proj")
         store.appendEvent("proj", "agt-live", jsonOf("event_kind" to "old"), now = 1)
         store.appendEvent("proj", "agt-done", jsonOf("event_kind" to "old"), now = 1)
         val maintenance = Maintenance(
@@ -368,6 +370,55 @@ class PlatformPartDTest {
         dry.cleanupRetention(now = 100, dryRun = true)
         assertEquals(0, store.list("retention_audit").size - audits)
         runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
+    @Test fun idleSessionKeepsEventsAndArtifactsUntilStopped() {
+        val dir = Files.createTempDirectory("part-d-idle-retention")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        store.put("agent", "agt-idle", jsonOf("id" to "agt-idle", "state" to "idle"), "org", "proj")
+        store.put(
+            "input", "req-done",
+            jsonOf("id" to "req-done", "agent_id" to "agt-idle", "state" to "delivered", "run_status" to "COMPLETED"),
+            "org", "proj",
+        )
+        store.appendEvent("proj", "agt-idle", jsonOf("event_kind" to "old"), now = 1)
+        store.put("artifact", "art-idle", jsonOf("id" to "art-idle", "agent_id" to "agt-idle", "name" to "keep"), "org", "proj", now = 1)
+        store.putBlob("artifact", "art-idle", "payload".toByteArray(), "text/plain")
+        store.put("agent", "agt-stopped", jsonOf("id" to "agt-stopped", "state" to "stopped"), "org", "proj")
+        store.appendEvent("proj", "agt-stopped", jsonOf("event_kind" to "old"), now = 1)
+        store.put("artifact", "art-stopped", jsonOf("id" to "art-stopped", "agent_id" to "agt-stopped", "name" to "drop"), "org", "proj", now = 1)
+        store.putBlob("artifact", "art-stopped", "payload".toByteArray(), "text/plain")
+        val maintenance = Maintenance(
+            service, runtime, HttpFetch(true),
+            RetentionPolicy(eventTtlMillis = 10, logTtlMillis = 10, artifactTtlMillis = 10, dryRun = false),
+        )
+        maintenance.cleanupRetention(now = 100, dryRun = false)
+        assertEquals(1, store.events("agt-idle").size)
+        assertNotNull(store.get("artifact", "art-idle"))
+        assertEquals(0, store.events("agt-stopped").size)
+        assertEquals(null, store.get("artifact", "art-stopped"))
+        runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
+    @Test fun personalKeyRoleIsCappedByCurrentMembership() {
+        val dir = Files.createTempDirectory("part-d-role-cap")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val admin = service.authenticate("Bearer ${boot.str("token")}")
+        val personal = service.issuePersonalKey(admin, "laptop", "admin").str("token")!!
+        assertEquals("admin", service.authenticate("Bearer $personal").role)
+        val memberId = "${boot.str("org_id")}:${boot.str("user_id")}"
+        val member = store.get("member", memberId)!!
+        store.put("member", memberId, JsonObject(member.data + ("role" to kotlinx.serialization.json.JsonPrimitive("viewer"))), boot.str("org_id"))
+        assertEquals("viewer", service.authenticate("Bearer $personal").role)
         store.close()
         dir.toFile().deleteRecursively()
     }

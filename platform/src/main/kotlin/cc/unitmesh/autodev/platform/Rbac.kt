@@ -42,3 +42,9 @@ internal fun roleRank(role: String): Int = when (role) {
     "admin", "owner" -> 3
     else -> 0
 }
+
+internal fun lowerRole(left: String, right: String): String {
+    val normalizedLeft = normalizeKeyRole(left) ?: left
+    val normalizedRight = normalizeKeyRole(right) ?: right
+    return if (roleRank(normalizedLeft) <= roleRank(normalizedRight)) normalizedLeft else normalizedRight
+}

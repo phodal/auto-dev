@@ -40,6 +40,14 @@ data class ContainerExecResult(
     val timedOut: Boolean = false,
 )
 
+data class NamedContainer(
+    val id: String,
+    val running: Boolean,
+    val owner: String? = null,
+)
+
+internal const val CONTAINER_OWNER_LABEL = "autodev.owner"
+
 /** Pluggable Docker/Podman runner. Tests inject a fake; production shells out to the CLI. */
 interface ContainerRunner {
     fun create(spec: ContainerSpec): String
@@ -53,6 +61,7 @@ interface ContainerRunner {
     fun stop(containerId: String)
     fun remove(containerId: String)
     fun isRunning(containerId: String): Boolean
+    fun findByName(name: String): NamedContainer? = null
 }
 
 class CliContainerRunner(
@@ -91,6 +100,23 @@ class CliContainerRunner(
     override fun isRunning(containerId: String): Boolean {
         val result = runCli(listOf(engine, "inspect", "-f", "{{.State.Running}}", containerId), 10_000, containerKey = containerId)
         return result.exitCode == 0 && result.output.trim() == "true"
+    }
+
+    override fun findByName(name: String): NamedContainer? {
+        val result = runCli(
+            listOf(
+                engine, "inspect", "-f",
+                "{{.Id}}\t{{.State.Running}}\t{{index .Config.Labels \"$CONTAINER_OWNER_LABEL\"}}",
+                name,
+            ),
+            10_000,
+            containerKey = name,
+        )
+        if (result.exitCode != 0) return null
+        val parts = result.output.trim().split('\t')
+        if (parts.size < 2 || parts[0].isBlank()) return null
+        val owner = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() && it != "<no value>" }
+        return NamedContainer(parts[0], parts[1].trim() == "true", owner)
     }
 
     fun destroyChildren(containerId: String) {
@@ -174,6 +200,7 @@ class CliContainerRunner(
             val engine = spec.engine.ifBlank { "docker" }
             val args = mutableListOf(
                 engine, "run", "-d", "--name", spec.name,
+                "--label", "$CONTAINER_OWNER_LABEL=${spec.name}",
                 "--network", spec.network.ifBlank { "none" },
                 "--cpus", spec.limits.cpus,
                 "--memory", spec.limits.memory,
@@ -253,10 +280,23 @@ class ContainerExecutionEnv(
             runCatching { runner.remove(existing) }
             containerId = null
         }
+        runner.findByName(spec.name)?.let { leftover ->
+            if (!belongsToThisMachine(leftover)) {
+                error("Container name ${spec.name} is held by another owner")
+            }
+            if (leftover.running) {
+                containerId = leftover.id
+                return leftover.id
+            }
+            runner.remove(leftover.id)
+        }
         val id = runner.create(spec.copy(workdir = root))
         containerId = id
         return id
     }
+
+    private fun belongsToThisMachine(leftover: NamedContainer): Boolean =
+        leftover.owner.isNullOrBlank() || leftover.owner == spec.name
 
     fun stop() = close()
 

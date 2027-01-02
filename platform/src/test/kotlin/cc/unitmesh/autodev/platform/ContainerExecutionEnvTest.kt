@@ -18,13 +18,26 @@ class FakeContainerRunner : ContainerRunner {
     var nextExec: ContainerExecResult = ContainerExecResult(0, "ok")
     var running = true
     private val runningIds = mutableSetOf<String>()
+    private val named = mutableMapOf<String, NamedContainer>()
     private var seq = 0
 
+    fun seedLeftover(name: String, id: String, running: Boolean, owner: String?) {
+        named[name] = NamedContainer(id, running, owner)
+        if (running) {
+            runningIds += id
+            this.running = true
+        }
+    }
+
     override fun create(spec: ContainerSpec): String {
+        if (named.containsKey(spec.name)) {
+            throw IllegalStateException("Conflict. The container name \"${spec.name}\" is already in use")
+        }
         created += spec
         seq += 1
         val id = "ctr-$seq"
         runningIds += id
+        named[spec.name] = NamedContainer(id, true, spec.name)
         running = true
         return id
     }
@@ -52,10 +65,13 @@ class FakeContainerRunner : ContainerRunner {
     override fun remove(containerId: String) {
         removed += containerId
         runningIds -= containerId
+        named.entries.removeIf { it.value.id == containerId }
         if (runningIds.isEmpty()) running = false
     }
 
     override fun isRunning(containerId: String): Boolean = running && containerId in runningIds
+
+    override fun findByName(name: String): NamedContainer? = named[name]
 
     fun markStopped(containerId: String) {
         runningIds -= containerId
@@ -168,6 +184,33 @@ class ContainerExecutionEnvTest {
         firstDir.toFile().deleteRecursively()
         secondDir.toFile().deleteRecursively()
         fake.close()
+    }
+
+    @Test fun ensureStartedReusesOrRemovesOwnedLeftoverAfterRestart() {
+        val workdir = Files.createTempDirectory("ctr-leftover")
+        val runner = FakeContainerRunner()
+        runner.seedLeftover("autodev-restart", "leftover-running", running = true, owner = "autodev-restart")
+        val reused = ContainerExecutionEnv("machine", workdir, runner, ContainerSpec("autodev-restart", "debian", workdir), true)
+        assertEquals("leftover-running", reused.ensureStarted())
+        assertEquals(0, runner.created.size)
+        reused.close()
+
+        val stoppedRunner = FakeContainerRunner()
+        stoppedRunner.seedLeftover("autodev-stopped", "leftover-stopped", running = false, owner = "autodev-stopped")
+        val restarted = ContainerExecutionEnv("machine", workdir, stoppedRunner, ContainerSpec("autodev-stopped", "debian", workdir), true)
+        val created = restarted.ensureStarted()
+        assertEquals(listOf("leftover-stopped"), stoppedRunner.removed)
+        assertEquals(1, stoppedRunner.created.size)
+        assertTrue(created != "leftover-stopped")
+        restarted.close()
+
+        val foreign = FakeContainerRunner()
+        foreign.seedLeftover("autodev-foreign", "foreign-ctr", running = true, owner = "someone-else")
+        val blocked = ContainerExecutionEnv("machine", workdir, foreign, ContainerSpec("autodev-foreign", "debian", workdir), true)
+        assertFailsWith<IllegalStateException> { blocked.ensureStarted() }
+        assertEquals(emptyList(), foreign.removed)
+        assertEquals(0, foreign.created.size)
+        workdir.toFile().deleteRecursively()
     }
 
     @Test fun ensureStartedRemovesStoppedContainerBeforeRecreate() {

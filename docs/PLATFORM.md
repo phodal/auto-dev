@@ -139,7 +139,7 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 ### 容器沙箱
 
-机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器命令超时会终止对应 CLI 进程。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
+机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
 
 ### 版本化 Run
 
@@ -159,11 +159,11 @@ API Key 支持 `org_id`、可选 `project_ids` 允许名单，以及角色 `admi
 
 未配置角色或项目名单的旧密钥保持兼容：组织密钥默认 `admin` 且可访问全部项目；用户密钥沿用成员角色，其中 `owner` / `admin` 视为管理员，`member` 视为 `operator`。未写 `project_ids` 表示组织内全部项目。
 
-签发新密钥时，角色不能高于调用方，项目名单必须是调用方范围的子集。项目范围密钥不能签发无项目名单的密钥。组织级管理接口（密钥、secret、供应商、机器、机器池、邀请、预算等）要求调用方密钥没有 `project_ids` 限制。`viewer` 不能上传附件。跨项目的 profile、skill 读写按 `project_ids` 拒绝。`GET /api/v1/orgs/{org}/usage` 只返回调用方可访问项目的用量。
+签发新密钥时，角色不能高于调用方，项目名单必须是调用方范围的子集。项目范围密钥不能签发无项目名单的密钥。用户密钥认证时取已存角色与当前成员角色中较低的一方，成员被降为 `viewer` 后旧密钥不能继续按管理员使用。组织级管理接口（密钥、secret、供应商、机器、机器池、邀请、预算等）要求调用方密钥没有 `project_ids` 限制。`viewer` 不能上传附件。跨项目的 profile、skill 读写按 `project_ids` 拒绝。`GET /api/v1/orgs/{org}/usage` 只返回调用方可访问项目的用量。
 
 ### 数据保留
 
-`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。清理按独立间隔执行，默认 60 秒，不会每秒写库。进行中或未完成会话的事件会保留。`--retention-dry-run` 只报告将要删除的项目，不删除数据，也不写入 `retention_audit`。实际清理会写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
+`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。清理按独立间隔执行，默认 60 秒，不会每秒写库。只有显式 `stopped` 的会话才会清理事件和产物；`idle`、运行中或仍可继续接收输入的会话会保留。`--retention-dry-run` 只报告将要删除的项目，不删除数据，也不写入 `retention_audit`。实际清理会写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
 
 本阶段仍不覆盖真实多租户 microVM，以及原生 provider session 续接。
 
