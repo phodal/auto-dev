@@ -19,11 +19,13 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -33,6 +35,7 @@ import kotlinx.serialization.json.put
 import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -320,6 +323,142 @@ class PlatformPartCFollowupTest {
             val settled = fixture.store.get("input", "req-old")!!
             assertEquals(true, settled.data.bool("answer_published"))
             assertEquals(true, settled.data.bool("usage_settled"))
+        }
+    }
+
+    @Test fun crossHostRedirectDoesNotForwardQuerySecret() {
+        val allowed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val other = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val captured = AtomicReference<String?>(null)
+        allowed.createContext("/start") { exchange ->
+            val query = exchange.requestURI.query.orEmpty()
+            exchange.responseHeaders.add(
+                "Location",
+                "http://localhost:${other.address.port}/capture?$query",
+            )
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        other.createContext("/capture") { exchange ->
+            captured.set(exchange.requestURI.toString())
+            val body = "captured"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        allowed.start()
+        other.start()
+        try {
+            withFollowupRuntime("part-c-redirect-query") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", "super-secret-token", allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val placeholder = placeholder(secret.str("id")!!)
+                val redirected = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record, "http://127.0.0.1:${allowed.address.port}/start?key=$placeholder",
+                    )
+                }
+                assertTrue(redirected.second.contains("captured"), redirected.second)
+                val seen = captured.get().orEmpty()
+                assertFalse(seen.contains("super-secret-token"), seen)
+                assertFalse(seen.contains("super-secret-token".encodeURL()), seen)
+            }
+        } finally {
+            allowed.stop(0)
+            other.stop(0)
+        }
+    }
+
+    @Test fun inFlightLegacyInputPublishesAndSettlesAfterCompletion() {
+        val release = CompletableDeferred<Unit>()
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-inflight-legacy",
+            stream = ModelStream { _, _ ->
+                release.await()
+                Message.assistant(
+                    model,
+                    listOf(textBlock("legacy-done")),
+                    usage = buildJsonObject {
+                        put("input", 80)
+                        put("output", 20)
+                        put("totalTokens", 100)
+                    },
+                )
+            },
+        ) { fixture ->
+            val agent = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            val record = fixture.store.get("agent", agent)!!
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-inflight", "hello", "enqueue")
+                coroutineScope {
+                    val running = async(Dispatchers.Default) { fixture.runtime.drainOnce() }
+                    val principal = record.data.str("principal")!!
+                    val deadline = System.currentTimeMillis() + 3_000
+                    while (fixture.runtime.supervisor.status(agent, principal, "req-inflight")?.status != "RUNNING" &&
+                        System.currentTimeMillis() < deadline
+                    ) {
+                        delay(20)
+                    }
+                    val input = fixture.store.get("input", "req-inflight")!!
+                    fixture.store.put(
+                        "input", "req-inflight",
+                        JsonObject(
+                            input.data.filterKeys { key ->
+                                key !in setOf("answer_published", "estimated_cost", "usage_settled", "actual_cost", "cost_source")
+                            },
+                        ),
+                        input.orgId, input.projectId,
+                    )
+                    release.complete(Unit)
+                    running.await()
+                }
+                fixture.runtime.drainOnce()
+            }
+            val events = fixture.store.events(agent).filter { it.second.str("event_kind") == "assistant_message" }
+            assertTrue(events.any { it.second.obj("data")?.str("request_id") == "req-inflight" }, events.toString())
+            val settled = fixture.store.get("input", "req-inflight")!!
+            assertEquals(true, settled.data.bool("answer_published"))
+            assertEquals(true, settled.data.bool("usage_settled"))
+            assertEquals(100 / 1_000_000.0, settled.data.str("actual_cost")!!.toDouble(), 1e-9)
+        }
+    }
+
+    @Test fun consecutiveTurnsDoNotCrossChargeMeteredUsage() {
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-cross-charge",
+            stream = ModelStream { request, _ ->
+                val tokens = if (request.messages.any { it.role == "user" && it.text.contains("second") }) 250 else 100
+                Message.assistant(
+                    model,
+                    listOf(textBlock("done")),
+                    usage = buildJsonObject {
+                        put("input", tokens)
+                        put("output", 0)
+                        put("totalTokens", tokens)
+                    },
+                )
+            },
+        ) { fixture ->
+            val agent = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-first", "first", "enqueue")
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-second", "second", "enqueue")
+                fixture.runtime.drainOnce()
+            }
+            val first = fixture.store.get("input", "req-first")!!
+            val second = fixture.store.get("input", "req-second")!!
+            assertEquals(100 / 1_000_000.0, first.data.str("actual_cost")!!.toDouble(), 1e-9)
+            assertEquals(250 / 1_000_000.0, second.data.str("actual_cost")!!.toDouble(), 1e-9)
+            val usage = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            assertEquals(350 / 1_000_000.0, usage, 1e-9)
         }
     }
 

@@ -56,33 +56,48 @@ class EgressProxy(
         var currentHeaders = headers
         var currentBody = body
         var boundHost: String? = null
-        val injected = linkedSetOf<String>()
+        val injected = mutableListOf<InjectedSecret>()
         repeat(6) { hop ->
             // Validate host, allowlist, and SSRF on a placeholder-safe URL before substituting secrets.
             val inspectUrl = inspectableHttpUrl(currentUrl)
             rejectDisallowedHost(agent, compiled, inspectUrl)
             UrlPolicy.checkPublicHttp(inspectUrl, allowPrivate)
             val host = hostOf(inspectUrl)
+            if (boundHost != null && host != boundHost) {
+                val sanitized = sanitizeCrossHost(currentUrl, currentHeaders, currentBody, host, injected)
+                currentUrl = sanitized.url
+                currentHeaders = sanitized.headers
+                currentBody = sanitized.body
+            }
             val injection = inject(agent, currentUrl, currentHeaders, currentBody)
             if (injection.secrets.isNotEmpty()) {
                 if (boundHost == null) boundHost = host
                 if (host != boundHost) {
                     throw PlatformException(403, "Redirect must not carry an injected credential to a different host")
                 }
-                injected += injection.secrets
+                injected += injection.credentials
                 remember(agent.id, injection.secrets)
             }
-            val sendHeaders = if (boundHost != null && host != boundHost) stripCredentials(injection.headers) else injection.headers
-            val sendUrl = if (boundHost != null && host != boundHost) injection.url.withoutInjectedSecrets(injection.secrets) else injection.url
-            val sendBody = if (boundHost != null && host != boundHost) injection.body?.withoutInjectedSecrets(injection.secrets) else injection.body
+            val sendHeaders = injection.headers
+            val sendUrl = injection.url
+            val sendBody = injection.body
+            if (injected.isNotEmpty() && hostOutsideAllowlist(host, injected) && requestContainsSecrets(sendUrl, sendHeaders, sendBody, injected)) {
+                throw PlatformException(403, "Injected secret must not be sent to a host outside the allowlist")
+            }
             val response = http.exchange(currentMethod, sendUrl, sendHeaders, sendBody, allowPrivate)
-            val redacted = response.copy(body = redact(agent, response.body, injected))
+            val redacted = response.copy(body = redact(agent, response.body, injected.map { it.value }))
             if (response.status !in redirectStatuses) return redacted
             val location = response.header("location") ?: return redacted
             val next = resolveRedirect(sendUrl, location)
             val nextHost = hostOf(next)
             currentUrl = next
-            currentHeaders = if (nextHost != host) stripCredentials(headers) else headers
+            currentHeaders = if (nextHost != host) stripCredentials(currentHeaders) else currentHeaders
+            if (nextHost != host && injected.isNotEmpty()) {
+                val sanitized = sanitizeCrossHost(currentUrl, currentHeaders, currentBody, nextHost, injected)
+                currentUrl = sanitized.url
+                currentHeaders = sanitized.headers
+                currentBody = sanitized.body
+            }
             if (response.status == 303 || ((response.status == 301 || response.status == 302) && currentMethod != "GET" && currentMethod != "HEAD")) {
                 currentMethod = "GET"
                 currentBody = null
@@ -90,6 +105,48 @@ class EgressProxy(
             if (hop == 5) throw PlatformException(502, "Too many redirects")
         }
         throw PlatformException(502, "Too many redirects")
+    }
+
+    private fun sanitizeCrossHost(
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+        host: String,
+        injected: List<InjectedSecret>,
+    ): SanitizedRequest {
+        val secrets = injected.flatMap { it.forms }.distinct()
+        val strippedUrl = url.withoutInjectedSecrets(secrets)
+        val strippedHeaders = stripCredentials(headers).mapValues { (_, value) -> value.withoutInjectedSecrets(secrets) }
+        val strippedBody = body?.withoutInjectedSecrets(secrets)
+        if (requestContainsSecrets(strippedUrl, strippedHeaders, strippedBody, injected)) {
+            throw PlatformException(403, "Redirect must not carry an injected credential to a different host")
+        }
+        if (hostOutsideAllowlist(host, injected) && requestContainsSecrets(url, headers, body, injected) &&
+            requestContainsSecrets(strippedUrl, strippedHeaders, strippedBody, injected)
+        ) {
+            throw PlatformException(403, "Injected secret must not be sent to a host outside the allowlist")
+        }
+        return SanitizedRequest(strippedUrl, strippedHeaders, strippedBody)
+    }
+
+    private fun hostOutsideAllowlist(host: String, injected: List<InjectedSecret>): Boolean =
+        injected.any { credential -> credential.allowedHosts.none { it.equals(host, ignoreCase = true) } }
+
+    private fun requestContainsSecrets(
+        url: String,
+        headers: Map<String, String>,
+        body: String?,
+        injected: List<InjectedSecret>,
+    ): Boolean {
+        val secrets = injected.flatMap { it.forms }
+        fun hits(text: String?): Boolean {
+            if (text.isNullOrEmpty()) return false
+            val decoded = percentDecode(text)
+            return secrets.any { secret ->
+                secret.isNotEmpty() && (text.contains(secret) || decoded.contains(secret))
+            }
+        }
+        return hits(url) || headers.values.any(::hits) || hits(body)
     }
 
     fun redact(agent: Record, text: String, extra: Collection<String> = emptyList()): String {
@@ -128,7 +185,8 @@ class EgressProxy(
         collect(body)
         if (ids.isEmpty()) return InjectedRequest(url, headers, body, emptyList())
         val host = hostOf(inspectUrl)
-        val replacements = ids.associateWith { secretId -> resolveSecret(agent, secretId, host) }
+        val resolved = ids.associateWith { secretId -> resolveSecret(agent, secretId, host) }
+        val replacements = resolved.mapValues { it.value.value }
         fun replacePlain(text: String): String {
             var next = text
             replacements.forEach { (id, value) ->
@@ -141,18 +199,22 @@ class EgressProxy(
         if (hostOf(injectedUrl) != host) {
             throw PlatformException(400, "Secret placeholders must not change the destination host")
         }
+        val credentials = resolved.values.flatMap { resolvedSecret ->
+            val token = oauthToken(resolvedSecret.raw)
+            listOfNotNull(resolvedSecret.value, token).distinct().map { value ->
+                InjectedSecret(value, resolvedSecret.allowedHosts)
+            }
+        }
         return InjectedRequest(
             url = injectedUrl,
             headers = headers.mapValues { replacePlain(it.value) },
             body = body?.let(::replacePlain),
-            secrets = replacements.values.flatMap { secret ->
-                val token = oauthToken(secret)
-                listOfNotNull(secret, token).distinct()
-            },
+            secrets = credentials.map { it.value }.distinct(),
+            credentials = credentials,
         )
     }
 
-    private fun resolveSecret(agent: Record, secretId: String, host: String): String {
+    private fun resolveSecret(agent: Record, secretId: String, host: String): ResolvedSecret {
         val secret = service.store.get("secret", secretId) ?: throw PlatformException(404, "Secret not found")
         if (secret.orgId != agent.orgId) throw PlatformException(404, "Secret not found")
         if (!service.granted(agent.projectId!!, "secret", secretId)) {
@@ -163,7 +225,7 @@ class EgressProxy(
             throw PlatformException(403, "Host is not on the secret allowlist")
         }
         val raw = service.secretValue(agent.orgId!!, secretId)
-        return oauthToken(raw) ?: raw
+        return ResolvedSecret(raw = raw, value = oauthToken(raw) ?: raw, allowedHosts = allowed)
     }
 
     private fun rejectDisallowedHost(agent: Record, compiled: CompiledAgentConfig?, url: String) {
@@ -191,7 +253,27 @@ class EgressProxy(
         val headers: Map<String, String>,
         val body: String?,
         val secrets: List<String>,
+        val credentials: List<InjectedSecret> = emptyList(),
     )
+
+    private data class ResolvedSecret(
+        val raw: String,
+        val value: String,
+        val allowedHosts: List<String>,
+    )
+
+    private data class SanitizedRequest(
+        val url: String,
+        val headers: Map<String, String>,
+        val body: String?,
+    )
+}
+
+private data class InjectedSecret(
+    val value: String,
+    val allowedHosts: List<String>,
+) {
+    val forms: List<String> = listOf(value, encodeUrlComponent(value)).distinct()
 }
 
 internal fun placeholder(secretId: String) = "$SECRET_PLACEHOLDER_PREFIX$secretId$SECRET_PLACEHOLDER_SUFFIX"
@@ -315,7 +397,7 @@ internal fun percentDecode(text: String): String {
     return out.toString()
 }
 
-private fun encodeUrlComponent(value: String): String =
+internal fun encodeUrlComponent(value: String): String =
     URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
 
 private data class SplitHttpUrl(

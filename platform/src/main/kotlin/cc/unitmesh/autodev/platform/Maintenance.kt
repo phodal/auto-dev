@@ -29,6 +29,7 @@ class Maintenance(
     suspend fun runOnce(now: Long = System.currentTimeMillis()) {
         enqueueWebhooks()
         runtime.expireOpenInteractions(now)
+        runtime.publishCompletedAnswers()
         runtime.deliverReadyInputs(now)
         runtime.enforceSubagentTimeouts(now)
         runtime.publishCompletedAnswers()

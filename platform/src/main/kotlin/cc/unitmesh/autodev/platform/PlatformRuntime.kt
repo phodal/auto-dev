@@ -63,6 +63,7 @@ class PlatformRuntime(
     private val processes = ProcessHub()
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meteredUsage = ConcurrentHashMap<String, MutableList<JsonObject>>()
+    private val activeMeterRequests = ConcurrentHashMap<String, String>()
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -256,6 +257,7 @@ class PlatformRuntime(
 
     suspend fun drainOnce(): Int {
         var handled = supervisor.drainOnce()
+        publishCompletedAnswers()
         handled += deliverReadyInputs()
         enforceSubagentTimeouts()
         handled += supervisor.drainOnce()
@@ -271,8 +273,8 @@ class PlatformRuntime(
             val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
             if (status.status == "COMPLETED") {
                 mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
-                if (legacyCompletedWithoutNewMarkers(input)) {
-                    // Historical completed inputs already published answers and recorded usage.
+                if (answerAlreadyPublished(agent.id, input.id)) {
+                    // Prior assistant_message is the only proof that a legacy input was already published.
                     mergeInput(
                         input.id,
                         mapOf(
@@ -290,20 +292,27 @@ class PlatformRuntime(
             if (status.status != "COMPLETED") return@forEach
             val latest = service.store.get("input", input.id) ?: input
             if (latest.data.bool("answer_published") == true) return@forEach
-            if (!status.answer.isNullOrBlank()) {
+            if (!status.answer.isNullOrBlank() && !answerAlreadyPublished(agent.id, input.id)) {
                 event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
             }
             mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
         }
     }
 
-    /** Old completed inputs lack the new settlement markers and must not be billed or published again. */
-    private fun legacyCompletedWithoutNewMarkers(input: Record): Boolean {
-        val latest = service.store.get("input", input.id) ?: input
-        if (latest.data.str("estimated_cost") != null) return false
-        if (latest.data.bool("usage_settled") == true) return false
-        if (latest.data.bool("answer_published") == true) return false
-        return true
+    private fun answerAlreadyPublished(agentId: String, requestId: String): Boolean {
+        var after = 0L
+        while (true) {
+            val page = service.store.events(agentId, after)
+            if (page.isEmpty()) return false
+            if (page.any { (_, event) ->
+                    event.str("event_kind") == "assistant_message" && event.obj("data")?.str("request_id") == requestId
+                }
+            ) {
+                return true
+            }
+            after = page.last().first
+            if (page.size < 100) return false
+        }
     }
 
     suspend fun deliverReadyInputs(now: Long = System.currentTimeMillis()): Int {
@@ -346,9 +355,10 @@ class PlatformRuntime(
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
         val payload = input.data.str("text").orEmpty()
+        activeMeterRequests[agent.id] = requestId
         val view = supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
             ?: throw PlatformException(404, "Agent session is not provisioned")
-        val estimate = estimateTurnCost(agent, payload, null, consumeMetered = false)
+        val estimate = estimateTurnCost(agent, requestId, payload, null, consumeMetered = false)
         service.store.put(
             "input", requestId,
             JsonObject(
@@ -1596,9 +1606,20 @@ class PlatformRuntime(
     private fun meter(agentId: String, stream: ModelStream): ModelStream = ModelStream { request, emit ->
         val reply = stream.stream(request, emit)
         val usage = reply.fields["usage"] as? JsonObject
-        if (usage != null) meteredUsage.computeIfAbsent(agentId) { mutableListOf() }.add(usageWithEstimate(request, reply, usage))
-        else meteredUsage.computeIfAbsent(agentId) { mutableListOf() }.add(usageWithEstimate(request, reply, null))
+        val key = meterKey(agentId, currentMeterRequest(agentId, request.sessionId))
+        if (usage != null) meteredUsage.computeIfAbsent(key) { mutableListOf() }.add(usageWithEstimate(request, reply, usage))
+        else meteredUsage.computeIfAbsent(key) { mutableListOf() }.add(usageWithEstimate(request, reply, null))
         reply
+    }
+
+    private fun meterKey(agentId: String, requestId: String) = "$agentId\u0000$requestId"
+
+    private fun currentMeterRequest(agentId: String, sessionId: String?): String {
+        activeMeterRequests[agentId]?.let { return it }
+        val delivered = service.store.listWhere(
+            "input", equals = mapOf("agent_id" to agentId), states = setOf("delivered"),
+        ).filter { it.data.bool("usage_settled") != true }
+        return delivered.maxByOrNull { it.updatedAt }?.id ?: sessionId ?: agentId
     }
 
     private fun usageWithEstimate(request: ModelRequest, reply: cc.unitmesh.autodev.ai.Message, usage: JsonObject?): JsonObject {
@@ -1611,13 +1632,15 @@ class PlatformRuntime(
 
     private fun estimateTurnCost(
         agent: Record,
+        requestId: String,
         prompt: String,
         answer: String?,
         consumeMetered: Boolean = true,
     ): CostEstimate {
         val compiled = compiledOf(agent)
         val model = compiled?.let { resolveModel(agent.orgId!!, it) }
-        val calls = if (consumeMetered) meteredUsage.remove(agent.id).orEmpty().toList() else emptyList()
+        val key = meterKey(agent.id, requestId)
+        val calls = if (consumeMetered) meteredUsage.remove(key).orEmpty().toList() else emptyList()
         val measured = calls.takeIf { it.isNotEmpty() }?.let(::aggregateUsage)
         val tokens = measured?.str("totalTokens")?.toIntOrNull()
             ?: (estimateTextTokens(prompt) + estimateTextTokens(answer.orEmpty()))
@@ -1661,7 +1684,7 @@ class PlatformRuntime(
         val input = service.store.get("input", requestId) ?: return
         if (input.data.bool("usage_settled") == true) return
         val estimated = input.data.str("estimated_cost")?.toDoubleOrNull() ?: 0.0
-        val actual = estimateTurnCost(agent, input.data.str("text").orEmpty(), answer)
+        val actual = estimateTurnCost(agent, requestId, input.data.str("text").orEmpty(), answer)
         val delta = actual.amount - estimated
         if (delta != 0.0) recordUsage(agent.orgId!!, agent.projectId!!, agent.id, delta, actual.source, requestId)
         mergeInput(requestId, mapOf(
@@ -1669,6 +1692,7 @@ class PlatformRuntime(
             "actual_cost" to JsonPrimitive(actual.amount.toString()),
             "cost_source" to JsonPrimitive(actual.source),
         ))
+        if (activeMeterRequests[agent.id] == requestId) activeMeterRequests.remove(agent.id)
     }
 
     private data class CostEstimate(val amount: Double, val source: String)
