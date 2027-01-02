@@ -25,9 +25,13 @@ internal fun terms(text: String, limit: Int = 4096): Set<String> {
         if (raw.length <= 1 && raw.none { it.isDigit() }) return
         val lower = raw.lowercase()
         if (lower !in LATIN_STOP) words += lower
+        stem(lower)?.let { words += it }
         splitIdentifier(raw).forEach { part ->
             val piece = part.lowercase()
-            if (piece.length > 1 && piece !in LATIN_STOP) words += piece
+            if (piece.length > 1 && piece !in LATIN_STOP) {
+                words += piece
+                stem(piece)?.let { words += it }
+            }
         }
     }
     for (c in chars) {
@@ -45,6 +49,11 @@ internal fun terms(text: String, limit: Int = 4096): Set<String> {
     }
     flushLatin()
     return words
+}
+
+private fun stem(term: String): String? {
+    if (term.length <= 3 || !term.endsWith('s') || term.endsWith("ss")) return null
+    return term.dropLast(1)
 }
 
 internal fun splitIdentifier(raw: String): List<String> {

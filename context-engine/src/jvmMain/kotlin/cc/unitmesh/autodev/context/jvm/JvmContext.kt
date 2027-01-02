@@ -41,7 +41,7 @@ class JvmWorkspaceSnapshot(
         Files.walkFileTree(real, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
                 val name = dir.fileName?.toString().orEmpty()
-                return if (dir != real && (name.startsWith(".") || name in SKIP)) FileVisitResult.SKIP_SUBTREE
+                return if (dir != real && ((name.startsWith(".") && name != ".github") || name in SKIP)) FileVisitResult.SKIP_SUBTREE
                 else FileVisitResult.CONTINUE
             }
 

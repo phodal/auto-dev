@@ -40,8 +40,11 @@ class ContextEngineTest {
 
     @Test
     fun documentHitsIncludeMatchesPastTheFirstWindow() {
-        val hits = engine().search("quorum_recovery", 8).hits
-        assertTrue(hits.any { it.path == "README.md" && it.excerpt.contains("quorum_recovery") }, hits.toString())
+        val packed = engine().assemble(TaskContextRequest("quorum_recovery", budgetBytes = 8192))
+        assertTrue(
+            packed.evidence.any { it.path == "README.md" && it.excerpt.orEmpty().contains("quorum_recovery") },
+            packed.evidence.toString(),
+        )
     }
 
     @Test

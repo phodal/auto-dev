@@ -8,6 +8,8 @@ internal data class SymbolSpan(
     val start: Int,
     val end: Int,
     val signature: String,
+    val bare: String = name.substringAfterLast("::").substringAfterLast('.'),
+    val kind: String = "function",
 )
 
 internal data class IndexedFile(
@@ -33,13 +35,9 @@ private val TEXT_EXT = setOf(
     "gradle", "properties", "sql", "sh",
 )
 
-private val SYMBOL = Regex(
-    """(?:^|\s)(?:(?:public|private|protected|internal|pub|export|async|suspend|override|open|static|final)\s+){0,8}(?:(?:fun|function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)|(?:class|interface|object|struct|enum|trait|record)\s+([A-Za-z_][A-Za-z0-9_]*))""",
-)
-
 internal fun visiblePath(path: String): Boolean {
     val parts = path.replace('\\', '/').split('/')
-    if (parts.any { it in IGNORE_DIR || it.startsWith('.') && it != "." }) return false
+    if (parts.any { it in IGNORE_DIR || (it.startsWith('.') && it != "." && it != ".github") }) return false
     val name = parts.last()
     val ext = name.substringAfterLast('.', missingDelimiterValue = "").lowercase()
     return ext.isEmpty() || ext in TEXT_EXT
@@ -68,7 +66,7 @@ internal fun buildIndex(workspace: ContextWorkspace): CodeIndex {
         if (source.text.any { it == '\u0000' }) continue
         val lines = source.text.split('\n')
         val extracted = extractSymbols(path, lines)
-        val found = extracted.ifEmpty { fallbackSpans(path, lines) }
+        val found = if (classify(path) == FileKind.DOCUMENT) fallbackSpans(path, lines) else extracted.ifEmpty { fallbackSpans(path, lines) }
         val indexed = IndexedFile(
             path = path,
             text = source.text,
@@ -81,21 +79,6 @@ internal fun buildIndex(workspace: ContextWorkspace): CodeIndex {
         symbols += found
     }
     return CodeIndex(files.sortedBy { it.path }, symbols)
-}
-
-internal fun extractSymbols(path: String, lines: List<String>): List<SymbolSpan> {
-    val starts = mutableListOf<Pair<Int, String>>()
-    lines.forEachIndexed { index, line ->
-        if (line.length > 2_000) return@forEachIndexed
-        val match = SYMBOL.find(line) ?: return@forEachIndexed
-        val name = match.groupValues[1].ifEmpty { match.groupValues[2] }
-        if (name.isNotEmpty()) starts += (index + 1) to name
-    }
-    return starts.mapIndexed { i, (start, name) ->
-        val next = starts.getOrNull(i + 1)?.first ?: (lines.size + 1)
-        val end = minOf(lines.size, maxOf(start, next - 1), start + 80)
-        SymbolSpan(name, path, start, end, lines[start - 1].trim())
-    }
 }
 
 internal fun fallbackSpans(path: String, lines: List<String>): List<SymbolSpan> {
@@ -125,6 +108,10 @@ private fun recount(text: String): Map<String, Int> {
             splitIdentifier(raw).forEach { part ->
                 val piece = part.lowercase()
                 if (piece.length > 1) counts[piece] = (counts[piece] ?: 0) + 1
+                if (piece.length > 3 && piece.endsWith('s') && !piece.endsWith("ss")) {
+                    val stem = piece.dropLast(1)
+                    counts[stem] = (counts[stem] ?: 0) + 1
+                }
             }
         }
         latin.clear()

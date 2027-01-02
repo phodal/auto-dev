@@ -35,7 +35,12 @@ class ContextEngine(
     override fun search(query: String, limit: Int): SearchResult {
         validateQuery(query)
         if (limit !in 1..50) throw ContextEngineException("limit 须在 1..50")
-        val hits = rankedHits(query).take(limit).map { it.toHit(ensureIndex()) }
+        val index = ensureIndex()
+        val extra = expandQuantities(query)
+        val ranked = rankSymbols(index, query, extra)
+            .filter { index.byPath[it.symbol.path]?.kind != FileKind.DOCUMENT }
+        val functions = ranked.filter { it.symbol.kind == "function" }
+        val hits = (functions.ifEmpty { ranked }).take(limit).map { it.toHit(index) }
         return SearchResult(query, hits)
     }
 
@@ -190,14 +195,14 @@ class ContextEngine(
         }
         if (symbols.isNotEmpty()) {
             ranked = ranked.sortedByDescending { hit ->
-                if (symbols.any { it.equals(hit.symbol.name, true) }) hit.score + 6 else hit.score
+                if (symbols.any { it.equals(hit.symbol.bare, true) || it.equals(hit.symbol.name, true) }) hit.score + 6 else hit.score
             }
         }
         val fused = fuseFiles(ranked, index, query, 8)
         val byFile = ranked.groupBy { it.symbol.path }
         val ordered = fused.flatMap { path -> byFile[path].orEmpty() } + ranked.filter { it.symbol.path !in fused }
         val names = identifiers(query)
-        val definitions = ordered.filter { hit -> names.any { it.equals(hit.symbol.name, ignoreCase = true) } }
+        val definitions = ordered.filter { hit -> names.any { it.equals(hit.symbol.bare, ignoreCase = true) } }
         val calls = followCalls(index, definitions.ifEmpty { ordered }, 16)
         return (definitions + ordered + calls).distinctBy { Triple(it.symbol.path, it.symbol.start, it.symbol.end) }
     }
