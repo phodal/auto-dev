@@ -23,8 +23,20 @@ class RecordingExecutionEnvTest {
         assertTrue(emitted.length > 512)
         val row = store.listBySession("sess-rec").single()
         assertEquals(7, row.exitCode)
+        assertEquals(cc.unitmesh.autodev.durable.InvocationState.FAILED, row.state)
         assertTrue(row.outputSummary!!.length <= 513)
         assertEquals("agt-rec", row.agentId)
+    }
+
+    @Test fun nonZeroProcessExitIsStoredAsFailedWithExitCode() = runBlocking {
+        val store = MemoryInvocationStore()
+        val env = RecordingExecutionEnv(HugeOutputEnv(), store, "sess-fail", "agt-fail")
+        val code = env.process!!.run("false", 5.0, OperationContext("call-fail", AbortSignal())) { }
+        assertEquals(7, code)
+        val row = store.listBySession("sess-fail").single()
+        assertEquals(cc.unitmesh.autodev.durable.InvocationState.FAILED, row.state)
+        assertEquals(7, row.exitCode)
+        assertTrue(row.outputSummary!!.length <= 513)
     }
 
     private class HugeOutputEnv : ExecutionEnv {

@@ -21,6 +21,7 @@ import io.ktor.serialization.kotlinx.json.json
 import cc.unitmesh.autodev.gateway.DEFAULT_SSE_QUEUE_CAPACITY
 import cc.unitmesh.autodev.gateway.SseQueueOverflow
 import cc.unitmesh.autodev.gateway.sendBoundedSink
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -351,6 +352,7 @@ fun Application.platformApi(
                     kotlinx.coroutines.delay(50)
                 }
             }
+            call.coroutineContext[Job]?.cancel()
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

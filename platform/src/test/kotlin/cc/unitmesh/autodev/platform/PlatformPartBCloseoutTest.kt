@@ -22,6 +22,32 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class PlatformPartBCloseoutTest {
+    @Test fun localRunCommandDoesNotInheritSecretEnvironment() {
+        withCloseoutRuntime("autodev-proc-env") { fixture ->
+            val agent = launchLocalAgent(fixture)
+            val record = fixture.store.get("agent", agent.str("id")!!)!!
+            val secretName = listOf("HOME", "USER", "CURSOR_AGENT").firstOrNull { name ->
+                name !in PROCESS_ENVIRONMENT_ALLOWLIST && !System.getenv(name).isNullOrBlank()
+            } ?: System.getenv().entries.firstOrNull { (name, value) ->
+                name !in PROCESS_ENVIRONMENT_ALLOWLIST && value.isNotBlank() && !System.getenv("PATH").orEmpty().contains(value)
+            }?.key
+            assertTrue(secretName != null, "platform process should expose a non-allowlisted environment variable")
+            val secretValue = System.getenv(secretName)!!
+            val output = runBlocking {
+                fixture.runtime.runCommand(
+                    record,
+                    jsonOf(
+                        "command" to "printf 'PATH=%s\\nSECRET=%s\\n' \"\$PATH\" \"\${$secretName-unset}\"",
+                        "wait_ms" to 5_000,
+                    ),
+                )
+            }
+            assertTrue(output.contains("PATH=") && !output.contains("PATH=\n") && !output.contains("PATH=unset"), output)
+            assertTrue(output.contains("SECRET=unset"), output)
+            assertTrue(!output.contains("SECRET=$secretValue"), output)
+        }
+    }
+
     @Test fun backgroundRunCommandFinishesInvocationAfterProcessExits() {
         withCloseoutRuntime("autodev-bg-invocation") { fixture ->
             val agent = launchLocalAgent(fixture)

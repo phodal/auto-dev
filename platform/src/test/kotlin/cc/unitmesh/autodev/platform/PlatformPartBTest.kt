@@ -130,9 +130,21 @@ class PlatformPartBTest {
                 if (read > 0) slowSeen.append(String(buffer, 0, read))
             }
             assertTrue(
-                slowSeen.contains("overflow") || slowSeen.contains("gap") || slowSeen.contains("resync"),
+                slowSeen.contains("event: gap") || slowSeen.contains("\"reason\":\"overflow\"") || slowSeen.contains("\"type\":\"resync\""),
                 "slow client saw: ${slowSeen.toString().take(500)}",
             )
+            var closed = false
+            val closeDeadline = System.currentTimeMillis() + 5_000
+            while (!closed && System.currentTimeMillis() < closeDeadline) {
+                val read = try {
+                    withContext(Dispatchers.IO) { input.read(buffer) }
+                } catch (_: java.net.SocketTimeoutException) {
+                    -2
+                }
+                if (read == -1) closed = true
+                if (read > 0) slowSeen.append(String(buffer, 0, read))
+            }
+            assertTrue(closed, "slow client did not disconnect after gap/resync")
 
             var resumeFrom = 0L
             while (true) {
@@ -430,6 +442,73 @@ class PlatformPartBTest {
             }
             assertTrue(headerWins.any { it.contains("after-header") }, headerWins.toString())
             assertTrue(headerWins.none { it.contains("\"n\":0") || it.contains("\"n\": 0") }, headerWins.toString())
+        } finally {
+            client.close(); server.stop(100, 500); runtime.close(); store.close(); sessions.close()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun liveBurstBeyondQueueCapacityDoesNotFalseDisconnectReader() = runBlocking {
+        val dir = Files.createTempDirectory("autodev-platform-live-burst")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            platformApi(service, runtime, sseQueueCapacity = 8)
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val client = io.ktor.client.HttpClient(io.ktor.client.engine.cio.CIO) { expectSuccess = false }
+        try {
+            val boot = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/bootstrap") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+                }.bodyAsText()
+            ).jsonObject
+            val token = boot.str("token")!!
+            val org = boot.str("org_id")!!
+            val project = boot.str("project_id")!!
+            val configId = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/orgs/$org/projects/$project/agent-configs") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"source":"{\"instruction\":\"help\",\"model\":{\"provider_config\":\"local\",\"name\":\"faux-1\"}}","source_format":"json"}""")
+                }.bodyAsText()
+            ).jsonObject.str("id")!!
+            val agentId = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/orgs/$org/projects/$project/agents") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"config":"$configId"}""")
+                }.bodyAsText()
+            ).jsonObject.str("id")!!
+            val streamPath = "/api/v1/orgs/$org/projects/$project/agents/$agentId/events/stream"
+            val seen = mutableListOf<String>()
+            client.prepareGet("http://127.0.0.1:$port$streamPath") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+            }.execute { response ->
+                val channel = response.bodyAsChannel()
+                withTimeout(5_000) {
+                    while (seen.none { it.contains("agent_created") }) {
+                        val line = channel.readUTF8Line() ?: break
+                        seen += line
+                    }
+                }
+                delay(150)
+                repeat(80) { index -> runtime.event(project, agentId, "live", jsonOf("n" to index)) }
+                withTimeout(10_000) {
+                    while (seen.count { it.contains("\"event_kind\":\"live\"") } < 80) {
+                        val line = channel.readUTF8Line() ?: break
+                        seen += line
+                    }
+                }
+            }
+            assertTrue(seen.none { it.contains("event: gap") || it.contains("\"reason\":\"overflow\"") || it.contains("\"type\":\"resync\"") }, "false overflow during live burst: $seen")
+            assertTrue(seen.count { it.contains("\"event_kind\":\"live\"") } >= 80, "received ${seen.count { it.contains("\"event_kind\":\"live\"") }} of 80 live events")
         } finally {
             client.close(); server.stop(100, 500); runtime.close(); store.close(); sessions.close()
             dir.toFile().deleteRecursively()

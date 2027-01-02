@@ -23,10 +23,12 @@ class ProcessHub {
     private val exitListeners = ConcurrentHashMap<String, MutableList<(LiveProcess) -> Unit>>()
 
     fun start(agentId: String, command: String, workspace: Path): LiveProcess {
-        val process = ProcessBuilder("/bin/bash", "--noprofile", "--norc", "-c", command)
+        val builder = ProcessBuilder("/bin/bash", "--noprofile", "--norc", "-c", command)
             .directory(workspace.toFile())
             .redirectErrorStream(true)
-            .start()
+        // Match the host shell allowlist so platform commands do not inherit secrets.
+        builder.environment().keys.retainAll(PROCESS_ENVIRONMENT_ALLOWLIST)
+        val process = builder.start()
         val live = LiveProcess(newId("prc"), agentId, command, process)
         processes[live.id] = live
         thread(name = "autodev-proc-${live.id}", isDaemon = true) {
@@ -117,3 +119,4 @@ class ProcessHub {
 }
 
 private const val MAX_PROCESS_OUTPUT = 1_048_576
+internal val PROCESS_ENVIRONMENT_ALLOWLIST = setOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
