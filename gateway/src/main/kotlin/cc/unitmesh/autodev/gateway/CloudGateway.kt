@@ -28,6 +28,12 @@ private val principalKey = AttributeKey<String>("session-principal")
 fun Application.cloudGateway(
     supervisor: SessionSupervisor,
     authenticate: suspend (ApplicationCall) -> String?,
+) = installCloudRoutes(supervisor, authenticate)
+
+internal fun Application.installCloudRoutes(
+    supervisor: SessionSupervisor,
+    authenticate: suspend (ApplicationCall) -> String?,
+    personal: PersonalSessions? = null,
 ) {
     install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
     install(SSE)
@@ -43,8 +49,15 @@ fun Application.cloudGateway(
         }
     }
     routing {
+        if (personal != null) personalRoutes(personal)
         route("/v1/sessions/{id}") {
             install(access)
+            if (personal != null) {
+                get {
+                    val id = checkNotNull(call.parameters["id"])
+                    personal.conversation(id, call)
+                }
+            }
             post("/submissions") {
                 val id = checkNotNull(call.parameters["id"])
                 val body = call.receive<CloudInput>()
@@ -81,12 +94,12 @@ fun Application.cloudGateway(
                     Delivery.ACCEPTED, Delivery.DUPLICATE -> call.respond(HttpStatusCode.OK, result.name)
                 }
             }
-            watchSession(supervisor.store)
+            watchSession(supervisor.store) { authenticate(it) == it.attributes[principalKey] }
         }
         // Preserve the original watch URL for reconnecting clients without exposing lease or takeover.
         route("/sessions/{id}") {
             install(access)
-            watchSession(supervisor.store)
+            watchSession(supervisor.store) { authenticate(it) == it.attributes[principalKey] }
         }
     }
 }

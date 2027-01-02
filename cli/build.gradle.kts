@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     implementation(project(":host"))
+    implementation(project(":gateway"))
     implementation(libs.acp.sdk)
     implementation(libs.acp.model)
     // ACP's logging facade requires an SLF4J binding. Keep protocol stdout free of SDK diagnostics.

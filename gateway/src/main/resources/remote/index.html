@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#ffffff">
+  <title>AutoDev · 远程会话</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg aria-hidden="true" width="0" height="0" class="symbols" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="chat" viewBox="0 0 24 24"><path d="M8 19H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-5l-5 3z"/><path d="M8 10h8m-8 4h5"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="leave" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m6-13 5 5-5 5m5-5H9"/></symbol>
+    <symbol id="menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h13M3 18h18"/></symbol>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3 4 6v5c0 5 4 9 8 10 4-1 8-5 8-10V6zM8 12l3 3 5-6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  </svg>
+  <main id="login">
+    <form id="pair" class="card">
+      <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">AutoDev</div>
+      <div class="illustration" aria-hidden="true">
+        <svg viewBox="0 0 272 106" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="31" y="14" width="116" height="76" rx="7" class="surface"/>
+          <path d="M18 83h142l-7 9H26z" class="surface"/><path d="M77 87h23"/>
+          <path d="m63 39-10 8 10 8M73 55h18" class="accent"/>
+          <path d="M124 48h82" stroke-dasharray="3 6" class="accent"/>
+          <circle cx="164" cy="48" r="15" class="surface accent"/><path d="m158 48 4 4 8-9" class="accent"/>
+          <rect x="200" y="12" width="47" height="83" rx="9" class="surface"/>
+          <path d="M218 19h11m-10 69h9"/><path d="M211 44h25m-25 8h16m-16 8h20" class="accent"/>
+        </svg>
+      </div>
+      <h1>接续你的会话</h1>
+      <p>在服务端另开一个终端，运行下方命令。每台设备需要一个新配对码。</p>
+      <code>autodev3 server pair</code>
+      <label for="code">一次性配对码<span>2 分钟内有效</span></label>
+      <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="18" placeholder="XXXX-XXXX-XXXX" required>
+      <button class="primary" id="join">连接到服务</button>
+      <p class="error" id="pairError" role="alert"></p>
+    </form>
+  </main>
+  <div id="app" hidden>
+    <button type="button" aria-label="收起会话列表" id="shade" hidden></button>
+    <aside id="sidebar">
+      <div class="brand"><img src="/icon.svg" width="32" height="32" alt="">AutoDev<button id="hideMenu" class="icon mobile" aria-label="关闭菜单"><svg><use href="#close"/></svg></button></div>
+      <button id="create" class="outline"><svg><use href="#plus"/></svg>新建会话</button>
+      <h2>我的会话</h2>
+      <nav id="sessions" aria-label="我的会话"></nav>
+      <footer><div class="model"><span>当前模型</span><strong id="model"></strong></div>
+        <button id="logout"><svg><use href="#leave"/></svg>退出此设备</button>
+      </footer>
+    </aside>
+    <main id="room">
+      <header>
+        <button id="showMenu" class="icon mobile" aria-label="会话列表" aria-controls="sidebar" aria-expanded="false"><svg><use href="#menu"/></svg></button>
+        <h1 id="title"></h1>
+        <span class="connection" role="status" id="connection">连接中</span>
+      </header>
+      <div id="timeline">
+        <div id="empty" hidden><img width="48" height="48" src="/icon.svg" alt=""><h2>从这里开始</h2><p>发送第一条消息，之后可以在手机、桌面或终端继续。</p></div>
+        <div id="messages" class="column" role="log" aria-label="会话消息"></div>
+      </div>
+      <div class="column" id="controls">
+        <section id="approval" hidden aria-labelledby="approvalTitle">
+          <div class="row"><svg><use href="#shield"/></svg><strong id="approvalTitle">请求等待批准</strong><span id="deadline"></span></div>
+          <div id="original" tabindex="0"></div>
+          <div class="row"><small id="requestId"></small><button id="deny" class="outline">拒绝</button><button id="approve" class="primary">批准执行</button></div>
+        </section>
+        <div id="status" role="status"></div>
+        <div id="problem" role="alert" class="error"></div>
+        <form id="compose">
+          <textarea id="prompt" rows="1" aria-label="消息" placeholder="发送消息…" maxlength="32000" required></textarea>
+          <button id="send" class="primary icon" aria-label="发送消息" disabled><svg><use href="#arrow"/></svg></button>
+        </form>
+        <div class="hint"><svg><use href="#shield"/></svg><span id="policy"></span><span class="desktop">Enter 发送 · Shift + Enter 换行</span></div>
+      </div>
+    </main>
+  </div>
+  <dialog id="newSession" aria-labelledby="newTitle">
+    <form id="newForm">
+      <h2 id="newTitle">新建会话</h2>
+      <label for="newId">会话名称</label>
+      <input id="newId" maxlength="64" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如 project-review">
+      <p>使用英文字母、数字、短横线或下划线，最多 64 个字符。</p>
+      <p id="createError" role="alert" class="error"></p>
+      <div class="row"><button type="button" id="cancel" class="outline">取消</button><button class="primary" id="confirm">创建</button></div>
+    </form>
+  </dialog>
+  <noscript>请启用 JavaScript 以使用远程会话。</noscript>
+</body>
+</html>

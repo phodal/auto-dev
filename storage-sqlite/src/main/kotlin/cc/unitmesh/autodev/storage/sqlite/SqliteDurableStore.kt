@@ -318,6 +318,24 @@ class SqliteDurableStore private constructor(
     override suspend fun inboxEntry(sessionId: String, requestId: String): InboxEntry? =
         exclusive { readInbox(sessionId, requestId) }
 
+    /** Read-only discovery for the single-owner SQLite server. Authorization is checked by the host. */
+    suspend fun sessionIds(principal: String): List<String> = exclusive {
+        connection.prepareStatement("SELECT session_id FROM sessions WHERE principal = ? ORDER BY session_id").use {
+            it.setString(1, principal)
+            it.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }
+        }
+    }
+
+    /** Waiting and unresolved heads have no immediate wake. Show the last outcome when idle. */
+    suspend fun currentRequest(sessionId: String): InboxEntry? = exclusive {
+        readInbox(sessionId) ?: connection.prepareStatement(
+            "SELECT * FROM session_inbox WHERE session_id = ? ORDER BY position DESC LIMIT 1"
+        ).use {
+            it.setString(1, sessionId)
+            it.executeQuery().use { rows -> if (rows.next()) rows.toInboxEntry() else null }
+        }
+    }
+
     private fun readInbox(sessionId: String, requestId: String? = null): InboxEntry? {
         val filter = if (requestId == null) "NOT finished ORDER BY position LIMIT 1" else "request_id = ?"
         return connection.prepareStatement("SELECT * FROM session_inbox WHERE session_id = ? AND $filter").use {

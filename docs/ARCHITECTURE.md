@@ -77,7 +77,8 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 flowchart TD
   SDK[js-sdk · JS 发行包] --> Host[host]
   CLI[cli] --> Host
-  Gateway[gateway] --> Host
+  CLI --> Gateway[gateway]
+  Gateway --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
   Platform[platform] --> Gateway

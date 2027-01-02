@@ -1,0 +1,11 @@
+{
+  "name": "AutoDev · 远程会话",
+  "short_name": "AutoDev",
+  "lang": "zh-CN",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "background_color": "#ffffff",
+  "theme_color": "#3854d8",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

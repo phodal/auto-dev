@@ -25,6 +25,9 @@ data class SubmissionView(
     val answer: String? = null,
 )
 
+@Serializable
+data class RequestSummary(val requestId: String, val status: String, val untilMillis: Long?, val text: String?)
+
 /** Run in the service's own scope, independently of any HTTP request or subscriber. */
 class SessionSupervisor(
     val store: SessionInboxStore,
@@ -171,6 +174,15 @@ class SessionSupervisor(
     suspend fun audit(sessionId: String, principal: String, requestId: String): JsonObject? {
         if (!owns(sessionId, principal)) return null
         return store.readDocument(sessionId, DocumentRef("unknown-audit", sessionId, requestId))
+    }
+
+    /** Describe the original input only to its owner. Avoid loading an entire archived reply on each poll. */
+    suspend fun describe(sessionId: String, principal: String, requestId: String): RequestSummary? {
+        if (!owns(sessionId, principal)) return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        val state = checkpoint(entry)
+        return RequestSummary(requestId, state?.status?.name ?: "QUEUED", state?.untilMillis,
+            entry.input.string("text").takeIf { !entry.finished })
     }
 
     /** A gate covers this immutable request, never an arbitrary tool or a future request. */

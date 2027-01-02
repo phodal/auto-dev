@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('../cli/build/install/autodev3/bin/autodev3', import.meta.url));
+async function until(check, why) {
+  const end = Date.now() + 30000;
+  while (Date.now() < end) {
+    const result = await check();
+    if (result) return result;
+    await delay(100);
+  }
+  throw Error(why);
+}
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'autodev-remote-'));
+  const home = join(root, 'server'), other = join(root, 'device'), repo = join(root, 'repo');
+  await mkdir(repo);
+  await writeFile(join(repo, 'README.md'), 'read-only test');
+  const key = 'fixture-only-model-key';
+  const calls = [], children = new Set();
+  const provider = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    calls.push({body, authorized: request.headers.authorization === `Bearer ${key}`});
+    const choice = { delta: { content: 'reply ' + calls.length }, finish_reason: 'stop' };
+    response.writeHead(200, {'Content-Type': 'text/event-stream'});
+    response.end('data: ' + JSON.stringify({choices:[choice]}) + '\n\ndata: [DONE]\n\n');
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const env = {PATH:process.env.PATH, JAVA_HOME:process.env.JAVA_HOME, HOME:root, JAVA_OPTS:'-Duser.home="'+root+'"'};
+  const model = {AUTODEV3_MODEL:'fixture', AUTODEV3_API_KEY:key, AUTODEV3_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`};
+  t.after(async () => {
+    const left = [...children];
+    for (const child of left) child.process.kill();
+    await Promise.allSettled(left.map(child => child.closed));
+    provider.closeAllConnections(); provider.close();
+    await rm(root, {recursive:true,force:true});
+  });
+  function start(args, dir, extra = {}) {
+    const child = spawn(cli, [...args, '--state-dir', dir], {cwd:repo, env:{...env,...extra}});
+    const state = {process:child, out:'', err:'', closed:once(child,'close')};
+    children.add(state);
+    child.on('close', () => children.delete(state));
+    child.stdout.setEncoding('utf8').on('data', text => state.out += text);
+    child.stderr.setEncoding('utf8').on('data', text => state.err += text);
+    return state;
+  }
+  async function run(dir, args, {input='',status=0,extra={}} = {}) {
+    const child = start(args,dir,extra);
+    child.process.stdin.end(input);
+    const timer = setTimeout(() => child.process.kill('SIGKILL'),30000);
+    const [code] = await child.closed.finally(() => clearTimeout(timer));
+    assert(!child.err.includes(key) && !child.out.includes(key));
+    assert.equal(code,status,child.err);
+    return child.out.trim();
+  }
+  async function serve(...options) {
+    const server = start(['server','--port','0',...options],home,model);
+    const origin = await until(() => {
+      if (server.process.exitCode != null) throw Error(server.err);
+      return server.out.match(/http:\/\/127\.0\.0\.1:\d+\n/)?.[0].trim();
+    },'Server did not start');
+    const {token} = JSON.parse(await readFile(join(home,'owner.json'),'utf8'));
+    assert(!server.err.includes(token) && !server.out.includes(token));
+    const headers = {Authorization:'Bearer '+token};
+    const snapshot = async () => {
+      const response = await fetch(origin+'/v1/sessions/main',{headers});
+      assert.equal(response.status,200);
+      return response.json();
+    };
+    const wait = (status, id) => until(async () => {
+      const data = await snapshot();
+      return data.current?.status === status && (!id || data.current.requestId === id) && data;
+    },'Did not reach '+status);
+    return {origin,wait,snapshot,async stop() {
+      server.process.kill(); await server.closed;
+      assert(!server.err.includes(key) && !server.err.includes(token));
+      assert(!(await readdir(home)).includes('owner.json'));
+    }};
+  }
+  return {calls,home,other,repo,model,serve,run,start};
+}
+
+test('distributed server, paired CLI, approval after restart and idempotent handoff', {timeout:120000}, async t => {
+  const {home,other,model,serve,run,start,calls} = await fixture(t);
+  const first = await serve('--approval');
+  const page = await fetch(first.origin);
+  assert.match(await page.text(), /一次性配对码/);
+  const pair = async origin => {
+    const code = await run(home,['server','pair']);
+    assert.match(code,/^[A-Z2-9]{4}(-[A-Z2-9]{4}){2}$/);
+    await run(other,['pair','--server',origin],{input:code+'\n'});
+    await run(other,['pair','--server',origin],{input:code+'\n',status:1});
+    if (process.platform !== 'win32') assert.equal((await stat(join(other,'device.json'))).mode & 0o777,0o600);
+  };
+  await pair(first.origin);
+  assert.equal(await run(other,['sessions']),'main');
+  assert.equal(await run(other,['sessions','--create','project']),'main\nproject');
+  const request = ['attach','main','--send','记住这条消息','--request-id','r1','--json'];
+  assert.equal(JSON.parse(await run(home,request)).requestId,'r1');
+  const pending = await first.wait('WAITING');
+  assert.equal(pending.current.text,'记住这条消息');
+  assert.deepEqual(JSON.parse(await run(other,['attach','main','--once','--json'])),pending);
+  assert.equal(calls.length,0);
+  await run(home,['server','--port','0','--approval'],{extra:model,status:1});
+  await first.stop();
+  await run(home,['server','--port','0','--approval'],{extra:{...model,AUTODEV3_MODEL:'changed'},status:2});
+  const second = await serve('--approval');
+  assert.equal((await second.wait('WAITING')).current.untilMillis,pending.current.untilMillis);
+  await pair(second.origin);
+  const watcher = start(['attach','main'],other);
+  await until(() => watcher.err.includes('记住这条消息'),'Interactive watcher did not show approval input');
+  watcher.process.stdin.write('/approve r1\n');
+  await second.wait('COMPLETED');
+  await until(() => watcher.out.includes('reply 1'),'Interactive client did not display the answer');
+  watcher.process.stdin.end('/quit\n');
+  assert.deepEqual(await watcher.closed,[0,null]);
+  assert.equal(JSON.parse(await run(other,request)).answer,'reply 1');
+  await run(other,['attach','main','--send','changed','--request-id','r1'],{status:1});
+  assert.equal(JSON.parse(await run(home,['attach','main','--status','r1','--json'])).status,'COMPLETED');
+  assert.equal(await run(other,['attach','main','--approve','r1']),'DUPLICATE');
+  await run(other,['attach','main','--deny','r1'],{status:1});
+  await run(home,['attach','main','--send','second','--request-id','r2']);
+  await second.wait('WAITING','r2');
+  await run(other,['attach','main','--deny','r2']);
+  const denied = await second.wait('DENIED');
+  assert.equal(denied.messages.length,2);
+  assert.equal(calls.length,1);
+  assert(calls[0].authorized);
+  assert.deepEqual(calls[0].body.tools ?? [],[]);
+  assert(!JSON.stringify(calls).includes(model.AUTODEV3_API_KEY));
+  await run(other,['logout']);
+  assert(!(await readdir(other)).includes('device.json'));
+  await run(other,['sessions'],{status:2});
+  await second.stop();
+});
+
+test('workspace is opt-in and only the four read tools reach the model', {timeout:60000}, async t => {
+  const {home,repo,model,serve,run,calls} = await fixture(t);
+  await run(home,['server','--workspace',repo,'--allow-shell'],{extra:model,status:2});
+  await run(join(repo,'private'),['server','--workspace',repo],{extra:model,status:2});
+  const server = await serve('--workspace',repo);
+  await run(home,['attach','main','--send','inspect']);
+  await server.wait('COMPLETED');
+  assert.deepEqual(calls[0].body.tools.map(tool => tool.function.name).sort(),['find','grep','ls','read']);
+  await server.stop();
+});
