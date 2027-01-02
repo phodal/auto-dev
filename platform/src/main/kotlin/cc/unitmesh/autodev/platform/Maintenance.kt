@@ -29,9 +29,22 @@ class Maintenance(
     suspend fun runOnce(now: Long = System.currentTimeMillis()) {
         enqueueWebhooks()
         runtime.expireOpenInteractions(now)
+        try {
+            runtime.publishCompletedAnswers()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Keep delivery and timeout enforcement running when one publication fails.
+        }
         runtime.deliverReadyInputs(now)
         runtime.enforceSubagentTimeouts(now)
-        runtime.publishCompletedAnswers()
+        try {
+            runtime.publishCompletedAnswers()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A later tick can retry publication without skipping the rest of this pass.
+        }
         service.store.list("machine").forEach { machine ->
             if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id, now)) {
                 service.machines.markOffline(machine.id)

@@ -34,13 +34,32 @@ class PlatformTools(
             if (!policy.enabled) return
             tools += Registration(tool, effect, "1")
         }
-        add("web_fetch", Effect.READ, platformTool("web_fetch", "Fetch a public HTTP URL as text") { args ->
+        add("web_fetch", Effect.READ, platformTool("web_fetch", "Fetch a public HTTP URL as text with GET or HEAD") { args ->
             val url = args.str("url") ?: error("url is required")
+            val method = (args.str("method") ?: "GET").uppercase()
+            if (method != "GET" && method != "HEAD") {
+                error("web_fetch only allows GET or HEAD; use web_request for mutating HTTP methods")
+            }
             val headers = args.obj("headers")?.mapValues { (_, value) ->
                 (value as? JsonPrimitive)?.content ?: value.toString()
             } ?: emptyMap()
-            val (status, body) = runtime.fetchForAgent(agent, url, headers, args.str("method") ?: "GET", args.str("body"))
+            val (status, body) = runtime.fetchForAgent(agent, url, headers, method, null)
             runtime.overflow(agent, "web_fetch.txt", "HTTP $status\n$body")
+        })
+        add("web_request", Effect.WRITE, platformTool("web_request", "Send a mutating HTTP request to a public URL") { args ->
+            val url = args.str("url") ?: error("url is required")
+            val method = (args.str("method") ?: "POST").uppercase()
+            if (method in setOf("GET", "HEAD")) {
+                error("web_request does not allow GET or HEAD; use web_fetch")
+            }
+            if (method !in setOf("POST", "PUT", "PATCH", "DELETE")) {
+                error("web_request only allows POST, PUT, PATCH, or DELETE")
+            }
+            val headers = args.obj("headers")?.mapValues { (_, value) ->
+                (value as? JsonPrimitive)?.content ?: value.toString()
+            } ?: emptyMap()
+            val (status, body) = runtime.fetchForAgent(agent, url, headers, method, args.str("body"))
+            runtime.overflow(agent, "web_request.txt", "HTTP $status\n$body")
         })
         add("web_search", Effect.READ, platformTool("web_search", "Search the public web") { args ->
             val query = args.str("query") ?: error("query is required")
@@ -142,7 +161,7 @@ class PlatformTools(
         }
         compiled.mcp.forEach { (server, spec) ->
             val config = spec as? JsonObject ?: return@forEach
-            runtime.mcpTools(agent, server, config).forEach { tool ->
+            runtime.mcpTools(agent, compiled, server, config).forEach { tool ->
                 tools += Registration(tool, Effect.WRITE, "1")
             }
         }

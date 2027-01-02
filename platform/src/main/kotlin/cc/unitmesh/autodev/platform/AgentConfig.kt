@@ -93,7 +93,7 @@ private fun permissionOf(name: String, spec: JsonObject): String {
 }
 
 private fun defaultPermission(name: String) = when (name) {
-    "run_command", "write_process", "write", "edit", "bash" -> "always_ask"
+    "run_command", "write_process", "write", "edit", "bash", "web_request" -> "always_ask"
     else -> "always_allow"
 }
 
