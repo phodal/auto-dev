@@ -269,6 +269,18 @@ class PostgresDurableStore private constructor(
     private fun readSubmission(sessionId: String, requestId: String): JsonObject? =
         readJson("SELECT payload_json FROM submissions WHERE session_id = ? AND request_id = ?", sessionId, requestId)
 
+    override suspend fun requestIdForAttempt(sessionId: String, attemptId: String): String? = exclusive {
+        connection.prepareStatement(
+            "SELECT request_id FROM submissions WHERE session_id = ? AND payload_json::jsonb ->> 'attemptId' = ? LIMIT 2"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, attemptId)
+            statement.executeQuery().use { rows ->
+                if (rows.next()) rows.getString(1).takeUnless { rows.next() } else null
+            }
+        }
+    }
+
     override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = exclusive {
         connection.prepareStatement(
             "SELECT value_json FROM memos WHERE session_id = ? AND task_id = ? AND name = ?"

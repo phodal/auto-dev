@@ -171,38 +171,10 @@ class ExecutionHost(
     } else ModelStream { request, emit ->
         dispatchVirtual(model, request, emit)
     }
-    private val routedStream = if (durable == null) innerStream else ModelStream { request, emit ->
-        // Every model effect gets its own durable identity. Message count is useful checkpoint
-        // metadata, but it is not unique across turns and must never be used as the task key.
-        val taskId = durableModelTaskId()
-        durable.runner.enqueue(
-            durable.lease,
-            TaskRecord(
-                id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
-                    put("messages", request.messages.size)
-                },
-                status = TaskStatus.REQUESTED,
-            ),
-        )
-        checkNotNull(durable.runner.claim(durable.lease, taskId)) { "Model task was claimed by another writer" }
-        try {
-            innerStream.stream(request, emit).also {
-                durable.runner.complete(
-                    durable.lease,
-                    taskId,
-                    buildJsonObject { put("done", true) },
-                )
-            }
-        } catch (failure: Throwable) {
-            durable.runner.interrupt(
-                durable.lease,
-                taskId,
-                buildJsonObject { put("error", failure.message ?: "interrupted") },
-            )
-            throw failure
-        }
-    }
+    private fun trackedStream(stream: ModelStream, purpose: String) = durable?.modelStream(
+        stream, purpose, owner = { checkNotNull(observed.value).id }, leaf = { leafId },
+    ) ?: stream
+    private val routedStream = trackedStream(innerStream, "turn")
     internal val toolHooks: ToolHooks =
         if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
         else hooks.withPlugins { installed.value.interceptors }
@@ -377,7 +349,7 @@ class ExecutionHost(
         return execute(Active(binding.sessionId), text)
     }
 
-    private suspend fun withSubmissionSlot(block: suspend () -> RunResult): RunResult {
+    private suspend fun <T> withSubmissionSlot(block: suspend () -> T): T {
         if (!submissions.tryLock()) throw SubmissionConflict("A prompt is already active")
         try {
             return block()
@@ -440,22 +412,32 @@ class ExecutionHost(
         val last = history.lastOrNull() ?: return false
         if (last.role == "user" || last.role == "toolResult") return true
         if (last.role != "assistant") return false
-        if (last.calls.any { call -> history.none { it.role == "toolResult" && it.fields.string("toolCallId") == call.id } }) {
-            return true
-        }
-        return last.stopReason != StopReason.STOP
+        // A result preceding this assistant cannot answer a call in the current batch.
+        return last.calls.isNotEmpty() || last.stopReason !in setOf(StopReason.STOP, StopReason.TOOL_USE)
     }
 
-    suspend fun resume(): RunResult = withSubmissionSlot {
+    suspend fun resume(): RunResult = withSubmissionSlot { checkNotNull(resumeSelected(onlyIfNeeded = false)) }
+
+    /** Takeover is idempotent. Background work alone never authorizes a conversation continuation. */
+    suspend fun resumeIfNeeded(): RunResult? = withSubmissionSlot { resumeSelected(onlyIfNeeded = true) }
+
+    private suspend fun resumeSelected(onlyIfNeeded: Boolean): RunResult? {
         val pending = durable?.store?.readDocument(binding.sessionId, activeSubmission(binding.sessionId))
-        if (pending == null) {
-            awaitBackgroundCompactionIfNeeded()
-            execute(Active(binding.sessionId), null, recover = true)
-        } else {
+        if (pending != null) {
             val text = pending.string("text") ?: throw SubmissionConflict("Missing pending input")
             val id = pending.string("requestId") ?: throw SubmissionConflict("Missing pending request id")
-            submit(checkNotNull(durable), text, id)
+            val runtime = checkNotNull(durable)
+            if (pending.string("status") != "pending" || runtime.store.findSubmission(binding.sessionId, id) != pending) {
+                throw SubmissionConflict("Pending submission does not match the accepted request")
+            }
+            return submit(runtime, text, id)
         }
+        if (onlyIfNeeded && !selectedTailNeedsResume()) {
+            durable?.reconcileCompletedModels()
+            return null
+        }
+        awaitBackgroundCompactionIfNeeded()
+        return execute(Active(binding.sessionId), null, recover = true)
     }
 
     /** Wait for a deferred background compaction. Tests use this before closing the host. */
@@ -773,7 +755,10 @@ class ExecutionHost(
                         sessionId = binding.sessionId,
                         kind = TaskKind.EXTENSION,
                         replay = ReplayPolicy.SAFE,
-                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                        checkpoint = buildJsonObject {
+                            put("attempt", run.attempt.id)
+                            run.submission?.let { put("requestId", it.id) }
+                        },
                         status = TaskStatus.RUNNING,
                     )
                 )
@@ -817,6 +802,7 @@ class ExecutionHost(
                                     }
                                     recordSubmission(it.id, it.record(run.attempt, status, result))
                                     putDocument(activeSubmission(binding.sessionId), null)
+                                    if (succeeded) retireSupersededModels(it.id, run.attempt.id)
                                 }
                                 cancelled
                             }
@@ -839,13 +825,13 @@ class ExecutionHost(
         if (signal.aborted) throw kotlinx.coroutines.CancellationException("Summarization aborted")
         val level = session.state.thinkingLevel
         val summary = if (virtualKey == null) {
-            modelSummarizer(selected, routedStream, level, binding.sessionId, options)
+            modelSummarizer(selected, trackedStream(innerStream, "summary"), level, binding.sessionId, options)
         } else {
             val route = run.approvedRoute ?: resolveVirtual(level, session.state.messages, signal)
                 ?: return@Summarizer virtualStop(selected, aborted = signal.aborted)
             run.approvedRoute = route
             val (target, thinking) = route
-            modelSummarizer(target.model, target.stream, thinking, binding.sessionId, target.options)
+            modelSummarizer(target.model, trackedStream(target.stream, "summary"), thinking, binding.sessionId, target.options)
         }
         summary.summarize(prompt, signal)
     }

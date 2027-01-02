@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.durable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Clock
 
 /** In-memory DurableStore used by common tests and as the semantic reference for SQLite. */
@@ -204,6 +205,10 @@ class MemoryDurableStore(
 
     override suspend fun findSubmission(sessionId: String, requestId: String): JsonObject? = mutex.withLock {
         sessions[sessionId]?.submissions[requestId]
+    }
+
+    override suspend fun requestIdForAttempt(sessionId: String, attemptId: String): String? = mutex.withLock {
+        sessions[sessionId]?.submissions?.entries?.singleOrNull { it.value["attemptId"] == JsonPrimitive(attemptId) }?.key
     }
 
     override suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject? = mutex.withLock {

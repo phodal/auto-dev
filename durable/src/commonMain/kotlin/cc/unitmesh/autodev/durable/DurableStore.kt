@@ -219,6 +219,8 @@ interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun lookupTask(sessionId: String, taskId: String): TaskRecord?
     suspend fun unfinishedTasks(sessionId: String): List<TaskRecord>
     suspend fun findSubmission(sessionId: String, requestId: String): JsonObject?
+    /** Optional migration lookup for old attempt checkpoints lacking a request id. Ambiguity returns null. */
+    suspend fun requestIdForAttempt(sessionId: String, attemptId: String): String? = null
     suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject?
     suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject?
     suspend fun listReceipts(sessionId: String): List<DurableReceipt>

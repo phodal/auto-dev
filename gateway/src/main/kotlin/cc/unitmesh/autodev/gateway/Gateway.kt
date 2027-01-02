@@ -118,7 +118,7 @@ fun Application.gateway(
             val hosted = sessions.host(id)
             if (hosted != null) {
                 try {
-                    val resumed = if (needsResume(store, id)) hosted.resume() else null
+                    val resumed = hosted.resumeIfNeeded()
                     call.respond(
                         SubmitResponse(
                             id,
@@ -165,35 +165,4 @@ fun Application.gateway(
             }
         }
     }
-}
-
-private suspend fun needsResume(store: DurableStore, sessionId: String): Boolean {
-    if (store.unfinishedTasks(sessionId).any {
-        it.status == cc.unitmesh.autodev.durable.TaskStatus.REQUESTED ||
-            it.status == cc.unitmesh.autodev.durable.TaskStatus.RUNNING
-    }) return true
-    val loaded = store.load(sessionId) ?: return false
-    val last = selectedBranch(loaded).asReversed().firstOrNull { entry ->
-        entry["type"]?.toString()?.contains("message") == true
-    } ?: return false
-    val message = last["message"] as? kotlinx.serialization.json.JsonObject ?: return false
-    val role = (message["role"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-    if (role == "user" || role == "toolResult") return true
-    if (role != "assistant") return false
-    val stop = (message["stopReason"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-    return stop != "stop"
-}
-
-private fun selectedBranch(loaded: cc.unitmesh.autodev.durable.DurableSnapshot): List<kotlinx.serialization.json.JsonObject> {
-    val index = loaded.entries.associateBy { it["id"]?.let { id -> (id as kotlinx.serialization.json.JsonPrimitive).content } }
-    val branch = mutableListOf<kotlinx.serialization.json.JsonObject>()
-    val seen = mutableSetOf<String>()
-    var id = loaded.leafId
-    while (id != null && seen.add(id)) {
-        val entry = index[id] ?: break
-        branch.add(entry)
-        val parent = entry["parentId"]
-        id = (parent as? kotlinx.serialization.json.JsonPrimitive)?.content?.takeUnless { parent is kotlinx.serialization.json.JsonNull }
-    }
-    return branch.asReversed()
 }
