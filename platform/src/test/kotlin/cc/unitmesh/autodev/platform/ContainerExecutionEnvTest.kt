@@ -4,6 +4,8 @@ import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.coding.tools.OperationContext
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -17,6 +19,7 @@ class FakeContainerRunner : ContainerRunner {
     val stopped = mutableListOf<String>()
     val removed = mutableListOf<String>()
     var nextExec: ContainerExecResult = ContainerExecResult(0, "ok")
+    var failRemove: String? = null
     var running = true
     private val runningIds = mutableSetOf<String>()
     private val named = mutableMapOf<String, NamedContainer>()
@@ -64,6 +67,7 @@ class FakeContainerRunner : ContainerRunner {
     }
 
     override fun remove(containerId: String) {
+        failRemove?.let { throw IllegalStateException(it) }
         removed += containerId
         val namedHit = named[containerId]
         if (namedHit != null) {
@@ -259,6 +263,109 @@ class ContainerExecutionEnvTest {
         dir.toFile().deleteRecursively()
     }
 
+    @Test fun commandStderrSecretsAreNotLoggedRaw() {
+        val secret = "stderr-secret-token-xyz"
+        val logged = mutableListOf<String>()
+        val handler = object : java.util.logging.Handler() {
+            override fun publish(record: java.util.logging.LogRecord) {
+                logged += record.message.orEmpty()
+                record.thrown?.message?.let { logged += it }
+            }
+            override fun flush() {}
+            override fun close() {}
+        }
+        val root = java.util.logging.Logger.getLogger("")
+        val cli = java.util.logging.Logger.getLogger("cc.unitmesh.autodev.platform.CliContainerRunner")
+        root.addHandler(handler)
+        cli.addHandler(handler)
+        try {
+            val fake = installExecDocker { command ->
+                "printf '%s\\n' '$secret' >&2; printf 'ok\\n'"
+            }
+            val runner = CliContainerRunner(engine = fake.engine)
+            val result = runner.exec("ctr-secret", "ignored", 5_000, emptyMap())
+            assertTrue(result.stderr.contains(secret) || result.output.contains(secret))
+            assertFalse(logged.any { it.contains(secret) })
+            fake.close()
+        } finally {
+            root.removeHandler(handler)
+            cli.removeHandler(handler)
+        }
+    }
+
+    @Test fun mixedStdoutAndStderrKeepArrivalOrder() {
+        val fake = installExecDocker { "printf 'first\\n' >&2; sleep 0.05; printf 'second\\n'" }
+        val runner = CliContainerRunner(engine = fake.engine)
+        val result = runner.exec("ctr-order", "ignored", 5_000, emptyMap())
+        val first = result.output.indexOf("first")
+        val second = result.output.indexOf("second")
+        assertTrue(first >= 0 && second >= 0, result.output)
+        assertTrue(first < second, result.output)
+        fake.close()
+    }
+
+    @Test fun removeTreatsMissingContainerAsSuccessAndSurfacesOtherFailures() {
+        val missingDir = Files.createTempDirectory("fake-docker-rm-missing")
+        val missingEngine = missingDir.resolve("docker")
+        Files.writeString(
+            missingEngine,
+            """
+            #!/bin/sh
+            echo "Error: No such container: missing" >&2
+            exit 1
+            """.trimIndent() + "\n",
+        )
+        missingEngine.toFile().setExecutable(true)
+        CliContainerRunner(engine = missingEngine.toAbsolutePath().toString()).remove("missing")
+        missingDir.toFile().deleteRecursively()
+
+        val brokenDir = Files.createTempDirectory("fake-docker-rm-fail")
+        val brokenEngine = brokenDir.resolve("docker")
+        Files.writeString(
+            brokenEngine,
+            """
+            #!/bin/sh
+            echo "permission denied" >&2
+            exit 1
+            """.trimIndent() + "\n",
+        )
+        brokenEngine.toFile().setExecutable(true)
+        assertFailsWith<IllegalStateException> {
+            CliContainerRunner(engine = brokenEngine.toAbsolutePath().toString()).remove("busy")
+        }
+        brokenDir.toFile().deleteRecursively()
+    }
+
+    @Test fun linkedWorktreeMountsUsableGitMetadataWithoutMainCheckout() {
+        val repo = Files.createTempDirectory("ctr-git-repo")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        Files.writeString(repo.resolve("secret-host.txt"), "do-not-mount\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val worktree = Files.createTempDirectory("ctr-git-worktree")
+        Files.deleteIfExists(worktree)
+        git(repo, "worktree", "add", "-b", "autodev/session", worktree.toString())
+        val gitFile = Files.readString(worktree.resolve(".git")).trim()
+        assertTrue(gitFile.startsWith("gitdir:"))
+        val gitDir = Path.of(gitFile.removePrefix("gitdir:").trim()).toAbsolutePath().normalize()
+        val machine = Record(
+            "machine", "mch-git", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to worktree.toString()),
+            0,
+        )
+        val spec = ContainerEnvRegistry.specOf(machine, worktree)
+        val args = CliContainerRunner.createArgs(spec)
+        assertTrue(spec.extraMounts.any { it.source.toAbsolutePath().normalize() == gitDir })
+        assertTrue(args.any { it.contains("src=$gitDir") && it.contains("dst=$gitDir") })
+        assertFalse(spec.extraMounts.any { it.source.toAbsolutePath().normalize() == repo.toAbsolutePath().normalize() })
+        assertFalse(args.any { it.contains("src=${repo.toAbsolutePath()}") && !it.contains(".git") })
+        git(repo, "worktree", "remove", "--force", worktree.toString())
+        repo.toFile().deleteRecursively()
+    }
+
     @Test fun registryCachesSeparatelyByAllowShellAndHonorsInjectedRunner() {
         val workdir = Files.createTempDirectory("ctr-cache")
         val runner = FakeContainerRunner()
@@ -320,6 +427,20 @@ class ContainerExecutionEnvTest {
         workdir.toFile().deleteRecursively()
     }
 
+    @Test fun reclaimDoesNotSwallowRemoveFailures() {
+        val workdir = Files.createTempDirectory("ctr-reclaim-fail")
+        val runner = FakeContainerRunner()
+        runner.failRemove = "disk busy"
+        val registry = ContainerEnvRegistry { runner }
+        val machine = Record(
+            "machine", "mch-reclaim-fail", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to workdir.toString()),
+            0,
+        )
+        assertFailsWith<IllegalStateException> { registry.reclaim(machine) }
+        workdir.toFile().deleteRecursively()
+    }
+
     @Test fun realContainerLifecycleIsGatedByEnvironmentVariable() {
         if (System.getenv("AUTODEV4_CONTAINER_TESTS") != "1") return
         val workdir = Files.createTempDirectory("container-real")
@@ -348,6 +469,41 @@ class ContainerExecutionEnvTest {
         fun close() {
             dir.toFile().deleteRecursively()
         }
+    }
+
+    private fun git(cwd: Path, vararg args: String) {
+        val process = ProcessBuilder(listOf("git", "-C", cwd.toString()) + args).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        check(process.waitFor(15, TimeUnit.SECONDS) && process.exitValue() == 0) { output }
+    }
+
+    private fun installExecDocker(commandBody: (String) -> String): FakeDocker {
+        val dir = Files.createTempDirectory("fake-docker-exec")
+        val engine = dir.resolve("docker")
+        Files.writeString(
+            engine,
+            """
+            #!/bin/sh
+            cmd="${'$'}1"
+            shift
+            if [ "${'$'}cmd" = "exec" ]; then
+              command=""
+              while [ ${'$'}# -gt 0 ]; do
+                if [ "${'$'}1" = "-c" ]; then
+                  shift
+                  command="${'$'}1"
+                  break
+                fi
+                shift
+              done
+              /bin/sh -c "${commandBody("exec").replace("\"", "\\\"")}"
+              exit ${'$'}?
+            fi
+            exit 0
+            """.trimIndent() + "\n",
+        )
+        engine.toFile().setExecutable(true)
+        return FakeDocker(engine.toAbsolutePath().toString(), dir)
     }
 
     private fun installFakeDocker(commandBody: (String) -> String): FakeDocker {

@@ -139,7 +139,7 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 ### 容器沙箱
 
-机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。项目配置了 `source_repo` 时，容器挂载该会话的 worktree 路径，而不是机器池目录。同一机器上的不同工作区使用独立容器。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器 CLI 分别读取 stdout 和 stderr，容器 ID 只取 stdout 的最后一行非空输出；镜像拉取日志留在 stderr。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。删除容器机器池实例时，即使进程刚重启、内存缓存为空，也会按确定性容器名删除遗留容器；容器不存在时忽略。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
+机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。项目配置了 `source_repo` 时，即使首台绑定机器是 BYO，也会创建会话 worktree；容器挂载该 worktree，而不是机器池目录或未建成 worktree 的原始路径。linked worktree 的 `.git` 文件指向宿主 gitdir，容器会按原路径额外挂载该 worktree 的 git 元数据和 common dir，不挂载主仓库工作区。同一机器上的不同工作区使用独立容器。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器 CLI 分别读取 stdout 和 stderr，并按到达顺序合并为命令输出；容器 ID 只取 stdout 的最后一行非空输出。stderr 不会把原始命令输出写入平台日志。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。删除容器机器池实例时，即使进程刚重启、内存缓存为空，也会按该机器在组织内全部绑定项目的工作区收回遗留容器。容器不存在视为成功；其他删除失败会保留机器记录以便重试。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
 
 ### 版本化 Run
 

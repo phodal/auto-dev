@@ -24,6 +24,7 @@ import java.nio.file.Path
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -579,9 +580,13 @@ class PlatformPartDTest {
             )
         }
         assertTrue(containers.created.isNotEmpty())
-        val mounted = containers.created.last().workdir.toAbsolutePath().normalize()
+        val spec = containers.created.last()
+        val mounted = spec.workdir.toAbsolutePath().normalize()
         assertEquals(worktree.toAbsolutePath().normalize(), mounted)
         assertTrue(mounted != machineWorkspace.toAbsolutePath().normalize())
+        val gitDir = Path.of(Files.readString(worktree.resolve(".git")).trim().removePrefix("gitdir:").trim())
+            .toAbsolutePath().normalize()
+        assertTrue(spec.extraMounts.any { it.source.toAbsolutePath().normalize() == gitDir })
         runtime.close()
         store.close()
         dir.toFile().deleteRecursively()
@@ -623,6 +628,160 @@ class PlatformPartDTest {
         restarted.deletePoolMachine(store.get("agent", agent.id)!!, machineId)
         assertTrue(restartedRunner.removed.contains("autodev-$machineId"))
         restarted.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
+    @Test fun byoFirstSourceRepoStillCreatesWorktreeForLaterContainerMachine() = testApplication {
+        val dir = Files.createTempDirectory("part-d-byo-worktree")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val repoParent = Files.createTempDirectory("part-d-byo-repo-root")
+        val repo = repoParent.resolve("repo").also { Files.createDirectories(it) }
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(repoParent),
+        )
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        val containers = FakeContainerRunner()
+        runtime.containerRunner = { containers }
+        application { platformApi(service, runtime) }
+        val boot = bootstrap()
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val setRepo = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/repo") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"source_repo":"$repo"}""")
+        }
+        assertEquals(HttpStatusCode.OK, setRepo.status, setRepo.bodyAsText())
+        val principal = service.authenticate("Bearer ${boot.token}")
+        val byo = service.createMachine(principal, "byo-box")
+        Files.createDirectories(dir.resolve("machines").resolve(byo.str("id")!!))
+        service.machines.heartbeat(byo.str("id")!!)
+        service.grant(principal, "machine", byo.str("id")!!, boot.project)
+        val pool = service.createPool(principal, "docker-pool", "docker", dir.resolve("pool").toString())
+        service.grant(principal, "pool", pool.str("id")!!, boot.project)
+        val config = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agent-configs") {
+                header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+                contentType(ContentType.Application.Json)
+                setBody(
+                    """{"source":${quote("""{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"machine_sources":[{"machine_name":"byo-box"},{"machine_pool_name":"docker-pool"}]}""")},""" +
+                        """"source_format":"json"}""",
+                )
+            }.bodyAsText()
+        ).jsonObject
+        val launched = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agents") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config":"${config.str("id")}"}""")
+        }
+        assertEquals(HttpStatusCode.OK, launched.status, launched.bodyAsText())
+        val agent = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject
+        val worktree = Path.of(agent.str("workspace")!!)
+        assertTrue(Files.isRegularFile(worktree.resolve(".git")))
+        assertTrue(Files.readString(worktree.resolve(".git")).trim().startsWith("gitdir:"))
+        assertTrue(worktree.toAbsolutePath().normalize() != Path.of(byo.str("workspace")!!).toAbsolutePath().normalize())
+        val containerMachine = runtime.listMachines(store.get("agent", agent.str("id")!!)!!)
+            .map { it.str("machine_id")!! }
+            .map { store.get("machine", it)!! }
+            .first { it.data.str("source_kind") == "container" }
+        runBlocking {
+            runtime.runCommand(
+                store.get("agent", agent.str("id")!!)!!,
+                jsonOf("command" to "pwd", "machine_id" to containerMachine.id),
+            )
+        }
+        assertTrue(containers.created.isNotEmpty())
+        assertEquals(worktree.toAbsolutePath().normalize(), containers.created.last().workdir.toAbsolutePath().normalize())
+        runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+        repoParent.toFile().deleteRecursively()
+    }
+
+    @Test fun restartDeleteRemovesLeftoversFromEveryBoundProject() {
+        val dir = Files.createTempDirectory("part-d-reclaim-projects")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val first = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        first.containerRunner = { FakeContainerRunner() }
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val principal = service.authenticate("Bearer ${boot.str("token")}")
+        val config = service.createConfig(
+            principal, boot.str("project_id")!!,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+            "json",
+        )
+        val launched = runBlocking { first.launch(principal, boot.str("project_id")!!, config.str("id"), null, "") }
+        val agent = store.get("agent", launched.str("id")!!)!!
+        val pool = service.createPool(principal, "docker-pool", "docker", dir.resolve("pool").toString())
+        val machine = first.createPoolMachine(agent, pool.str("id"))
+        val machineId = machine.str("id")!!
+        val other = service.createProject(principal, "other")
+        val otherWorkspace = dir.resolve("other-worktree").also { Files.createDirectories(it) }
+        store.put(
+            "agent", "agt-other",
+            jsonOf("id" to "agt-other", "state" to "idle", "workspace" to otherWorkspace.toString()),
+            boot.str("org_id"), other.str("id"),
+        )
+        store.put(
+            "binding", "bnd-other",
+            jsonOf("id" to "bnd-other", "agent_id" to "agt-other", "machine_id" to machineId, "state" to "attached"),
+            boot.str("org_id"), other.str("id"),
+        )
+        first.close()
+
+        val restarted = PlatformRuntime(service, SqliteDurableStore.open(dir.resolve("sessions.db")), HttpFetch(true), reply())
+        val restartedRunner = FakeContainerRunner()
+        val hashed = ContainerEnvRegistry.containerName(
+            machineId,
+            otherWorkspace,
+            Path.of(machine.str("workspace")!!),
+        )
+        restartedRunner.seedLeftover("autodev-$machineId", "leftover-default", running = true, owner = "autodev-$machineId")
+        restartedRunner.seedLeftover(hashed, "leftover-other", running = true, owner = hashed)
+        restarted.containerRunner = { restartedRunner }
+        restarted.deletePoolMachine(store.get("agent", agent.id)!!, machineId)
+        assertTrue(restartedRunner.removed.contains("autodev-$machineId"))
+        assertTrue(restartedRunner.removed.contains(hashed))
+        restarted.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
+    @Test fun failedContainerRemoveKeepsMachineRecord() {
+        val dir = Files.createTempDirectory("part-d-reclaim-fail")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        val runner = FakeContainerRunner()
+        runtime.containerRunner = { runner }
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val principal = service.authenticate("Bearer ${boot.str("token")}")
+        val config = service.createConfig(
+            principal, boot.str("project_id")!!,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+            "json",
+        )
+        val launched = runBlocking { runtime.launch(principal, boot.str("project_id")!!, config.str("id"), null, "") }
+        val agent = store.get("agent", launched.str("id")!!)!!
+        val pool = service.createPool(principal, "docker-pool", "docker", dir.resolve("pool").toString())
+        val machine = runtime.createPoolMachine(agent, pool.str("id"))
+        val machineId = machine.str("id")!!
+        runner.failRemove = "disk busy"
+        assertFailsWith<IllegalStateException> {
+            runtime.deletePoolMachine(store.get("agent", agent.id)!!, machineId)
+        }
+        assertTrue(store.get("machine", machineId) != null)
+        runtime.close()
         store.close()
         dir.toFile().deleteRecursively()
     }

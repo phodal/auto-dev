@@ -865,7 +865,7 @@ class PlatformRuntime(
             containers.close(machineId)
         }
         service.store.delete("machine", machineId)
-        service.store.list("binding", projectId = agent.projectId).filter { it.data.str("machine_id") == machineId }
+        service.store.list("binding", orgId = agent.orgId).filter { it.data.str("machine_id") == machineId }
             .forEach { service.store.delete("binding", it.id) }
     }
 
@@ -935,8 +935,8 @@ class PlatformRuntime(
 
     private fun localWorkspace(machine: Record, agent: Record? = null): Path {
         val sessionWorkspace = agent?.data?.str("workspace")
-        if (agent != null && !sessionWorkspace.isNullOrBlank() && usesSessionWorktree(agent)) {
-            return Path.of(sessionWorkspace)
+        if (agent != null && usesSessionWorktree(agent)) {
+            return sessionWorktree(agent)
         }
         return Path.of(machine.data.str("workspace") ?: sessionWorkspace!!)
     }
@@ -946,16 +946,24 @@ class PlatformRuntime(
         return worktreeManager(projectId) != null
     }
 
+    private fun sessionWorktree(agent: Record): Path {
+        val projectId = agent.projectId ?: error("Agent ${agent.id} has no project")
+        val manager = worktreeManager(projectId) ?: error("Project $projectId has no source_repo worktree")
+        return manager.create(agent.id).path
+    }
+
     private fun boundWorkspaces(machineId: String, agent: Record): List<Path> {
         val collected = ArrayList<Path>()
         agent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { collected.add(Path.of(it)) }
-        service.store.list("binding", projectId = agent.projectId)
+        service.store.list("binding", orgId = agent.orgId)
             .filter { it.data.str("machine_id") == machineId }
-            .mapNotNull { it.data.str("agent_id") }
-            .forEach { agentId ->
-                service.store.get("agent", agentId)?.data?.str("workspace")
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { collected.add(Path.of(it)) }
+            .forEach { binding ->
+                val agentId = binding.data.str("agent_id") ?: return@forEach
+                val boundAgent = service.store.get("agent", agentId) ?: return@forEach
+                boundAgent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { collected.add(Path.of(it)) }
+                if (usesSessionWorktree(boundAgent)) {
+                    runCatching { collected.add(sessionWorktree(boundAgent)) }
+                }
             }
         return collected.distinct()
     }
@@ -1339,7 +1347,7 @@ class PlatformRuntime(
         }
         bound.forEach { bind(agent, it.id) }
         service.store.put("agent", agentId, jsonOf("id" to agentId, "current_machine_id" to current.id), principal.orgId, projectId)
-        if (current.data.str("source_kind") != "byo" && worktree != null) {
+        if (worktree != null) {
             return worktree.create(agentId).path
         }
         val fallback = service.dataDir.resolve("workspaces").resolve(agentId)

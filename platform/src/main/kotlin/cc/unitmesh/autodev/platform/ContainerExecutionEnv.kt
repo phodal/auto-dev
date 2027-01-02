@@ -23,6 +23,11 @@ data class ContainerLimits(
     val pids: Int = 256,
 )
 
+data class ContainerMount(
+    val source: Path,
+    val target: Path,
+)
+
 data class ContainerSpec(
     val name: String,
     val image: String,
@@ -32,6 +37,7 @@ data class ContainerSpec(
     val limits: ContainerLimits = ContainerLimits(),
     val environment: Map<String, String> = emptyMap(),
     val engine: String = "docker",
+    val extraMounts: List<ContainerMount> = emptyList(),
 )
 
 data class ContainerExecResult(
@@ -97,7 +103,18 @@ class CliContainerRunner(
     }
 
     override fun remove(containerId: String) {
-        runCatching { runCli(listOf(engine, "rm", "-f", containerId), 10_000, containerKey = containerId) }
+        val result = runCli(listOf(engine, "rm", "-f", containerId), 10_000, containerKey = containerId)
+        if (result.exitCode == 0 || missingContainer(result)) return
+        val detail = result.stderr.ifBlank { result.stdout }.ifBlank { result.output }
+        throw IllegalStateException("Failed to remove container $containerId: ${detail.take(512)}")
+    }
+
+    private fun missingContainer(result: ContainerExecResult): Boolean {
+        val detail = (result.stderr + "\n" + result.stdout + "\n" + result.output).lowercase()
+        return detail.contains("no such container") ||
+            detail.contains("no such object") ||
+            detail.contains("no container with") ||
+            detail.contains("does not exist")
     }
 
     override fun isRunning(containerId: String): Boolean {
@@ -138,10 +155,9 @@ class CliContainerRunner(
         track(containerKey, process)
         try {
             process.outputStream.close()
-            val stdout = StringBuilder()
-            val stderr = StringBuilder()
-            val stdoutReader = drain(process.inputStream, stdout, "container-cli-stdout")
-            val stderrReader = drain(process.errorStream, stderr, "container-cli-stderr")
+            val capture = CliCapture()
+            val stdoutReader = drain(process.inputStream, capture, stderr = false, "container-cli-stdout")
+            val stderrReader = drain(process.errorStream, capture, stderr = true, "container-cli-stderr")
             val finished = if (timeoutMillis == null) {
                 process.waitFor()
                 true
@@ -154,17 +170,17 @@ class CliContainerRunner(
                 process.waitFor(1, TimeUnit.SECONDS)
                 stdoutReader.join(1_000)
                 stderrReader.join(1_000)
-                return cliResult(-1, stdout.toString(), stderr.toString(), timedOut = true)
+                return capture.result(-1, timedOut = true)
             }
             stdoutReader.join(1_000)
             stderrReader.join(1_000)
-            return cliResult(process.exitValue(), stdout.toString(), stderr.toString())
+            return capture.result(process.exitValue())
         } finally {
             untrack(containerKey, process)
         }
     }
 
-    private fun drain(stream: java.io.InputStream, output: StringBuilder, threadName: String): Thread =
+    private fun drain(stream: java.io.InputStream, capture: CliCapture, stderr: Boolean, threadName: String): Thread =
         Thread({
             runCatching {
                 stream.use { input ->
@@ -172,12 +188,7 @@ class CliContainerRunner(
                     while (true) {
                         val read = input.read(buffer)
                         if (read < 0) break
-                        synchronized(output) {
-                            val remaining = CONTAINER_CLI_OUTPUT_CAP - output.length
-                            if (remaining > 0) {
-                                output.append(String(buffer, 0, minOf(read, remaining), Charsets.UTF_8))
-                            }
-                        }
+                        capture.append(String(buffer, 0, read, Charsets.UTF_8), stderr)
                     }
                 }
             }
@@ -186,17 +197,34 @@ class CliContainerRunner(
             start()
         }
 
-    private fun cliResult(exitCode: Int, stdout: String, stderr: String, timedOut: Boolean = false): ContainerExecResult {
-        if (stderr.isNotBlank()) {
-            containerCliLog.warning("container cli stderr: ${stderr.take(512)}")
+    private class CliCapture {
+        private val lock = Any()
+        private val stdout = StringBuilder()
+        private val stderr = StringBuilder()
+        private val combined = StringBuilder()
+
+        fun append(chunk: String, stderrChunk: Boolean) {
+            synchronized(lock) {
+                val target = if (stderrChunk) stderr else stdout
+                appendCapped(target, chunk)
+                appendCapped(combined, chunk)
+            }
         }
-        return ContainerExecResult(
-            exitCode = exitCode,
-            output = stdout + stderr,
-            timedOut = timedOut,
-            stdout = stdout,
-            stderr = stderr,
-        )
+
+        fun result(exitCode: Int, timedOut: Boolean = false): ContainerExecResult = synchronized(lock) {
+            ContainerExecResult(
+                exitCode = exitCode,
+                output = combined.toString(),
+                timedOut = timedOut,
+                stdout = stdout.toString(),
+                stderr = stderr.toString(),
+            )
+        }
+
+        private fun appendCapped(target: StringBuilder, chunk: String) {
+            val remaining = CONTAINER_CLI_OUTPUT_CAP - target.length
+            if (remaining > 0) target.append(chunk.take(remaining))
+        }
     }
 
     private fun track(containerKey: String, process: Process) {
@@ -208,8 +236,6 @@ class CliContainerRunner(
     }
 
     companion object {
-        private val containerCliLog = java.util.logging.Logger.getLogger("cc.unitmesh.autodev.platform.CliContainerRunner")
-
         fun lastNonEmptyLine(text: String): String? =
             text.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
 
@@ -236,6 +262,12 @@ class CliContainerRunner(
                 "--workdir", "/workspace",
                 "--mount", "type=bind,src=${spec.workdir.toAbsolutePath()},dst=/workspace",
             )
+            spec.extraMounts.forEach { mount ->
+                args += listOf(
+                    "--mount",
+                    "type=bind,src=${mount.source.toAbsolutePath()},dst=${mount.target.toAbsolutePath()}",
+                )
+            }
             if (spec.readOnlyRoot) args += "--read-only"
             sanitizeEnvironment(spec.environment).forEach { (key, value) ->
                 args += listOf("-e", "$key=$value")
@@ -379,16 +411,14 @@ class ContainerEnvRegistry(
      * name even when the in-memory cache is empty after a restart.
      */
     fun reclaim(machine: Record, extraWorkspaces: Collection<Path> = emptyList()) {
-        close(machine.id)
         val defaultWorkspace = machineWorkspace(machine)
         val names = linkedSetOf("autodev-${machine.id}")
         extraWorkspaces.forEach { workspace ->
             names += containerName(machine.id, workspace, defaultWorkspace)
         }
         val cli = runner()
-        names.forEach { name ->
-            runCatching { cli.remove(name) }
-        }
+        names.forEach { name -> cli.remove(name) }
+        close(machine.id)
     }
 
     override fun close() {
@@ -439,7 +469,39 @@ class ContainerEnvRegistry(
                     "TMPDIR" to "/tmp",
                 ),
                 engine = machine.data.str("engine") ?: CliContainerRunner.detectEngine(),
+                extraMounts = gitMetadataMounts(workdir),
             )
         }
+
+        /**
+         * Linked worktrees store a `.git` file that points at host metadata.
+         * Mount only those git directories at the same host paths so Git works
+         * inside the container without exposing the main checkout.
+         */
+        fun gitMetadataMounts(workdir: Path): List<ContainerMount> {
+            val gitFile = workdir.resolve(".git")
+            if (!Files.isRegularFile(gitFile)) return emptyList()
+            val text = runCatching { Files.readString(gitFile).trim() }.getOrNull() ?: return emptyList()
+            if (!text.startsWith("gitdir:")) return emptyList()
+            val raw = Path.of(text.removePrefix("gitdir:").trim())
+            val gitDir = (if (raw.isAbsolute) raw else workdir.resolve(raw)).toAbsolutePath().normalize()
+            if (!Files.isDirectory(gitDir) || !looksLikeGitDir(gitDir)) return emptyList()
+            val mounts = LinkedHashSet<Path>()
+            mounts.add(gitDir)
+            val commonFile = gitDir.resolve("commondir")
+            if (Files.isRegularFile(commonFile)) {
+                val commonRaw = runCatching { Files.readString(commonFile).trim() }.getOrNull().orEmpty()
+                if (commonRaw.isNotEmpty()) {
+                    val common = gitDir.resolve(commonRaw).toAbsolutePath().normalize()
+                    if (Files.isDirectory(common) && looksLikeGitDir(common)) mounts.add(common)
+                }
+            }
+            return mounts.map { ContainerMount(it, it) }
+        }
+
+        private fun looksLikeGitDir(path: Path): Boolean =
+            Files.exists(path.resolve("HEAD")) ||
+                Files.exists(path.resolve("commondir")) ||
+                Files.isDirectory(path.resolve("objects"))
     }
 }
