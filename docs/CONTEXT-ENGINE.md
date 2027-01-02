@@ -12,9 +12,8 @@ export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
 repo="$PWD"
 "$AUTODEV3_BIN" task-context "retry_payment" --workspace "$repo" --budget 8192
 "$AUTODEV3_BIN" task-context "为什么修改 retry_payment" --workspace "$repo" --intent auto --budget-tokens 4096
-"$AUTODEV3_BIN" memory store "修改 retry_payment 时先跑支付测试。" --kind procedural --workspace "$repo"
+id=$("$AUTODEV3_BIN" memory store "修改 retry_payment 时先跑支付测试。" --kind procedural --workspace "$repo" | awk -F '\t' '{ print $1; exit }')
 "$AUTODEV3_BIN" memory inbox --workspace "$repo"
-id=$("$AUTODEV3_BIN" memory inbox --workspace "$repo" | awk -F '\t' 'NR==1 { print $1 }')
 "$AUTODEV3_BIN" memory review "$id" approve --workspace "$repo"
 "$AUTODEV3_BIN" memory recall "retry_payment" --workspace "$repo"
 ```
