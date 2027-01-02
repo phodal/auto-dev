@@ -53,8 +53,8 @@ internal fun rankSymbols(
         val candidate = scores.getValue(symbol)
         if (candidate.passage == null) candidate.passage = rank + 1
     }
-    anchorQuery(query)?.let { anchor ->
-        rankPassages(passages, anchor).forEachIndexed { rank, symbol ->
+    anchorPhrases(query)?.let { anchor ->
+        rankAnchorPassages(passages, anchor.first, anchor.second).forEachIndexed { rank, symbol ->
             val candidate = scores.getValue(symbol)
             if (candidate.anchor == null) candidate.anchor = rank + 1
         }
@@ -105,6 +105,19 @@ internal fun rankSymbols(
 private fun bodyOf(index: CodeIndex, symbol: SymbolSpan, file: IndexedFile?): String {
     if (file == null) return symbol.signature
     return excerpt(file.lines, symbol.start, symbol.end)
+}
+
+private fun callBody(index: CodeIndex, docs: List<SymbolSpan>, symbol: SymbolSpan): String {
+    val file = index.byPath[symbol.path] ?: return symbol.signature
+    val nested = docs.filter { other ->
+        other.path == symbol.path && other != symbol &&
+            other.start >= symbol.start && other.end <= symbol.end &&
+            (other.start > symbol.start || other.end < symbol.end)
+    }
+    if (nested.isEmpty()) return excerpt(file.lines, symbol.start, symbol.end)
+    return (symbol.start..symbol.end).joinToString("\n") { line ->
+        if (nested.any { line >= it.start && line <= it.end }) "" else file.lines.getOrElse(line - 1) { "" }
+    }
 }
 
 private fun passageTexts(index: CodeIndex, symbol: SymbolSpan): List<String> {
@@ -199,7 +212,7 @@ private fun bm25Plain(docs: List<List<String>>, queryTerms: List<String>): Doubl
     return scores
 }
 
-private fun anchorQuery(task: String): List<String>? {
+private fun anchorPhrases(task: String): Pair<List<List<String>>, Boolean>? {
     val mixed = task.any(::isHan)
     val words = mutableListOf<String>()
     val phrases = linkedSetOf<String>()
@@ -217,8 +230,10 @@ private fun anchorQuery(task: String): List<String>? {
         if (c.code < 128 && (c.isLetterOrDigit() || c == '_' || c == '.')) token.append(c) else flush()
     }
     flush()
-    val content = if (mixed) words.filter { it !in FUNCTION_WORDS_FOR_ANCHOR }.distinct().sorted() else words
-    if (mixed && content.size > 1) return content.map { porter(it) }
+    val content = if (mixed) words.filter { phrase -> phrase.split(' ').none { it in FUNCTION_WORDS_FOR_ANCHOR } }.distinct().sorted() else words
+    if (mixed && content.size > 1) {
+        return listOf(content.flatMap { it.split(' ') }.map { porter(it) }) to true
+    }
     if (!mixed) {
         for (i in 0 until content.size - 1) {
             val left = content[i]
@@ -229,7 +244,31 @@ private fun anchorQuery(task: String): List<String>? {
         }
     }
     if (phrases.isEmpty()) return null
-    return phrases.flatMap { phrase -> phrase.split(' ').map { porter(it) } }.distinct()
+    return phrases.map { phrase -> phrase.split(' ').map { porter(it) } } to false
+}
+
+private fun rankAnchorPassages(passages: List<Pair<SymbolSpan, String>>, phrases: List<List<String>>, requireAll: Boolean): List<SymbolSpan> {
+    val matched = passages.mapNotNull { (symbol, text) ->
+        val tokens = stemmed(memoraTokens(text))
+        val hit = if (requireAll) phrases.flatten().all { it in tokens } else phrases.any { phrase -> containsPhrase(tokens, phrase) }
+        if (!hit) null else symbol to tokens
+    }
+    if (matched.isEmpty()) return emptyList()
+    val terms = phrases.flatten().distinct()
+    val scores = bm25Plain(matched.map { it.second }, terms)
+    val order = matched.indices.filter { scores[it] > 0.0 }.sortedByDescending { scores[it] }
+    val seen = linkedSetOf<SymbolSpan>()
+    for (i in order) seen += matched[i].first
+    return seen.toList()
+}
+
+private fun containsPhrase(tokens: List<String>, phrase: List<String>): Boolean {
+    if (phrase.isEmpty() || tokens.size < phrase.size) return phrase.isNotEmpty() && phrase.all { it in tokens }
+    if (phrase.size == 1) return phrase[0] in tokens
+    for (start in 0..tokens.size - phrase.size) {
+        if (phrase.indices.all { tokens[start + it] == phrase[it] }) return true
+    }
+    return false
 }
 
 private val FUNCTION_WORDS_FOR_ANCHOR = setOf(
@@ -249,7 +288,7 @@ private fun fieldVotes(
     val columns = listOf<(SymbolSpan) -> String>(
         { it.signature },
         { bodyOf(index, it, index.byPath[it.path]) },
-        { callsIn(bodyOf(index, it, index.byPath[it.path])).joinToString(" ") },
+        { callNames(callBody(index, docs, it)).joinToString(" ") },
         { "" },
     )
     columns.forEachIndexed { field, text ->
@@ -317,39 +356,122 @@ private fun supportEnclosing(docs: List<SymbolSpan>, scores: Map<SymbolSpan, Can
 
 private data class CallEdge(val from: SymbolSpan, val to: SymbolSpan, val confidence: Double)
 
+private data class CallSite(val name: String, val qualifier: String?, val receiver: String?, val method: Boolean)
+
+private val SELF_RECEIVERS = setOf("self", "this", "Self")
+private val LOCAL_QUALIFIERS = setOf("self", "crate", "super")
+
+private fun ownerOf(symbol: SymbolSpan): String =
+    symbol.name.substringBeforeLast("::", missingDelimiterValue = "")
+
+private fun typedMethods(options: List<SymbolSpan>, owner: String, name: String): List<SymbolSpan> {
+    if (owner.isEmpty()) return emptyList()
+    return options.filter { candidate ->
+        candidate.bare == name && (
+            candidate.name == "$owner::$name" ||
+                candidate.name.endsWith("::$owner::$name")
+            )
+    }
+}
+
 private fun callGraph(index: CodeIndex, docs: List<SymbolSpan>): List<CallEdge> {
-    val byBare = docs.filter { it.kind == "function" || it.kind == "macro" }.groupBy { it.bare }
+    val functions = docs.filter { it.kind == "function" || it.kind == "macro" }
+    val byBare = functions.groupBy { it.bare }
     val edges = mutableListOf<CallEdge>()
     for (symbol in docs) {
-        val body = bodyOf(index, symbol, index.byPath[symbol.path]).substringAfter('\n', "")
-        for (name in callsIn(body)) {
-            if (name == symbol.bare) continue
-            val options = byBare[name].orEmpty().filter { it != symbol }
-            val local = options.filter { it.path == symbol.path }
-            val sameDir = options.filter { it.path.substringBeforeLast('/') == symbol.path.substringBeforeLast('/') }
-            val target = when {
-                local.size == 1 -> local.first() to 0.9
-                sameDir.size == 1 -> sameDir.first() to 0.9
-                options.size == 1 -> options.first() to 0.35
-                local.isNotEmpty() -> local.minBy { kotlin.math.abs(it.start - symbol.start) } to 0.68
-                else -> null
-            } ?: continue
+        val body = callBody(index, docs, symbol)
+        val owner = ownerOf(symbol)
+        for (site in callSites(body)) {
+            if (site.name == symbol.bare) continue
+            val options = byBare[site.name].orEmpty().filter { it != symbol }
+            val target = resolveCall(symbol, owner, site, options) ?: continue
             edges += CallEdge(symbol, target.first, target.second)
         }
     }
     return edges.distinctBy { Triple(it.from, it.to, it.confidence) }
 }
 
-private fun callsIn(body: String): List<String> {
-    val found = mutableListOf<String>()
+private fun resolveCall(
+    symbol: SymbolSpan,
+    owner: String,
+    site: CallSite,
+    options: List<SymbolSpan>,
+): Pair<SymbolSpan, Double>? {
+    if (site.method) {
+        val receiver = site.receiver ?: return null
+        val typed = when {
+            receiver in SELF_RECEIVERS -> typedMethods(options, owner, site.name)
+            receiver.first().isUpperCase() -> typedMethods(options, receiver, site.name)
+            else -> emptyList()
+        }
+        return when {
+            typed.size == 1 -> typed.first() to if (receiver in SELF_RECEIVERS) 0.9 else 0.75
+            else -> typed.filter { it.path == symbol.path }.singleOrNull()?.let { it to 0.9 }
+        }
+    }
+    val qualifier = when (site.qualifier) {
+        "Self" -> owner.ifEmpty { null }
+        else -> site.qualifier
+    }
+    val qualified = qualifier?.let { name ->
+        options.filter { candidate ->
+            candidate.name == "$name::${site.name}" ||
+                candidate.name.endsWith("::$name::${site.name}") ||
+                candidate.path.substringAfterLast('/').substringBeforeLast('.') == name
+        }
+    }.orEmpty()
+    val local = options.filter { it.path == symbol.path }
+    val moduleLocal = local.filter { ownerOf(it).isEmpty() }
+    val localQualifier = site.qualifier == null || site.qualifier in LOCAL_QUALIFIERS
+    return when {
+        qualified.size == 1 -> qualified.first() to 1.0
+        site.qualifier == "Self" -> typedMethods(options, owner, site.name).singleOrNull()?.let { it to 0.9 }
+        site.qualifier in LOCAL_QUALIFIERS && moduleLocal.size == 1 -> moduleLocal.first() to 0.9
+        localQualifier && local.size == 1 -> local.first() to if (ownerOf(local.first()) == symbol.name) 0.95 else 0.9
+        localQualifier && options.size == 1 -> options.first() to 0.35
+        else -> null
+    }
+}
+
+private fun callNames(body: String): List<String> = callSites(body).map { it.name }
+
+private fun callSites(body: String): List<CallSite> {
+    val found = mutableListOf<CallSite>()
     val token = StringBuilder()
-    for (i in body.indices) {
-        val c = body[i]
-        if (c.isLetterOrDigit() || c == '_') token.append(c)
-        else {
-            if (token.length >= 2 && c == '(') found += token.toString()
+    var qualifier: String? = null
+    var receiver: String? = null
+    var method = false
+    var index = 0
+    while (index < body.length) {
+        val c = body[index]
+        if (c.isLetterOrDigit() || c == '_') {
+            token.append(c)
+        } else {
+            if (token.length >= 2 && c == '(') {
+                found += CallSite(token.toString(), qualifier, receiver, method)
+            }
+            if (c == ':' && body.getOrNull(index + 1) == ':' && token.isNotEmpty()) {
+                qualifier = token.toString()
+                receiver = null
+                method = false
+                token.clear()
+                index += 2
+                continue
+            }
+            if (c == '.' && token.isNotEmpty()) {
+                receiver = token.toString()
+                qualifier = null
+                method = true
+                token.clear()
+                index++
+                continue
+            }
+            method = false
+            receiver = null
+            if (c != ':') qualifier = null
             token.clear()
         }
+        index++
     }
     return found
 }

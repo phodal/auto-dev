@@ -134,7 +134,7 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
         }
         val stripped = raw.trim()
         val klass = JS_CLASS.find(stripped)
-        val handler = JS_HANDLER.find(stripped)
+        val handler = if (depth == 0 && raw.isNotEmpty() && !raw.first().isWhitespace()) JS_HANDLER.find(stripped) else null
         val declared = JS_FN.find(stripped)
         val assigned = JS_ASSIGN.find(stripped)
         val method = if (scopes.lastOrNull()?.kind == "type") JS_METHOD.find(stripped) else null
@@ -393,7 +393,7 @@ private val VARIANT = Regex("""^([A-Z][A-Za-z0-9_]*)\b""")
 private val JS_CLASS = Regex("""^(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_]\w*)""")
 private val JS_METHOD = Regex("""^(?:static\s+)?(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_FN = Regex("""^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)|^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
-private val JS_HANDLER = Regex("""\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
+private val JS_HANDLER = Regex("""^[^=]*\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>""")
 private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|\{[^}]*\}|[A-Za-z_]\w*)\s*=>""")
 private val INLINE_FIELD = Regex("""([A-Za-z_]\w*)\s*:(?!:)""")
 private val JS_SKIP = setOf("if", "for", "while", "switch", "catch", "function", "return", "with")
