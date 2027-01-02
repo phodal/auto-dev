@@ -64,6 +64,7 @@ class PlatformRuntime(
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meteredUsage = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meterQueues = ConcurrentHashMap<String, ArrayDeque<String>>()
+    private val settlementLocks = ConcurrentHashMap<String, Any>()
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -233,7 +234,10 @@ class PlatformRuntime(
         ))
         service.store.put("input", requestId, data, input.orgId, projectId)
         if (cascade && executing) cancelActiveSubagentInputs(currentAgent)
-        if (terminal) dequeueMeterRequest(agentId, requestId)
+        if (terminal) {
+            settleUsage(currentAgent, requestId, null)
+            releaseMeteredUsage(agentId, requestId)
+        }
         return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status, "cancel_requested" to true)
     }
 
@@ -268,38 +272,51 @@ class PlatformRuntime(
 
     suspend fun publishCompletedAnswers() {
         service.store.listWhere("input", states = setOf("delivered")).forEach { input ->
-            if (input.data.bool("answer_published") == true && input.data.str("run_status") in terminalRunStatuses) return@forEach
-            val agent = service.store.get("agent", input.data.str("agent_id") ?: return@forEach) ?: return@forEach
-            val principal = agent.data.str("principal") ?: return@forEach
-            val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
-            if (status.status == "COMPLETED") {
-                mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
-                if (answerAlreadyPublished(agent.id, input.id)) {
-                    // Prior assistant_message is the only proof that a legacy input was already published.
-                    mergeInput(
-                        input.id,
-                        mapOf(
-                            "answer_published" to JsonPrimitive(true),
-                            "usage_settled" to JsonPrimitive(true),
-                        ),
-                    )
-                    dequeueMeterRequest(agent.id, input.id)
-                    return@forEach
-                }
-                settleUsage(agent, input.id, status.answer)
-            } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
-                val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
-                mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
-                dequeueMeterRequest(agent.id, input.id)
+            try {
+                publishCompletedAnswer(input)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                runtimeLog.warning("Failed to publish completed answer ${input.id}: ${failure.message}")
             }
-            if (status.status != "COMPLETED") return@forEach
-            val latest = service.store.get("input", input.id) ?: input
-            if (latest.data.bool("answer_published") == true) return@forEach
-            if (!status.answer.isNullOrBlank() && !answerAlreadyPublished(agent.id, input.id)) {
-                event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
-            }
-            mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
         }
+    }
+
+    private suspend fun publishCompletedAnswer(input: Record) {
+        if (input.data.bool("answer_published") == true && input.data.str("run_status") in terminalRunStatuses) return
+        val agent = service.store.get("agent", input.data.str("agent_id") ?: return) ?: return
+        val principal = agent.data.str("principal") ?: return
+        val status = supervisor.status(agent.id, principal, input.id) ?: return
+        if (status.status == "COMPLETED") {
+            mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
+            if (answerAlreadyPublished(agent.id, input.id)) {
+                // Prior assistant_message is the only proof that a legacy input was already published.
+                mergeInput(
+                    input.id,
+                    mapOf(
+                        "answer_published" to JsonPrimitive(true),
+                        "usage_settled" to JsonPrimitive(true),
+                    ),
+                )
+                releaseMeteredUsage(agent.id, input.id)
+                return
+            }
+            settleUsage(agent, input.id, status.answer)
+        } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
+            val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
+            mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
+            if (status.status != "UNKNOWN" || inputFinished(agent.id, input.id)) {
+                settleUsage(agent, input.id, status.answer)
+                releaseMeteredUsage(agent.id, input.id)
+            }
+        }
+        if (status.status != "COMPLETED") return
+        val latest = service.store.get("input", input.id) ?: input
+        if (latest.data.bool("answer_published") == true) return
+        if (!status.answer.isNullOrBlank() && !answerAlreadyPublished(agent.id, input.id)) {
+            event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
+        }
+        mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
     }
 
     private fun answerAlreadyPublished(agentId: String, requestId: String): Boolean {
@@ -384,8 +401,10 @@ class PlatformRuntime(
             "input", projectId = agent.projectId, equals = mapOf("agent_id" to agent.id), states = setOf("delivered"),
         ).any { input ->
             val known = input.data.str("run_status")
+            if (known == "COMPLETED" && input.data.bool("usage_settled") != true) return@any true
             if (known in terminalRunStatuses) return@any false
             val status = supervisor.status(agent.id, principal, input.id)?.status
+            if (status == "COMPLETED" && input.data.bool("usage_settled") != true) return@any true
             if (status == null || status in terminalRunStatuses) return@any false
             if (status in setOf("UNKNOWN", "FAILED") && supervisor.audit(agent.id, principal, input.id) != null) return@any false
             true
@@ -571,6 +590,8 @@ class PlatformRuntime(
             input.orgId, projectId,
         )
         event(projectId, agentId, "unknown_reconciled", jsonOf("request_id" to requestId, "outcome" to outcome, "note" to note))
+        settleUsage(agent, requestId, null)
+        releaseMeteredUsage(agentId, requestId)
         return runFacts(principal, projectId, agentId, requestId)
     }
 
@@ -1632,8 +1653,15 @@ class PlatformRuntime(
         return synchronized(queue) { queue.firstOrNull() } ?: sessionId ?: agentId
     }
 
-    private fun enqueueMeterRequest(agentId: String, requestId: String) {
+    private suspend fun enqueueMeterRequest(agentId: String, requestId: String) {
         val queue = meterQueue(agentId)
+        val seeded = synchronized(queue) { queue.isEmpty() }
+        if (seeded) {
+            val rebuilt = rebuildMeterQueue(agentId)
+            synchronized(queue) {
+                rebuilt.forEach { existing -> if (existing !in queue) queue.addLast(existing) }
+            }
+        }
         synchronized(queue) {
             pruneMeterQueue(agentId, queue)
             if (requestId !in queue) queue.addLast(requestId)
@@ -1645,8 +1673,12 @@ class PlatformRuntime(
         synchronized(queue) {
             queue.remove(requestId)
             pruneMeterQueue(agentId, queue)
-            if (queue.isEmpty()) meterQueues.remove(agentId, queue)
         }
+    }
+
+    private fun releaseMeteredUsage(agentId: String, requestId: String) {
+        meteredUsage.remove(meterKey(agentId, requestId))
+        dequeueMeterRequest(agentId, requestId)
     }
 
     private fun meterQueue(agentId: String): ArrayDeque<String> =
@@ -1655,20 +1687,29 @@ class PlatformRuntime(
     private fun pruneMeterQueue(agentId: String, queue: ArrayDeque<String>) {
         queue.removeAll { requestId ->
             val input = service.store.get("input", requestId)
-            input == null || input.data.bool("usage_settled") == true ||
-                input.data.str("run_status") in terminalRunStatuses ||
-                input.data.str("state") == "canceled"
+            input == null || meterRequestFinished(input)
         }
-        if (queue.isEmpty()) meterQueues.remove(agentId, queue)
+    }
+
+    private fun meterRequestFinished(input: Record): Boolean {
+        if (input.data.bool("usage_settled") == true) return true
+        if (input.data.str("state") == "canceled") return true
+        if (input.data.str("run_status") in terminalRunStatuses) return true
+        if (input.data.str("audit_outcome") != null) return true
+        return false
+    }
+
+    private suspend fun inputFinished(agentId: String, requestId: String): Boolean {
+        val input = service.store.get("input", requestId) ?: return true
+        if (meterRequestFinished(input)) return true
+        return sessions.inboxEntry(agentId, requestId)?.finished == true
     }
 
     private suspend fun rebuildMeterQueue(agentId: String): List<String> {
         val pending = service.store.listWhere(
             "input", equals = mapOf("agent_id" to agentId), states = setOf("delivered"),
         ).filter { input ->
-            input.data.bool("usage_settled") != true &&
-                input.data.str("run_status") !in terminalRunStatuses &&
-                input.data.str("state") != "canceled"
+            !meterRequestFinished(input) && sessions.inboxEntry(agentId, input.id)?.finished != true
         }
         return pending.map { input ->
             input.id to (sessions.inboxEntry(agentId, input.id)?.position ?: input.updatedAt)
@@ -1734,18 +1775,21 @@ class PlatformRuntime(
     }
 
     private fun settleUsage(agent: Record, requestId: String, answer: String?) {
-        val input = service.store.get("input", requestId) ?: return
-        if (input.data.bool("usage_settled") == true) return
-        val estimated = input.data.str("estimated_cost")?.toDoubleOrNull() ?: 0.0
-        val actual = estimateTurnCost(agent, requestId, input.data.str("text").orEmpty(), answer)
-        val delta = actual.amount - estimated
-        if (delta != 0.0) recordUsage(agent.orgId!!, agent.projectId!!, agent.id, delta, actual.source, requestId)
-        mergeInput(requestId, mapOf(
-            "usage_settled" to JsonPrimitive(true),
-            "actual_cost" to JsonPrimitive(actual.amount.toString()),
-            "cost_source" to JsonPrimitive(actual.source),
-        ))
-        dequeueMeterRequest(agent.id, requestId)
+        val lock = settlementLocks.computeIfAbsent(requestId) { Any() }
+        synchronized(lock) {
+            val input = service.store.get("input", requestId) ?: return
+            if (input.data.bool("usage_settled") == true) return
+            val estimated = input.data.str("estimated_cost")?.toDoubleOrNull() ?: 0.0
+            val actual = estimateTurnCost(agent, requestId, input.data.str("text").orEmpty(), answer)
+            val delta = actual.amount - estimated
+            if (delta != 0.0) recordUsage(agent.orgId!!, agent.projectId!!, agent.id, delta, actual.source, requestId)
+            mergeInput(requestId, mapOf(
+                "usage_settled" to JsonPrimitive(true),
+                "actual_cost" to JsonPrimitive(actual.amount.toString()),
+                "cost_source" to JsonPrimitive(actual.source),
+            ))
+            dequeueMeterRequest(agent.id, requestId)
+        }
     }
 
     private data class CostEstimate(val amount: Double, val source: String)

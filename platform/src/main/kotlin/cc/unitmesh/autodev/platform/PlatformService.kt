@@ -181,19 +181,21 @@ class PlatformService(
 
     fun updateSecret(principal: Principal, secretId: String, allowedHosts: List<String>): JsonObject {
         requireAdmin(principal)
-        val current = owned(principal, "secret", secretId)
-        val data = JsonObject(current.data + ("allowed_hosts" to kotlinx.serialization.json.JsonArray(allowedHosts.map { JsonPrimitive(it) })))
-        store.put("secret", secretId, data, principal.orgId)
-        return publicSecret(data)
+        owned(principal, "secret", secretId)
+        val updated = store.update("secret", secretId) { current ->
+            JsonObject(current.data + ("allowed_hosts" to kotlinx.serialization.json.JsonArray(allowedHosts.map { JsonPrimitive(it) })))
+        } ?: throw PlatformException(404, "Secret not found")
+        return publicSecret(updated.data)
     }
 
     fun rotateSecret(principal: Principal, secretId: String, value: String): JsonObject {
         requireAdmin(principal)
-        val current = owned(principal, "secret", secretId)
-        val version = (current.data.int("version") ?: 1) + 1
-        val data = JsonObject(current.data + mapOf("ciphertext" to JsonPrimitive(secrets.encrypt(value)), "version" to JsonPrimitive(version)))
-        store.put("secret", secretId, data, principal.orgId)
-        return publicSecret(data)
+        owned(principal, "secret", secretId)
+        val updated = store.update("secret", secretId) { current ->
+            val version = (current.data.int("version") ?: 1) + 1
+            JsonObject(current.data + mapOf("ciphertext" to JsonPrimitive(secrets.encrypt(value)), "version" to JsonPrimitive(version)))
+        } ?: throw PlatformException(404, "Secret not found")
+        return publicSecret(updated.data)
     }
 
     fun secretValue(orgId: String, secretId: String): String {

@@ -84,7 +84,15 @@ class EgressProxy(
             if (injected.isNotEmpty() && hostOutsideAllowlist(host, injected) && requestContainsSecrets(sendUrl, sendHeaders, sendBody, injected)) {
                 throw PlatformException(403, "Injected secret must not be sent to a host outside the allowlist")
             }
-            val response = http.exchange(currentMethod, sendUrl, sendHeaders, sendBody, allowPrivate)
+            val carriesSecret = injected.isNotEmpty() && (
+                injection.secrets.isNotEmpty() || requestContainsSecrets(sendUrl, sendHeaders, sendBody, injected) ||
+                    sendHeaders.keys.any { it.lowercase() in credentialHeaderNames }
+                )
+            if (carriesSecret) rejectCleartextSecretTransport(sendUrl, allowPrivate)
+            val response = http.exchange(
+                currentMethod, sendUrl, sendHeaders, sendBody, allowPrivate,
+                credentialsInUrl = carriesSecret,
+            )
             val redacted = response.copy(body = redact(agent, response.body, injected.map { it.value }))
             if (response.status !in redirectStatuses) return redacted
             val location = response.header("location") ?: return redacted
@@ -115,9 +123,14 @@ class EgressProxy(
         injected: List<InjectedSecret>,
     ): SanitizedRequest {
         val secrets = injected.flatMap { it.forms }.distinct()
-        val strippedUrl = url.withoutInjectedSecrets(secrets)
+        val strippedUrl = url.withoutInjectedSecrets(secrets, replacement = "redacted")
         val strippedHeaders = stripCredentials(headers).mapValues { (_, value) -> value.withoutInjectedSecrets(secrets) }
         val strippedBody = body?.withoutInjectedSecrets(secrets)
+        try {
+            URI(strippedUrl)
+        } catch (_: Exception) {
+            throw PlatformException(403, "Redirect must not carry an injected credential to a different host")
+        }
         if (requestContainsSecrets(strippedUrl, strippedHeaders, strippedBody, injected)) {
             throw PlatformException(403, "Redirect must not carry an injected credential to a different host")
         }
@@ -143,7 +156,9 @@ class EgressProxy(
             if (text.isNullOrEmpty()) return false
             val decoded = percentDecode(text)
             return secrets.any { secret ->
-                secret.isNotEmpty() && (text.contains(secret) || decoded.contains(secret))
+                secret.isNotEmpty() && (
+                    text.contains(secret) || decoded.contains(secret) || containsEncodedSecret(text, secret)
+                    )
             }
         }
         return hits(url) || headers.values.any(::hits) || hits(body)
@@ -154,13 +169,7 @@ class EgressProxy(
         val values = (liveSecrets[agent.id].orEmpty() + extra + orgSecretValues(agent.orgId)).filter { it.length >= 4 }.distinct()
             .sortedByDescending { it.length }
         values.forEach { secret ->
-            if (secret.isNotEmpty() && redacted.contains(secret)) {
-                redacted = redacted.replace(secret, "[redacted]")
-            }
-            val encoded = encodeUrlComponent(secret)
-            if (encoded != secret && encoded.length >= 4 && redacted.contains(encoded)) {
-                redacted = redacted.replace(encoded, "[redacted]")
-            }
+            redacted = redactSecret(redacted, secret, "[redacted]")
         }
         return redacted
     }
@@ -380,20 +389,28 @@ private fun percentEncodeAll(text: String, uppercase: Boolean): String = buildSt
 
 internal fun percentDecode(text: String): String {
     val out = StringBuilder(text.length)
+    val bytes = java.io.ByteArrayOutputStream()
+    fun flushBytes() {
+        if (bytes.size() == 0) return
+        out.append(bytes.toByteArray().toString(StandardCharsets.UTF_8))
+        bytes.reset()
+    }
     var i = 0
     while (i < text.length) {
         val ch = text[i]
         if (ch == '%' && i + 2 < text.length) {
             val value = text.substring(i + 1, i + 3).toIntOrNull(16)
             if (value != null) {
-                out.append(value.toChar())
+                bytes.write(value)
                 i += 3
                 continue
             }
         }
+        flushBytes()
         out.append(ch)
         i++
     }
+    flushBytes()
     return out.toString()
 }
 
@@ -449,12 +466,54 @@ private fun stripCredentials(headers: Map<String, String>): Map<String, String> 
 private fun oauthToken(raw: String): String? =
     runCatching { platformJson.parseToJsonElement(raw) as? JsonObject }.getOrNull()?.str("access_token")
 
-private fun String.withoutInjectedSecrets(secrets: Collection<String>): String {
+private fun String.withoutInjectedSecrets(secrets: Collection<String>, replacement: String = "[redacted]"): String {
     var next = this
     secrets.filter { it.isNotEmpty() }.forEach { secret ->
-        next = next.replace(secret, "[redacted]")
-        val encoded = encodeUrlComponent(secret)
-        if (encoded != secret) next = next.replace(encoded, "[redacted]")
+        next = redactSecret(next, secret, replacement)
     }
     return next
+}
+
+internal fun redactSecret(text: String, secret: String, replacement: String): String {
+    if (secret.isEmpty()) return text
+    var next = text.replace(secret, replacement)
+    val encoded = encodeUrlComponent(secret)
+    if (encoded != secret) {
+        next = encodedSecretRegex(encoded).replace(next, replacement)
+    }
+    return next
+}
+
+internal fun containsEncodedSecret(text: String, secret: String): Boolean {
+    val encoded = encodeUrlComponent(secret)
+    return encoded != secret && encodedSecretRegex(encoded).containsMatchIn(text)
+}
+
+private fun encodedSecretRegex(encoded: String): Regex {
+    val pattern = buildString {
+        var i = 0
+        while (i < encoded.length) {
+            if (encoded[i] == '%' && i + 2 < encoded.length) {
+                append('%')
+                append('[')
+                append(encoded[i + 1].lowercaseChar()).append(encoded[i + 1].uppercaseChar())
+                append(']')
+                append('[')
+                append(encoded[i + 2].lowercaseChar()).append(encoded[i + 2].uppercaseChar())
+                append(']')
+                i += 3
+            } else {
+                append(Regex.escape(encoded[i].toString()))
+                i++
+            }
+        }
+    }
+    return Regex(pattern)
+}
+
+private fun rejectCleartextSecretTransport(url: String, allowPrivate: Boolean) {
+    val scheme = url.substringBefore("://", missingDelimiterValue = "").lowercase()
+    if (scheme == "https") return
+    if (allowPrivate) return
+    throw PlatformException(403, "Injected secrets require HTTPS")
 }

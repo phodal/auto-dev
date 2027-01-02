@@ -540,6 +540,309 @@ class PlatformPartCFollowupTest {
         }
     }
 
+    @Test fun injectedSecretsRequireHttpsUnlessLocalTest() {
+        withFollowupRuntime("part-c-https", allowPrivate = false) { fixture ->
+            val secret = fixture.service.createSecret(
+                fixture.owner, "api", "super-secret-token", allowedHosts = listOf("example.com"),
+            )
+            fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+            val agent = launchFollowupAgent(
+                fixture,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+            )
+            val record = fixture.store.get("agent", agent)!!
+            val placeholder = placeholder(secret.str("id")!!)
+            val denied = runCatching {
+                runBlocking {
+                    fixture.runtime.fetchForAgent(record, "http://example.com/search?key=$placeholder")
+                }
+            }.exceptionOrNull()
+            assertTrue(denied != null, "cleartext URL secret should be rejected")
+            assertTrue(
+                denied!!.message.orEmpty().contains("HTTPS") || (denied as? PlatformException)?.status == 403,
+                denied.toString(),
+            )
+            val headerDenied = runCatching {
+                runBlocking {
+                    HttpFetch(false).exchange(
+                        "GET", "http://example.com/search",
+                        mapOf("Authorization" to "Bearer super-secret-token"),
+                        credentialsInUrl = false,
+                    )
+                }
+            }.exceptionOrNull()
+            assertTrue(headerDenied != null)
+            val urlDenied = runCatching {
+                runBlocking {
+                    HttpFetch(false).exchange(
+                        "GET", "http://example.com/search?key=super-secret-token",
+                        credentialsInUrl = true,
+                    )
+                }
+            }.exceptionOrNull()
+            assertTrue(urlDenied != null)
+        }
+    }
+
+    @Test fun reconciledUnknownDoesNotStealLaterTurnUsage() {
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-unknown-meter",
+            stream = ModelStream { request, _ ->
+                val lastUser = request.messages.indexOfLast { it.role == "user" }
+                val text = request.messages.getOrNull(lastUser)?.text.orEmpty()
+                val answered = lastUser >= 0 && request.messages.drop(lastUser + 1).any { it.role == "toolResult" }
+                if (text.contains("write-unknown") && !answered) {
+                    Message.assistant(
+                        model,
+                        listOf(buildJsonObject {
+                            put("type", "toolCall"); put("id", "w1"); put("name", "write")
+                            put("arguments", buildJsonObject { put("path", "note.txt"); put("content", "once") })
+                        }),
+                        StopReason.TOOL_USE,
+                        buildJsonObject {
+                            put("input", 40); put("output", 0); put("totalTokens", 40)
+                        },
+                    )
+                } else {
+                    val tokens = if (text.contains("after-unknown")) 250 else 80
+                    Message.assistant(
+                        model,
+                        listOf(textBlock("done")),
+                        usage = buildJsonObject {
+                            put("input", tokens); put("output", 0); put("totalTokens", tokens)
+                        },
+                    )
+                }
+            },
+        ) { fixture ->
+            val agent = launchFollowupAgent(
+                fixture,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"permission":{"mode":"always_allow"}}}}""",
+            )
+            fixture.runtime.loseWriteReceipt = true
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-unknown", "write-unknown", "enqueue")
+                runCatching { fixture.runtime.drainOnce() }
+                assertEquals("UNKNOWN", fixture.runtime.supervisor.status(agent, fixture.owner.userId!!, "req-unknown")?.status)
+                fixture.runtime.reconcileUnknown(fixture.owner, fixture.project, agent, "req-unknown", "failed", "checked")
+                fixture.runtime.loseWriteReceipt = false
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-after", "after-unknown", "enqueue")
+                fixture.runtime.drainOnce()
+            }
+            val later = fixture.store.get("input", "req-after")!!
+            assertEquals(250 / 1_000_000.0, later.data.str("actual_cost")!!.toDouble(), 1e-9)
+            assertEquals(true, later.data.bool("usage_settled"))
+        }
+    }
+
+    @Test fun concurrentPublishChargesOnce() {
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-settle-lock",
+            stream = ModelStream { _, _ ->
+                Message.assistant(
+                    model,
+                    listOf(textBlock("done")),
+                    usage = buildJsonObject {
+                        put("input", 120); put("output", 0); put("totalTokens", 120)
+                    },
+                )
+            },
+        ) { fixture ->
+            val agent = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-once", "hello", "enqueue")
+                fixture.runtime.supervisor.drainOnce()
+                coroutineScope {
+                    val first = async(Dispatchers.Default) { fixture.runtime.publishCompletedAnswers() }
+                    val second = async(Dispatchers.Default) { fixture.runtime.publishCompletedAnswers() }
+                    first.await()
+                    second.await()
+                }
+            }
+            val input = fixture.store.get("input", "req-once")!!
+            assertEquals(true, input.data.bool("usage_settled"))
+            assertEquals(120 / 1_000_000.0, input.data.str("actual_cost")!!.toDouble(), 1e-9)
+            val usage = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            val estimated = input.data.str("estimated_cost")!!.toDouble()
+            assertEquals(120 / 1_000_000.0, usage, 1e-9)
+            assertTrue(usage + 1e-12 >= estimated)
+        }
+    }
+
+    @Test fun maintenancePublicationFailureDoesNotSkipOtherDelivery() {
+        withFollowupRuntime("part-c-maint-pub") { fixture ->
+            fixture.service.createSecret(fixture.owner, "break", "text", allowedHosts = listOf("example.com"))
+            val broken = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            val other = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, broken, "req-break", "hello", "enqueue")
+                fixture.runtime.supervisor.drainOnce()
+                fixture.runtime.submit(fixture.owner, fixture.project, other, "req-other", "hello", "enqueue")
+                Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce()
+            }
+            assertEquals("delivered", fixture.store.get("input", "req-other")!!.data.str("state"))
+            val brokenInput = fixture.store.get("input", "req-break")!!
+            if (brokenInput.data.bool("usage_settled") != true) {
+                assertTrue(runBlocking { fixture.runtime.busy(fixture.store.get("agent", broken)!!) })
+            }
+        }
+    }
+
+    @Test fun secretUpdateAndRotateStayAtomic() {
+        withFollowupRuntime("part-c-secret-atomic") { fixture ->
+            val created = fixture.service.createSecret(fixture.owner, "api", "one", allowedHosts = listOf("old.example"))
+            val id = created.str("id")!!
+            runBlocking {
+                coroutineScope {
+                    val rotate = async(Dispatchers.Default) { fixture.service.rotateSecret(fixture.owner, id, "two") }
+                    val update = async(Dispatchers.Default) { fixture.service.updateSecret(fixture.owner, id, listOf("new.example")) }
+                    rotate.await()
+                    update.await()
+                }
+            }
+            val stored = fixture.store.get("secret", id)!!
+            assertEquals(2, stored.data.int("version"))
+            assertEquals("two", fixture.service.secretValue(fixture.owner.orgId!!, id))
+            assertEquals(listOf("new.example"), allowedHosts(stored.data))
+        }
+    }
+
+    @Test fun redactsLowercaseAndMixedCasePercentEscapes() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/echo") { exchange ->
+            val body = "lower=s3cr%2fet-token mixed=s3cr%2Fet-token"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-escape-case") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", "s3cr/et-token", allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val fetched = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record,
+                        "http://127.0.0.1:${server.address.port}/echo?key=${placeholder(secret.str("id")!!)}",
+                    )
+                }
+                assertFalse(fetched.second.contains("s3cr%2fet-token"), fetched.second)
+                assertFalse(fetched.second.contains("s3cr%2Fet-token"), fetched.second)
+                assertFalse(fetched.second.contains("s3cr/et-token"), fetched.second)
+                val overflow = fixture.runtime.overflow(record, "web_fetch.txt", "s3cr%2fet-token and s3cr%2Fet-token")
+                assertFalse(overflow.contains("%2f"), overflow)
+                assertFalse(overflow.contains("%2F"), overflow)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun crossHostRedirectSanitizesPathSecret() {
+        val allowed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val other = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val captured = AtomicReference<String?>(null)
+        allowed.createContext("/start") { exchange ->
+            exchange.responseHeaders.add(
+                "Location",
+                "http://localhost:${other.address.port}/s3cr/et-token/result",
+            )
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        other.createContext("/") { exchange ->
+            captured.set(exchange.requestURI.toString())
+            val body = "captured"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        allowed.start()
+        other.start()
+        try {
+            withFollowupRuntime("part-c-path-secret") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", "s3cr/et-token", allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val redirected = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record,
+                        "http://127.0.0.1:${allowed.address.port}/start/${placeholder(secret.str("id")!!)}/go",
+                    )
+                }
+                assertTrue(redirected.second.contains("captured"), redirected.second)
+                val seen = captured.get().orEmpty()
+                assertFalse(seen.contains("s3cr/et-token"), seen)
+                assertFalse(seen.contains("[redacted]"), seen)
+            }
+        } finally {
+            allowed.stop(0)
+            other.stop(0)
+        }
+    }
+
+    @Test fun crossHostRedirectDetectsUtf8LowercaseEscapes() {
+        val allowed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val other = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val captured = AtomicReference<String?>(null)
+        allowed.createContext("/start") { exchange ->
+            exchange.responseHeaders.add(
+                "Location",
+                "http://localhost:${other.address.port}/capture?key=s%c3%a9cure-token",
+            )
+            exchange.sendResponseHeaders(302, -1)
+            exchange.close()
+        }
+        other.createContext("/capture") { exchange ->
+            captured.set(exchange.requestURI.toString())
+            val body = "captured"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        allowed.start()
+        other.start()
+        try {
+            withFollowupRuntime("part-c-utf8-escape") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", "sécure-token", allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val redirected = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record,
+                        "http://127.0.0.1:${allowed.address.port}/start?key=${placeholder(secret.str("id")!!)}",
+                    )
+                }
+                assertTrue(redirected.second.contains("captured"), redirected.second)
+                val seen = captured.get().orEmpty()
+                assertFalse(seen.contains("sécure-token"), seen)
+                assertFalse(seen.contains("%c3%a9"), seen)
+                assertFalse(seen.contains("%C3%A9"), seen)
+            }
+        } finally {
+            allowed.stop(0)
+            other.stop(0)
+        }
+    }
+
     @Test fun consoleSecretFormPersistsAllowedHosts() = testApplication {
         val dir = Files.createTempDirectory("part-c-secret-form")
         val store = PlatformStore.open(dir.resolve("platform.db"))
@@ -603,14 +906,15 @@ private fun withFollowupRuntime(
     prefix: String,
     hang: Boolean = false,
     stream: ModelStream? = null,
+    allowPrivate: Boolean = true,
     block: (FollowupFixture) -> Unit,
 ) {
     val dir = Files.createTempDirectory(prefix)
     val store = PlatformStore.open(dir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
-    val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+    val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, allowPrivate)
     val runtime = PlatformRuntime(
-        service, sessions, HttpFetch(true),
+        service, sessions, HttpFetch(allowPrivate),
         stream ?: ModelStream { _, _ ->
             if (hang) awaitCancellation()
             Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))

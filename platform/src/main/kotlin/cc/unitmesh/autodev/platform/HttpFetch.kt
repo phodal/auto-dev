@@ -34,8 +34,9 @@ class HttpFetch(private val allowPrivate: Boolean = false) : AutoCloseable {
         headers: Map<String, String> = emptyMap(),
         body: String? = null,
         allowPrivate: Boolean = this.allowPrivate,
+        credentialsInUrl: Boolean = false,
     ): HttpExchange = withContext(Dispatchers.IO) {
-        rejectCleartextCredentials(url, headers, allowPrivate)
+        rejectCleartextCredentials(url, headers, allowPrivate, credentialsInUrl)
         pinnedExchange(method, url, headers, body, allowPrivate)
     }
 
@@ -44,8 +45,14 @@ class HttpFetch(private val allowPrivate: Boolean = false) : AutoCloseable {
 
 private val credentialHeaders = setOf("authorization", "proxy-authorization", "x-api-key", "api-key", "webhook-signature")
 
-private fun rejectCleartextCredentials(url: String, headers: Map<String, String>, allowPrivate: Boolean) {
-    if (headers.keys.none { it.lowercase() in credentialHeaders }) return
+private fun rejectCleartextCredentials(
+    url: String,
+    headers: Map<String, String>,
+    allowPrivate: Boolean,
+    credentialsInUrl: Boolean = false,
+) {
+    val headerCredential = headers.keys.any { it.lowercase() in credentialHeaders }
+    if (!headerCredential && !credentialsInUrl) return
     if (URI(url).scheme == "https") return
     require(allowPrivate) { "Credential headers require HTTPS" }
 }
