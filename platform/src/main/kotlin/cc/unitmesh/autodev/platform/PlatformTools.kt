@@ -1,0 +1,153 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.agent.AgentTool
+import cc.unitmesh.autodev.agent.ToolResult
+import cc.unitmesh.autodev.ai.ToolDeclaration
+import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.host.Registration
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.time.Instant
+
+internal fun platformTool(
+    name: String,
+    description: String,
+    execute: suspend (JsonObject) -> String,
+) = AgentTool(ToolDeclaration(name, description, buildJsonObject {
+    put("type", "object")
+    put("additionalProperties", true)
+})) { _, args, _, _ -> ToolResult.text(execute(args)) }
+
+class PlatformTools(
+    private val service: PlatformService,
+    private val runtime: PlatformRuntime,
+    private val http: HttpFetch,
+) {
+    fun registrations(agent: Record, compiled: CompiledAgentConfig): List<Registration> {
+        val tools = mutableListOf<Registration>()
+        fun add(name: String, effect: Effect, tool: AgentTool) {
+            val policy = compiled.tools[name] ?: return
+            if (!policy.enabled) return
+            tools += Registration(tool, effect, "1")
+        }
+        add("web_fetch", Effect.READ, platformTool("web_fetch", "Fetch a public HTTP URL as text") { args ->
+            val url = args.str("url") ?: error("url is required")
+            val (status, body) = http.get(url)
+            "HTTP $status\n${body.take(16_384)}"
+        })
+        add("web_search", Effect.READ, platformTool("web_search", "Search the public web") { args ->
+            val query = args.str("query") ?: error("query is required")
+            val url = "https://html.duckduckgo.com/html/?q=" + java.net.URLEncoder.encode(query, Charsets.UTF_8)
+            val (_, body) = http.get(url)
+            body.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").take(8_192)
+        })
+        add("ask_question", Effect.READ, platformTool("ask_question", "Ask a person a question and wait") { args ->
+            runtime.ask(agent, args)
+        })
+        add("get_current_time", Effect.READ, platformTool("get_current_time", "Return the current UTC time") {
+            Instant.now().toString()
+        })
+        add("create_scheduled_message", Effect.WRITE, platformTool("create_scheduled_message", "Schedule a later message to this agent") { args ->
+            runtime.schedule(agent, args.str("message") ?: error("message is required"), args.long("delay_seconds") ?: 60)
+        })
+        add("list_scheduled_messages", Effect.READ, platformTool("list_scheduled_messages", "List scheduled messages") {
+            service.store.list("schedule", projectId = agent.projectId).filter { it.data.str("agent_id") == agent.id }.map { it.data }.toString()
+        })
+        add("delete_scheduled_message", Effect.WRITE, platformTool("delete_scheduled_message", "Delete a scheduled message") { args ->
+            service.store.delete("schedule", args.str("id") ?: error("id is required")); "deleted"
+        })
+        add("skill", Effect.READ, platformTool("skill", "Load an attached skill") { args ->
+            runtime.loadSkill(agent, compiled, args.str("name") ?: error("name is required"))
+        })
+        add("tool_search", Effect.READ, platformTool("tool_search", "Search deferred tools") { args ->
+            val pattern = Regex(args.str("pattern") ?: ".", RegexOption.IGNORE_CASE)
+            compiled.tools.filter { it.value.deferred && pattern.containsMatchIn(it.key) }.keys.joinToString("\n")
+        })
+        add("storage_list", Effect.READ, platformTool("storage_list", "List artifacts or memory files") { args ->
+            runtime.storageList(agent, args.str("pattern") ?: "/artifacts/*")
+        })
+        add("storage_read", Effect.READ, platformTool("storage_read", "Read an artifact or memory file") { args ->
+            runtime.storageRead(agent, args.str("path") ?: error("path is required"))
+        })
+        add("storage_write", Effect.WRITE, platformTool("storage_write", "Write a memory file") { args ->
+            runtime.storageWrite(agent, compiled, args.str("path") ?: error("path is required"), args.str("content").orEmpty())
+        })
+        add("storage_search", Effect.READ, platformTool("storage_search", "Search artifacts or memory") { args ->
+            runtime.storageRead(agent, args.str("path") ?: "/artifacts").contains(args.str("query").orEmpty()).toString()
+        })
+        add("list_machines", Effect.READ, platformTool("list_machines", "List machines bound to this agent") {
+            runtime.listMachines(agent).toString()
+        })
+        add("inspect_machine", Effect.READ, platformTool("inspect_machine", "Inspect one bound machine") { args ->
+            runtime.inspectMachine(agent, args.str("machine_id")).toString()
+        })
+        add("create_machine", Effect.WRITE, platformTool("create_machine", "Create a pool machine") { args ->
+            runtime.createPoolMachine(agent, args.str("machine_pool_id")).toString()
+        })
+        add("delete_machine", Effect.WRITE, platformTool("delete_machine", "Delete a pool machine") { args ->
+            runtime.deletePoolMachine(agent, args.str("machine_id") ?: error("machine_id is required")); "deleted"
+        })
+        add("run_command", Effect.PROCESS, platformTool("run_command", "Run a command on a bound machine") { args ->
+            runtime.runCommand(agent, args)
+        })
+        add("read_process", Effect.READ, platformTool("read_process", "Read background process output") { args ->
+            runtime.processState(args.str("process_id") ?: error("process_id is required"))
+        })
+        add("write_process", Effect.PROCESS, platformTool("write_process", "Write to a background process") { args ->
+            runtime.writeProcess(args.str("process_id") ?: error("process_id is required"), args.str("data").orEmpty())
+        })
+        add("watch_process", Effect.READ, platformTool("watch_process", "Watch process output") { args ->
+            runtime.processState(args.str("process_id") ?: error("process_id is required"))
+        })
+        add("stop_process", Effect.PROCESS, platformTool("stop_process", "Stop a background process") { args ->
+            runtime.stopProcess(args.str("process_id") ?: error("process_id is required")); "stopped"
+        })
+        add("list_processes", Effect.READ, platformTool("list_processes", "List background processes") {
+            runtime.listProcesses(agent).toString()
+        })
+        add("spawn_agent", Effect.WRITE, platformTool("spawn_agent", "Start a subagent") { args ->
+            runtime.spawn(agent, compiled, args.str("agent") ?: error("agent is required"), args.str("task") ?: error("task is required"))
+        })
+        add("read_agent", Effect.READ, platformTool("read_agent", "Read another agent timeline") { args ->
+            runtime.readAgent(agent, args.str("agent_id") ?: error("agent_id is required"))
+        })
+        add("send_agent_message", Effect.WRITE, platformTool("send_agent_message", "Send a message to another agent") { args ->
+            runtime.messageAgent(agent, args.str("agent_id") ?: error("agent_id is required"), args.str("message") ?: error("message is required"))
+        })
+        add("stop_agent", Effect.WRITE, platformTool("stop_agent", "Stop a subagent") { args ->
+            runtime.stopAgent(agent, args.str("agent_id") ?: error("agent_id is required")); "stopped"
+        })
+        add("list_agents", Effect.READ, platformTool("list_agents", "List visible agents") {
+            runtime.listAgents(agent).toString()
+        })
+        compiled.customTools.forEach { (name, spec) ->
+            add(name, Effect.WRITE, platformTool(name, spec.str("description") ?: name) { args ->
+                runtime.awaitCustomTool(agent, name, args, spec.int("timeout_seconds"))
+            })
+        }
+        compiled.mcp.forEach { (server, spec) ->
+            val config = spec as? JsonObject ?: return@forEach
+            runtime.mcpTools(agent, server, config).forEach { tool ->
+                tools += Registration(tool, Effect.READ, "1")
+            }
+        }
+        service.store.list("integration", projectId = agent.projectId).forEach { integration ->
+            val name = integration.data.str("name") ?: return@forEach
+            add("int__${name}__post_message", Effect.WRITE, platformTool("int__${name}__post_message", "Post a message through $name") { args ->
+                runtime.postIntegration(integration, args.str("text") ?: args.str("message").orEmpty())
+            })
+        }
+        return tools
+    }
+}
+
+internal suspend fun waitUntil(timeoutMillis: Long, interval: Long = 100, done: () -> Boolean) {
+    val deadline = System.currentTimeMillis() + timeoutMillis
+    while (System.currentTimeMillis() < deadline) {
+        if (done()) return
+        delay(interval)
+    }
+}

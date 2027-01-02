@@ -1,0 +1,106 @@
+package cc.unitmesh.autodev.worker
+
+import cc.unitmesh.autodev.coding.tools.GrepQuery
+import cc.unitmesh.autodev.coding.tools.OperationContext
+import cc.unitmesh.autodev.host.jvm.JvmFileOperations
+import cc.unitmesh.autodev.host.jvm.JvmProcessOperations
+import cc.unitmesh.autodev.host.jvm.JvmSearchOperations
+import cc.unitmesh.autodev.ai.AbortSignal
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.nio.file.Path
+import java.util.Base64
+
+/** Outbound machine daemon. It dials the platform and never requires an inbound port. */
+suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShell: Boolean) {
+    val client = HttpClient(CIO)
+    val files = JvmFileOperations(workspace)
+    val search = JvmSearchOperations(workspace)
+    val process = if (allowShell) JvmProcessOperations(workspace) else null
+    val json = Json { ignoreUnknownKeys = true }
+    try {
+        client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+        while (true) {
+            val response = client.post("$baseUrl/daemon/v1/poll") { header("Authorization", "Bearer $token") }
+            if (response.status == HttpStatusCode.NoContent) {
+                delay(500)
+                continue
+            }
+            val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
+            val result = try {
+                execute(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process)
+            } catch (failure: Exception) {
+                buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
+            }
+            client.post("$baseUrl/daemon/v1/jobs/${job.str("id")}/result") {
+                header("Authorization", "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody(result.toString())
+            }
+        }
+    } finally {
+        client.close()
+    }
+}
+
+private suspend fun execute(
+    kind: String,
+    payload: JsonObject,
+    files: JvmFileOperations,
+    search: JvmSearchOperations,
+    process: JvmProcessOperations?,
+): JsonObject {
+    val context = OperationContext(payload.str("callId") ?: "daemon", AbortSignal())
+    return when (kind) {
+        "files.read" -> buildJsonObject { put("ok", true); put("content", files.read(payload.str("path")!!, context)) }
+        "files.readBytes" -> buildJsonObject { put("ok", true); put("content", Base64.getEncoder().encodeToString(files.readBytes(payload.str("path")!!, context))) }
+        "files.write" -> {
+            files.write(payload.str("path")!!, payload.str("content").orEmpty(), payload.str("expected"), context)
+            buildJsonObject { put("ok", true) }
+        }
+        "search.list" -> buildJsonObject {
+            put("ok", true)
+            put("entries", buildJsonArray {
+                search.list(payload.str("path") ?: ".", context).forEach { entry ->
+                    add(buildJsonObject { put("name", entry.name); put("isDirectory", entry.isDirectory) })
+                }
+            })
+        }
+        "search.find" -> buildJsonObject {
+            put("ok", true)
+            put("paths", buildJsonArray { search.find(payload.str("path") ?: ".", payload.str("pattern") ?: "*", payload.str("maxResults")?.toInt() ?: 100, context).forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+        }
+        "search.grep" -> buildJsonObject {
+            put("ok", true)
+            put("lines", buildJsonArray {
+                search.grep(payload.str("path") ?: ".", GrepQuery(payload.str("pattern") ?: "", null, false, false, 0), payload.str("maxResults")?.toInt() ?: 100, context).forEach { line ->
+                    add(buildJsonObject { put("path", line.path); put("lineNumber", line.lineNumber); put("text", line.text); put("isMatch", line.isMatch) })
+                }
+            })
+        }
+        "process.run" -> {
+            val shell = process ?: throw IllegalStateException("Shell is disabled on this machine")
+            val output = StringBuilder()
+            val code = shell.run(payload.str("command")!!, payload.str("timeout")?.toDoubleOrNull(), context) { output.append(it) }
+            buildJsonObject { put("ok", true); put("exitCode", code); put("output", output.toString()) }
+        }
+        else -> buildJsonObject { put("ok", false); put("error", "Unknown job $kind") }
+    }
+}
+
+private fun JsonObject.str(key: String) = this[key]?.jsonPrimitive?.content

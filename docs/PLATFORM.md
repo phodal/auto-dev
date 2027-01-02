@@ -1,0 +1,56 @@
+# 托管 Agent 平台
+
+AutoDev 4 在现有 `cloudGateway`、`SessionSupervisor` 和 Durable 回执之上增加 `:platform` 控制面，以及 `:worker` 的出站机器守护进程。本地 CLI 与 ACP 入口保持不变。
+
+对照能力来自托管 Agent 平台的常见需求：组织与项目、密钥、机器、工具审批、事件流和自托管启动。实现留在本仓库的 Kotlin/JVM 模块中，不引入 Omnara 的 Go 控制面。
+
+## 启动
+
+```sh
+./gradlew :platform:installDist :worker:classes
+export AUTODEV4_PLATFORM="$PWD/platform/build/install/autodev4-platform/bin/autodev4-platform"
+"$AUTODEV4_PLATFORM" --data-dir "$PWD/.tmp/platform" --port 8080 --faux
+```
+
+`--faux` 使用本地固定回复，便于无模型密钥时验收控制面。生产环境去掉该开关，并在组织中配置模型供应商与密钥。`--allow-private-network` 仅用于本地测试 webhook 与 MCP。
+
+打开 [http://127.0.0.1:8080](http://127.0.0.1:8080) 使用控制台。首次部署调用 `POST /api/v1/bootstrap`。
+
+## 机器
+
+自带机器先在 API 创建记录，保存一次性 token，再在目标机器运行：
+
+```sh
+export AUTODEV4_MACHINE_TOKEN='mdt_...'
+./gradlew :worker:runDaemon --args="--api-url http://127.0.0.1:8080 --workspace /absolute/path --allow-shell"
+```
+
+守护进程只向外连接。机器离线时，绑定该机器的工具调用显式失败，不会改到另一台机器。`local` 机器池在平台本机目录创建工作区，用于自托管和测试。第三方沙箱账号需要宿主自行接入提供方凭据。
+
+## API 与 MCP
+
+- OpenAPI 摘要：`GET /api/openapi.json`
+- 启动 Agent：`POST /api/v1/orgs/{org}/projects/{project}/agents`
+- 发送输入：`POST .../agents/{agent}/inputs`
+- 事件：`GET .../events` 与 `GET .../events/stream`
+- 审批与提问：`GET .../interactions`、`POST .../interactions/{id}/resolve`
+- 平台 MCP：`POST /mcp`
+- 健康检查：`/healthz`、`/readyz`、`/metrics`
+
+命令行：
+
+```sh
+"$AUTODEV4_PLATFORM" cli login http://127.0.0.1:8080
+"$AUTODEV4_PLATFORM" cli launch agent.json "检查仓库"
+"$AUTODEV4_PLATFORM" cli chat <agent-id>
+```
+
+## 工具与权限
+
+Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。
+
+自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
+
+## 验收范围
+
+`:platform:test` 覆盖初始化、密钥不回显、配置编译、机器握手、MCP 列表和 SSRF 拒绝。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口目前把 Slack、Discord、GitHub 事件映射为启动或输入，签名校验与供应商 OAuth 需在部署时补上真实凭据。

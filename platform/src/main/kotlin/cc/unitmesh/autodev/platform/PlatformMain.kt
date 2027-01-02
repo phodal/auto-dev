@@ -1,0 +1,73 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.nio.file.Files
+import java.nio.file.Path
+
+fun main(args: Array<String>) = runBlocking {
+    if (args.firstOrNull() == "cli") {
+        platformCli(args.drop(1))
+        return@runBlocking
+    }
+    val options = parsePlatformOptions(args.toList())
+    Files.createDirectories(options.dataDir)
+    val keyFile = options.dataDir.resolve("secret.key")
+    if (!Files.exists(keyFile)) Files.write(keyFile, newToken("key_").toByteArray())
+    val store = PlatformStore.open(options.dataDir.resolve("platform.db"))
+    val sessions = SqliteDurableStore.open(options.dataDir.resolve("sessions.db"))
+    val service = PlatformService(store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir, options.allowPrivate)
+    val stream = if (options.faux) ModelStream { _, _ ->
+        Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("faux platform reply")))
+    } else null
+    val runtime = PlatformRuntime(service, sessions, HttpFetch(options.allowPrivate), stream)
+    val http = HttpFetch(options.allowPrivate)
+    val maintenance = Maintenance(service, runtime, http)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    scope.launch { runtime.supervisor.run { _, _ -> } }
+    scope.launch { maintenance.run() }
+    val server = embeddedServer(CIO, host = options.host, port = options.port) { platformApi(service, runtime) }
+    server.start(wait = false)
+    println("AUTODEV4_PLATFORM_READY ${server.engine.resolvedConnectors().single().port}")
+    System.out.flush()
+    Runtime.getRuntime().addShutdownHook(Thread {
+        server.stop(500, 3_000)
+        runtime.close()
+        store.close()
+        http.close()
+    })
+    awaitCancellation()
+}
+
+internal data class PlatformOptions(val dataDir: Path, val host: String, val port: Int, val allowPrivate: Boolean, val faux: Boolean)
+
+internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
+    var dataDir = Path.of(System.getProperty("user.home"), ".autodev4", "platform")
+    var host = "127.0.0.1"
+    var port = 8080
+    var allowPrivate = false
+    var faux = false
+    var index = 0
+    while (index < args.size) {
+        when (val flag = args[index++]) {
+            "--data-dir" -> dataDir = Path.of(args[index++])
+            "--host" -> host = args[index++]
+            "--port" -> port = args[index++].toInt()
+            "--allow-private-network" -> allowPrivate = true
+            "--faux" -> faux = true
+            else -> error("Unknown option $flag")
+        }
+    }
+    return PlatformOptions(dataDir, host, port, allowPrivate, faux)
+}

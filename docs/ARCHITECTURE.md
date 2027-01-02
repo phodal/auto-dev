@@ -29,7 +29,7 @@ flowchart TD
 
 ## KMP 边界
 
-七个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。五个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
+七个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。六个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`platform`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
 
 | 层 | 共享实现 | 平台实现 | 当前缺口 |
 |---|---|---|---|
@@ -60,7 +60,8 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 | `storage-postgres` | JVM PostgreSQL 实现的 DurableStore | 事务 SQL 与 fencing token。无数据库时只跑 schema/contract 测试 |
 | `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对。默认仍使用 `SessionDirectory` 文件后端 |
 | `gateway` | Ktor 会话 API 与 `ConversationView.watch()` | 多客户端只读已提交 seq。写入仍受单写者租约约束 |
-| `worker` | 远端执行面 | 授权和回执保留在 host，远端只执行已批准的请求 |
+| `worker` | 远端执行面与出站机器守护进程 | 授权和回执保留在 host，远端只执行已批准的请求。守护进程只向外连接 |
+| `platform` | 组织、项目、密钥、机器、Agent 配置与事件 API | 控制面状态与会话 DurableStore 分开存放。机器离线时显式失败 |
 | `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
 
@@ -75,6 +76,10 @@ flowchart TD
   Gateway[gateway] --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
+  Platform[platform] --> Gateway
+  Platform --> Host
+  Platform --> Durable
+  Platform --> SQLite
   Host --> Coding[coding-agent]
   Host --> Code[codemode]
   Host --> Durable

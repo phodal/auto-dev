@@ -11,7 +11,8 @@ const graph = {
   schema: [], ai: [], agent: ["ai", "schema"], "coding-agent": ["agent"],
   codemode: ["coding-agent"], durable: [], "storage-sqlite": ["durable"],
   "storage-postgres": ["durable"], host: ["coding-agent", "codemode", "durable", "storage-sqlite"],
-  gateway: ["durable", "host"], worker: ["host"], cli: ["host"], "js-sdk": ["host"],
+  gateway: ["durable", "host"], worker: ["host"], cli: ["host"],
+  platform: ["gateway", "host", "durable", "storage-sqlite"], "js-sdk": ["host"],
 };
 const build = name => read(`${name}/build.gradle.kts`);
 
@@ -50,7 +51,7 @@ test("KMP targets and IDE dependency rejection remain configured", () => {
     assert.match(config, new RegExp(`\\b${target}\\s*[({]`));
   }
   assert.match(config, /KotlinMultiplatformAndroidLibraryTarget/);
-  for (const module of ["cli", "storage-sqlite", "storage-postgres", "gateway", "worker"]) {
+  for (const module of ["cli", "storage-sqlite", "storage-postgres", "gateway", "worker", "platform"]) {
     assert(config.includes(`name == "${module}"`), module);
   }
   for (const group of ["com.intellij", "org.jetbrains.idea", "org.jetbrains.jewel"]) assert(config.includes(`"${group}"`));
@@ -87,6 +88,7 @@ test("root documentation stays focused and relative markdown links resolve", () 
     "docs/README.md", "docs/usage.md", "docs/usage.en.md", "docs/ARCHITECTURE.md", "docs/CHECKS.md",
     "docs/CODEMODE.md", "docs/CONFORMANCE.md", "docs/DURABLE-GUARANTEES.md", "docs/GRADLE-PARALLEL.md",
     "docs/IDE-INDEPENDENCE.md", "docs/PLUGINS.md", "docs/RESTRUCTURE-VALIDATION.md",
+    "docs/PLATFORM.md", "docs/CLOUD-RUNTIME.md",
   ]) {
     assert.equal(existsSync(path.join(root, file)), true, file);
   }
