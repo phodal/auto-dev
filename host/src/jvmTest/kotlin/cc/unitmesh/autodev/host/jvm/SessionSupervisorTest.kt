@@ -402,6 +402,35 @@ class SessionSupervisorTest {
         }
     }
 
+    @Test fun cancelWithUnconfirmedWriteRecordsUnknown() = runBlocking {
+        MemoryDurableStore().use { store ->
+            val entered = CompletableDeferred<Unit>()
+            val arguments = buildJsonObject { put("path", "a") }
+            val change = AgentTool(ToolDeclaration("change", "write", Json.parseToJsonElement(
+                """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""
+            ).jsonObject)) { _, _, _, _ ->
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            val service = SessionSupervisor(store, HostFactory {
+                HostCapabilities(model, ModelStream { _, _ ->
+                    Message.assistant(model, listOf(ToolCall("write-1", "change", arguments).fields), StopReason.TOOL_USE)
+                }, listOf(Registration(change, Effect.WRITE, "1")), allow)
+            })
+            service.provision(spec)
+            service.submit("session", "alice", "first", "change")
+            val running = launch { service.drainOnce() }
+            try {
+                withTimeout(5_000) { entered.await() }
+            } finally {
+                running.cancelAndJoin()
+            }
+            assertTrue(store.listReceipts("session").any { it.result == null })
+            assertEquals("UNKNOWN", service.cancel("session", "alice", "first")?.status)
+            assertEquals("UNKNOWN", service.status("session", "alice", "first")?.status)
+        }
+    }
+
     @Test fun cancelKeepsATerminalStateAndDoesNotResurrectOnDrain() = runBlocking {
         MemoryDurableStore().use { store ->
             val calls = AtomicInteger()

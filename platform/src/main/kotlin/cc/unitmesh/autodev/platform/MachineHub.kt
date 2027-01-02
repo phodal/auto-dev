@@ -52,6 +52,17 @@ class MachineHub {
         synchronized(queue) { return queue.removeFirstOrNull() }
     }
 
+    /** Take a queued process.cancel without dequeuing unrelated jobs. */
+    fun pollCancel(machineId: String, now: Long = System.currentTimeMillis()): MachineJob? {
+        heartbeat(machineId, now)
+        val queue = pending[machineId] ?: return null
+        synchronized(queue) {
+            val index = queue.indexOfFirst { it.kind == "process.cancel" }
+            if (index < 0) return null
+            return queue.removeAt(index)
+        }
+    }
+
     fun drop(jobId: String) {
         val job = jobs.remove(jobId) ?: return
         pending[job.machineId]?.let { queue -> synchronized(queue) { queue.remove(job) } }

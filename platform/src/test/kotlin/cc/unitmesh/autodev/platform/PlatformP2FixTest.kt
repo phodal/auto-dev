@@ -1,0 +1,270 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.AbortSignal
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.coding.tools.OperationContext
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.net.ServerSocket
+import java.nio.file.Files
+import kotlin.concurrent.thread
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class PlatformP2FixTest {
+    @Test fun offlineMachineDoesNotBlockOtherDeliveriesOrLaterMaintenance() {
+        withRuntime("autodev-p2-offline-loop") { fixture ->
+            val machine = fixture.service.createMachine(fixture.owner, "offline-box")
+            fixture.service.grant(fixture.owner, "machine", machine.str("id")!!, fixture.project)
+            fixture.service.machines.heartbeat(machine.str("id")!!)
+            val remoteConfig = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"machine_sources":[{"machine_name":"offline-box"}]}""",
+                "json",
+            )
+            val localConfig = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+                "json",
+            )
+            val remote = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, remoteConfig.str("id"), null, "") }
+            val local = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, localConfig.str("id"), null, "") }
+            val due = System.currentTimeMillis() + 60_000
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, remote.str("id")!!, "req-remote", "remote-work", "queued", deliverAt = due)
+                fixture.runtime.submit(fixture.owner, fixture.project, local.str("id")!!, "req-local", "local-work", "queued", deliverAt = due)
+            }
+            fixture.store.put("input", "req-remote", JsonObject(fixture.store.get("input", "req-remote")!!.data + ("deliver_at" to JsonPrimitive(1))), fixture.owner.orgId, fixture.project)
+            fixture.store.put("input", "req-local", JsonObject(fixture.store.get("input", "req-local")!!.data + ("deliver_at" to JsonPrimitive(1))), fixture.owner.orgId, fixture.project)
+            fixture.service.machines.markOffline(machine.str("id")!!)
+            val cron = fixture.service.createCron(fixture.owner, fixture.project, "* * * * *", "UTC", null, local.str("id"), "tick")
+            fixture.store.put("cron", cron.str("id")!!, JsonObject(fixture.store.get("cron", cron.str("id")!!)!!.data + ("next_run_at" to JsonPrimitive(1))), fixture.owner.orgId, fixture.project)
+            runBlocking { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+            assertEquals("queued", fixture.store.get("input", "req-remote")!!.data.str("state"))
+            assertEquals("delivered", fixture.store.get("input", "req-local")!!.data.str("state"))
+            assertTrue((fixture.store.get("cron", cron.str("id")!!)!!.data.long("next_run_at") ?: 0) > 1)
+        }
+    }
+
+    @Test fun oneShotScheduleRetriesTransientOfflineAndFailsPermanentlyOnMissingAgent() {
+        withRuntime("autodev-p2-schedule") { fixture ->
+            val machine = fixture.service.createMachine(fixture.owner, "sched-box")
+            fixture.service.grant(fixture.owner, "machine", machine.str("id")!!, fixture.project)
+            fixture.service.machines.heartbeat(machine.str("id")!!)
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"machine_sources":[{"machine_name":"sched-box"}]}""",
+                "json",
+            )
+            val agent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "") }
+            val record = fixture.store.get("agent", agent.str("id")!!)!!
+            fixture.service.machines.markOffline(machine.str("id")!!)
+            val scheduleId = fixture.runtime.schedule(record, "later", 0)
+            runBlocking { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+            val afterTransient = fixture.store.get("schedule", scheduleId)!!.data
+            assertEquals("scheduled", afterTransient.str("state"))
+            assertTrue(afterTransient.str("last_error").orEmpty().isNotBlank())
+            fixture.service.machines.heartbeat(machine.str("id")!!)
+            runBlocking { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+            assertEquals("delivered", fixture.store.get("schedule", scheduleId)!!.data.str("state"))
+
+            val gone = fixture.runtime.schedule(record, "gone", 0)
+            fixture.store.delete("agent", agent.str("id")!!)
+            runBlocking { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+            assertEquals("failed", fixture.store.get("schedule", gone)!!.data.str("state"))
+        }
+    }
+
+    @Test fun webhookDeliveryRethrowsCancellation() {
+        withRuntime("autodev-p2-webhook-cancel") { fixture ->
+            val started = java.util.concurrent.atomic.AtomicBoolean(false)
+            val server = ServerSocket(0)
+            val worker = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    started.set(true)
+                    socket.getInputStream().read(ByteArray(1024))
+                    Thread.sleep(5_000)
+                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toByteArray())
+                }
+            }
+            try {
+                val webhook = fixture.service.createWebhook(
+                    fixture.owner, fixture.project, "http://127.0.0.1:${server.localPort}/hook", "s", emptyList(),
+                )
+                fixture.store.put(
+                    "webhook_delivery", "dlv-cancel",
+                    jsonOf("id" to "dlv-cancel", "webhook_id" to webhook.str("id"), "payload" to "{}", "state" to "pending", "attempts" to 0),
+                    fixture.owner.orgId, fixture.project,
+                )
+                runBlocking {
+                    val job = launch { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+                    withTimeout(3_000) { while (!started.get()) delay(20) }
+                    job.cancel()
+                    server.close()
+                    withTimeout(5_000) { job.join() }
+                    assertTrue(job.isCancelled)
+                }
+                val delivery = fixture.store.get("webhook_delivery", "dlv-cancel")!!.data
+                assertEquals("pending", delivery.str("state"))
+                assertEquals(0, delivery.int("attempts") ?: 0)
+            } finally {
+                server.close()
+                worker.join(1_000)
+            }
+        }
+    }
+
+    @Test fun chunkedUtf8ResponseKeepsMultibyteCharacters() {
+        val payload = "你好世界"
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        val first = bytes.copyOfRange(0, 4)
+        val second = bytes.copyOfRange(4, bytes.size)
+        val server = ServerSocket(0)
+        val worker = thread(isDaemon = true) {
+            server.accept().use { socket ->
+                val input = socket.getInputStream()
+                val buffer = ByteArray(1024)
+                var seen = ByteArray(0)
+                while (!seen.decodeToString().contains("\r\n\r\n")) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    seen += buffer.copyOf(n)
+                }
+                val out = socket.getOutputStream()
+                out.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".toByteArray())
+                out.write("${first.size.toString(16)}\r\n".toByteArray())
+                out.write(first)
+                out.write("\r\n".toByteArray())
+                out.write("${second.size.toString(16)}\r\n".toByteArray())
+                out.write(second)
+                out.write("\r\n0\r\n\r\n".toByteArray())
+                out.flush()
+            }
+        }
+        try {
+            val body = runBlocking { HttpFetch(true).get("http://127.0.0.1:${server.localPort}/utf8").second }
+            assertEquals(payload, body)
+        } finally {
+            server.close()
+            worker.join(1_000)
+        }
+    }
+
+    @Test fun remoteProcessCancelIsSentAfterCoroutineCancellation() {
+        val hub = MachineHub()
+        hub.heartbeat("m-cancel")
+        val env = DaemonMachineEnv("machine", "m-cancel", hub, allowShell = true)
+        runBlocking {
+            val running = launch {
+                env.process!!.run("sleep 30", null, OperationContext("call-1", AbortSignal())) { }
+            }
+            var runJob: cc.unitmesh.autodev.platform.MachineJob? = null
+            withTimeout(3_000) {
+                while (runJob == null) {
+                    runJob = hub.poll("m-cancel")
+                    if (runJob == null) delay(10)
+                }
+            }
+            assertEquals("process.run", runJob!!.kind)
+            running.cancel()
+            var cancelJob: MachineJob? = null
+            withTimeout(3_000) {
+                while (cancelJob == null) {
+                    cancelJob = hub.pollCancel("m-cancel") ?: hub.poll("m-cancel")
+                    if (cancelJob == null) delay(10)
+                }
+            }
+            assertEquals("process.cancel", cancelJob!!.kind)
+            hub.complete(cancelJob!!.id, buildJsonObject { put("ok", true) })
+            withTimeout(3_000) { running.join() }
+            assertTrue(running.isCancelled)
+        }
+    }
+
+    @Test fun stoppedSubagentsRejectNewMessagesAndParentCancelStopsDescendantInputs() {
+        withRuntime("autodev-p2-subagent") { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val parent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "parent-work") }
+            val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source") ?: """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""", "json"))
+            val child = runBlocking { fixture.runtime.spawn(parentRecord, compiled, "fork", "child-work") }
+            val childRecord = fixture.store.get("agent", child)!!
+            val grandchildLaunch = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "grand-work") }
+            fixture.store.put(
+                "agent", grandchildLaunch.str("id")!!,
+                JsonObject(grandchildLaunch + ("parent_agent_id" to JsonPrimitive(child))),
+                fixture.owner.orgId, fixture.project,
+            )
+            runBlocking { fixture.runtime.stopAgent(parentRecord, child) }
+            assertEquals("stopped", fixture.store.get("agent", child)!!.data.str("state"))
+            assertEquals("stopped", fixture.store.get("agent", grandchildLaunch.str("id")!!)!!.data.str("state"))
+            val stopped = assertFailsWith<PlatformException> {
+                runBlocking {
+                    fixture.runtime.submit(fixture.owner, fixture.project, child, "req-stopped", "again", "queued")
+                }
+            }
+            assertEquals(409, stopped.status)
+            assertTrue(stopped.message!!.contains("stopped"))
+
+            val liveParent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "live-parent") }
+            val liveParentRecord = fixture.store.get("agent", liveParent.str("id")!!)!!
+            val liveChild = runBlocking { fixture.runtime.spawn(liveParentRecord, compiled, "fork", "live-child") }
+            val parentInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == liveParent.str("id") }
+            val childInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == liveChild }
+            runBlocking { fixture.runtime.cancelInput(fixture.owner, fixture.project, liveParent.str("id")!!, parentInput.id) }
+            val childAfter = fixture.store.get("input", childInput.id)!!.data
+            assertTrue(childAfter.str("state") in setOf("canceled", "delivered"))
+            assertTrue(childAfter.str("cancel_requested") == "true" || childAfter.str("state") == "canceled")
+            fixture.store.get("agent", childRecord.id)
+        }
+    }
+}
+
+private class RuntimeFixture(
+    val store: PlatformStore,
+    val sessions: SqliteDurableStore,
+    val service: PlatformService,
+    val runtime: PlatformRuntime,
+    val owner: Principal,
+    val project: String,
+) : AutoCloseable {
+    override fun close() {
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+}
+
+private fun withRuntime(prefix: String, block: (RuntimeFixture) -> Unit) {
+    val dir = Files.createTempDirectory(prefix)
+    val store = PlatformStore.open(dir.resolve("platform.db"))
+    val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+    val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+    val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+        Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+    })
+    val boot = service.bootstrap("owner@example.com", "password", "acme")
+    val owner = service.authenticate("Bearer ${boot.str("token")}")
+    RuntimeFixture(store, sessions, service, runtime, owner, boot.str("project_id")!!).use(block)
+}
+
+private fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.content
+private fun JsonObject.int(key: String) = (this[key] as? JsonPrimitive)?.content?.toIntOrNull()
+private fun JsonObject.long(key: String) = (this[key] as? JsonPrimitive)?.content?.toLongOrNull()
