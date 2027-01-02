@@ -18,6 +18,16 @@ SESSION = '/v1/sessions/handoff'
 TERMINAL = {'COMPLETED', 'CANCELLED', 'DENIED', 'TIMED_OUT', 'FAILED', 'UNKNOWN'}
 
 
+def server_env():
+    return {k: os.environ[k] for k in ('PATH', 'HOME', 'JAVA_HOME', 'LANG', 'TMPDIR', 'ANDROID_HOME',
+                                      'ANDROID_SDK_ROOT') if k in os.environ}
+
+
+def compile_lab(here, env):
+    subprocess.run(['./gradlew', '--max-workers=3', '--console=plain', '--no-configuration-cache',
+                    '-I', str(here / 'lab.init.gradle'), ':gateway:cloudLabClasspath'], cwd=here.parents[2], env=env, check=True)
+
+
 def serve(args):
     here = Path(__file__).resolve().parent
     root = here.parents[2]
@@ -26,10 +36,9 @@ def serve(args):
         response = http.getresponse()
         if response.status != 200 or args.model not in [m['id'] for m in json.load(response)['data']]:
             raise RuntimeError('请检查本机 oMLX 的模型名称、端口和访问权限')
-    env = {k: os.environ[k] for k in ('PATH', 'HOME', 'JAVA_HOME', 'LANG', 'TMPDIR', 'ANDROID_HOME',
-                                      'ANDROID_SDK_ROOT') if k in os.environ}
-    subprocess.run(['./gradlew', '--max-workers=3', '--console=plain', '--no-configuration-cache',
-                    '-I', str(here / 'lab.init.gradle'), ':gateway:cloudLabClasspath'], cwd=root, env=env, check=True)
+    env = server_env()
+    if not args.no_build:
+        compile_lab(here, env)
     os.umask(0o077)
     directory = args.state_dir.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -149,6 +158,7 @@ def main():
     parser.add_argument('--port', type=int, default=18080, help='本机网关或 SSH 转发端口')
     commands = parser.add_subparsers(dest='action', required=True)
     server = commands.add_parser('serve', help='在 AutoDev 4 仓库中编译并启动服务')
+    server.add_argument('--no-build', action='store_true', help=argparse.SUPPRESS)
     server.add_argument('--model', default='Qwen4-35B-A3B-oQ4e-mtp')
     server.add_argument('--model-port', type=int, default=18001)
     watch = commands.add_parser('watch', help='订阅已提交的对话')

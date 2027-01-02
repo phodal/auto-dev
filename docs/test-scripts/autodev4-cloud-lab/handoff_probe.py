@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 
+from handoff import compile_lab, server_env
 from http_probe import check
 from run import HERE, port, start
 
@@ -27,10 +28,12 @@ def main():
     print('OUTPUT', work, flush=True)
     server = work / 'server'
     a, b = work / 'a', work / 'b'
+    # Compile once, outside the readiness budget, and restart with exactly the same classes.
+    compile_lab(HERE, server_env())
     number = port()
     base = [sys.executable, str(HERE / 'handoff.py'), '--port', str(number)]
     cmd = [*base, '--state-dir', '.']
-    launch = [*base, '--state-dir', str(server), 'serve', '--model', args.model, '--model-port', str(args.model_port)]
+    launch = [*base, '--state-dir', str(server), 'serve', '--no-build', '--model', args.model, '--model-port', str(args.model_port)]
 
     def call(directory, *params, error_status=None):
         result = subprocess.run([*cmd, *params], cwd=directory, text=True, capture_output=True, timeout=195)
