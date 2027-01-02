@@ -51,4 +51,36 @@ object Integrations {
         val expected = "v0=" + hmacSha256Hex(secret, "v0:$timestamp:$body")
         return signature == expected
     }
+
+    fun verifyDiscord(publicKeyHex: String, signatureHex: String?, timestamp: String?, body: String): Boolean {
+        if (signatureHex.isNullOrBlank() || timestamp.isNullOrBlank() || publicKeyHex.isBlank()) return false
+        return try {
+            val keyBytes = decodeHex(publicKeyHex)
+            val signature = decodeHex(signatureHex)
+            val key = java.security.KeyFactory.getInstance("Ed25519")
+                .generatePublic(java.security.spec.X509EncodedKeySpec(ed25519X509(keyBytes)))
+            val verifier = java.security.Signature.getInstance("Ed25519")
+            verifier.initVerify(key)
+            verifier.update((timestamp + body).toByteArray())
+            verifier.verify(signature)
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+private fun decodeHex(value: String): ByteArray {
+    val clean = value.trim()
+    require(clean.length % 2 == 0)
+    return ByteArray(clean.length / 2) { index ->
+        clean.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+    }
+}
+
+private fun ed25519X509(raw: ByteArray): ByteArray {
+    require(raw.size == 32)
+    // SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 key.
+    return byteArrayOf(
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ) + raw
 }

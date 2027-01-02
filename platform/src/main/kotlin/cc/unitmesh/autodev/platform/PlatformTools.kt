@@ -68,7 +68,9 @@ class PlatformTools(
         })
         add("tool_search", Effect.READ, platformTool("tool_search", "Search deferred tools") { args ->
             val pattern = Regex(args.str("pattern") ?: ".", RegexOption.IGNORE_CASE)
-            compiled.tools.filter { it.value.deferred && pattern.containsMatchIn(it.key) }.keys.joinToString("\n")
+            val found = compiled.tools.filter { it.value.deferred && pattern.containsMatchIn(it.key) }.keys
+            runtime.activateDeferredTools(agent, found)
+            found.joinToString("\n")
         })
         add("storage_list", Effect.READ, platformTool("storage_list", "List artifacts or memory files") { args ->
             runtime.storageList(agent, args.str("pattern") ?: "/artifacts/*")
@@ -80,7 +82,7 @@ class PlatformTools(
             runtime.storageWrite(agent, compiled, args.str("path") ?: error("path is required"), args.str("content").orEmpty())
         })
         add("storage_search", Effect.READ, platformTool("storage_search", "Search artifacts or memory") { args ->
-            runtime.storageRead(agent, args.str("path") ?: "/artifacts").contains(args.str("query").orEmpty()).toString()
+            runtime.storageSearch(agent, args.str("query").orEmpty(), args.str("path"))
         })
         add("list_machines", Effect.READ, platformTool("list_machines", "List machines bound to this agent") {
             runtime.listMachines(agent).toString()
@@ -138,7 +140,7 @@ class PlatformTools(
         compiled.mcp.forEach { (server, spec) ->
             val config = spec as? JsonObject ?: return@forEach
             runtime.mcpTools(agent, server, config).forEach { tool ->
-                tools += Registration(tool, Effect.READ, "1")
+                tools += Registration(tool, Effect.WRITE, "1")
             }
         }
         service.store.list("integration", projectId = agent.projectId).forEach { integration ->

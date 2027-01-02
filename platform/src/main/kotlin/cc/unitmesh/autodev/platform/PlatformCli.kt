@@ -42,7 +42,7 @@ suspend fun platformCli(args: List<String>) {
                         java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
                     ))
                 }
-                println(body)
+                println("login ok")
             }
             "launch" -> {
                 val saved = platformJson.parseToJsonElement(Files.readString(config)).jsonObject
@@ -72,8 +72,13 @@ suspend fun platformCli(args: List<String>) {
                 val base = saved.str("base")!!
                 val agent = args.getOrElse(1) { error("agent id required") }
                 val me = platformJson.parseToJsonElement(client.get("$base/api/v1/me") { header("Authorization", "Bearer $token") }.bodyAsText()).jsonObject
-                val project = me.arr("projects").first().jsonObject.str("id")!!
+                val project = me.arr("projects").map { it.jsonObject.str("id")!! }.firstOrNull { projectId ->
+                    client.get("$base/api/v1/orgs/$org/projects/$projectId/agents") {
+                        header("Authorization", "Bearer $token")
+                    }.bodyAsText().contains(agent)
+                } ?: me.arr("projects").first().jsonObject.str("id")!!
                 println("输入消息，空行退出。")
+                var after = 0L
                 while (true) {
                     val line = readlnOrNull() ?: break
                     if (line.isBlank()) break
@@ -82,9 +87,25 @@ suspend fun platformCli(args: List<String>) {
                         contentType(ContentType.Application.Json)
                         setBody("""{"text":${platformJson.encodeToString(kotlinx.serialization.json.JsonPrimitive(line))}}""")
                     }
-                    println(client.get("$base/api/v1/orgs/$org/projects/$project/agents/$agent/events") {
-                        header("Authorization", "Bearer $token")
-                    }.bodyAsText())
+                    val deadline = System.currentTimeMillis() + 5_000
+                    var answered = false
+                    var idleRounds = 0
+                    while (System.currentTimeMillis() < deadline && !answered && idleRounds < 8) {
+                        val events = platformJson.parseToJsonElement(
+                            client.get("$base/api/v1/orgs/$org/projects/$project/agents/$agent/events?after_sequence=$after") {
+                                header("Authorization", "Bearer $token")
+                            }.bodyAsText()
+                        )
+                        val page = events as? kotlinx.serialization.json.JsonArray ?: kotlinx.serialization.json.JsonArray(emptyList())
+                        if (page.isEmpty()) idleRounds++ else idleRounds = 0
+                        page.forEach { item ->
+                            val event = item.jsonObject
+                            after = event.str("sequence")?.toLongOrNull() ?: after
+                            println(event)
+                            if (event.str("event_kind") == "assistant_message") answered = true
+                        }
+                        if (!answered) kotlinx.coroutines.delay(200)
+                    }
                 }
             }
             else -> println(

@@ -136,13 +136,21 @@ class PlatformContractTest {
         Maintenance(service, runtime, HttpFetch(true)).runOnce(System.currentTimeMillis())
         assertTrue(store.list("input", projectId = project).any { it.data.str("text") == "cron-fire" })
 
+        val discordKeys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val discordPublic = discordKeys.public.encoded.takeLast(32).joinToString("") { "%02x".format(it) }
         val discord = platformJson.parseToJsonElement(
-            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"discordbot","kind":"discord_thread","settings":{"signing_secret":"discord-secret"}}""").bodyAsText()
+            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"discordbot","kind":"discord_thread","settings":{"signing_secret":"$discordPublic"}}""").bodyAsText()
         ).jsonObject
         val discordBody = """{"config":"${config2.str("id")}","content":"from discord","author":{"id":"D1","username":"dee"}}"""
+        val discordTimestamp = "1710000000"
+        val discordSigner = java.security.Signature.getInstance("Ed25519")
+        discordSigner.initSign(discordKeys.private)
+        discordSigner.update((discordTimestamp + discordBody).toByteArray())
+        val discordSignature = discordSigner.sign().joinToString("") { "%02x".format(it) }
         val discordLaunch = client.post("/api/v1/orgs/$org/projects/$project/integrations/${discord.str("id")}/events") {
             header(HttpHeaders.Authorization, "Bearer $token")
-            header("X-Hub-Signature-256", "sha256=" + hmacSha256Hex("discord-secret", discordBody))
+            header("X-Signature-Ed25519", discordSignature)
+            header("X-Signature-Timestamp", discordTimestamp)
             contentType(ContentType.Application.Json)
             setBody(discordBody)
         }

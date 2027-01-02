@@ -66,10 +66,27 @@ class DaemonMachineEnv(
             }
     }
     override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
-    override val process = if (!allowShell) null else ProcessOperations { command, timeout, _, emit ->
-        val result = call("process.run", buildJsonObject { put("command", command); timeout?.let { put("timeout", it) } }, 300_000)
-        emit(result.str("output").orEmpty())
-        result.int("exitCode")
+    override val process = if (!allowShell) null else ProcessOperations { command, timeout, context, emit ->
+        val callId = context.callId
+        try {
+            val result = call(
+                "process.run",
+                buildJsonObject {
+                    put("command", command)
+                    put("callId", callId)
+                    timeout?.let { put("timeout", it) }
+                },
+                300_000,
+            )
+            if (context.signal.aborted) {
+                runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+            }
+            emit(result.str("output").orEmpty())
+            result.int("exitCode")
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+            throw cancelled
+        }
     }
 
     private suspend fun call(kind: String, payload: JsonObject, timeout: Long = 60_000): JsonObject {

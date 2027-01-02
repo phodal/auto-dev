@@ -34,11 +34,16 @@ class ProcessHub {
                 while (true) {
                     val read = reader.read(buffer)
                     if (read < 0) break
-                    synchronized(live.output) { live.output.append(buffer, 0, read) }
+                    synchronized(live.output) {
+                        live.output.append(buffer, 0, read)
+                        if (live.output.length > MAX_PROCESS_OUTPUT) {
+                            live.output.delete(0, live.output.length - MAX_PROCESS_OUTPUT)
+                        }
+                    }
                 }
             }
             live.exitCode = process.waitFor()
-            live.state = if (live.exitCode == 0) "exited" else "failed"
+            if (live.state != "killed") live.state = if (live.exitCode == 0) "exited" else "failed"
         }
         return live
     }
@@ -54,7 +59,7 @@ class ProcessHub {
             "state" to live.state,
             "exit_code" to live.exitCode,
             "output" to slice.take(16_384),
-            "next_offset" to text.length,
+            "next_offset" to (offset + slice.take(16_384).length),
         )
     }
 
@@ -79,3 +84,5 @@ class ProcessHub {
         return jsonOf("process_id" to processId, "matches" to matches, "state" to live.state)
     }
 }
+
+private const val MAX_PROCESS_OUTPUT = 1_048_576

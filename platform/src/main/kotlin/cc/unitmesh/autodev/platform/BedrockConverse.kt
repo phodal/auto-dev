@@ -44,8 +44,7 @@ class BedrockConverse(
     private val client = HttpClient(CIO)
 
     override suspend fun stream(request: ModelRequest, emit: suspend (AssistantFrame) -> Unit): Message {
-        val url = request.model.fields.string("baseUrl")
-            ?: "https://bedrock-runtime.$region.amazonaws.com/model/${request.model.id}/converse"
+        val url = bedrockConverseUrl(request.model.fields.string("baseUrl"), region, request.model.id)
         val body = converseBody(request).toString()
         val headers = sign("POST", url, body)
         val response = client.post(url) {
@@ -76,7 +75,7 @@ class BedrockConverse(
             if (!sessionToken.isNullOrBlank()) append("x-amz-security-token:$sessionToken\n")
         }
         val signedHeaders = if (sessionToken.isNullOrBlank()) "content-type;host;x-amz-date" else "content-type;host;x-amz-date;x-amz-security-token"
-        val canonical = "$method\n${uri.path.ifBlank { "/" }}\n\n$canonicalHeaders\n$signedHeaders\n$payloadHash"
+        val canonical = "$method\n${canonicalPath(uri)}\n\n$canonicalHeaders\n$signedHeaders\n$payloadHash"
         val scope = "$date/$region/bedrock/aws4_request"
         val stringToSign = "AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256Hex(canonical)}"
         val signingKey = hmac(hmac(hmac(hmac("AWS4$secretKey".toByteArray(), date), region), "bedrock"), "aws4_request")
@@ -90,6 +89,22 @@ class BedrockConverse(
     }
 
     override fun close() = client.close()
+}
+
+internal fun bedrockConverseUrl(baseUrl: String?, region: String, modelId: String): String {
+    val encoded = encodeModelId(modelId)
+    val root = baseUrl?.trimEnd('/') ?: "https://bedrock-runtime.$region.amazonaws.com"
+    return if (root.contains("/model/")) root else "$root/model/$encoded/converse"
+}
+
+internal fun encodeModelId(modelId: String): String =
+    java.net.URLEncoder.encode(modelId, Charsets.UTF_8).replace("+", "%20")
+
+internal fun canonicalPath(uri: URI): String {
+    val raw = uri.rawPath?.ifBlank { "/" } ?: "/"
+    return raw.split('/').joinToString("/") { segment ->
+        if (segment.isEmpty()) "" else encodeModelId(java.net.URLDecoder.decode(segment, Charsets.UTF_8))
+    }.ifBlank { "/" }
 }
 
 internal fun converseBody(request: ModelRequest): JsonObject = buildJsonObject {

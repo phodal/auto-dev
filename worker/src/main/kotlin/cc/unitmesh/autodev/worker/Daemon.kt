@@ -38,32 +38,46 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
     val search = JvmSearchOperations(workspace)
     val process = if (allowShell) JvmProcessOperations(workspace) else null
     val json = Json { ignoreUnknownKeys = true }
+    val running = java.util.concurrent.ConcurrentHashMap<String, AbortSignal>()
     try {
-        client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+        var connected = false
         while (true) {
-            val response = client.post("$baseUrl/daemon/v1/poll") { header("Authorization", "Bearer $token") }
-            if (response.status == HttpStatusCode.NoContent) {
+            try {
+                if (!connected) {
+                    client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+                    connected = true
+                }
+                val response = client.post("$baseUrl/daemon/v1/poll") { header("Authorization", "Bearer $token") }
+                if (response.status == HttpStatusCode.NoContent) {
+                    delay(500)
+                    continue
+                }
+                val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
+                val result = try {
+                    executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
+                }
+                var submitted = false
+                repeat(8) {
+                    if (submitted) return@repeat
+                    val posted = runCatching {
+                        client.post("$baseUrl/daemon/v1/jobs/${job.str("id")}/result") {
+                            header("Authorization", "Bearer $token")
+                            contentType(ContentType.Application.Json)
+                            setBody(result.toString())
+                        }
+                    }.getOrNull()
+                    if (posted != null && posted.status.value in 200..299) submitted = true
+                    else delay(250)
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                connected = false
                 delay(500)
-                continue
-            }
-            val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
-            val result = try {
-                executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process)
-            } catch (failure: Exception) {
-                buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
-            }
-            var submitted = false
-            repeat(8) {
-                if (submitted) return@repeat
-                val posted = runCatching {
-                    client.post("$baseUrl/daemon/v1/jobs/${job.str("id")}/result") {
-                        header("Authorization", "Bearer $token")
-                        contentType(ContentType.Application.Json)
-                        setBody(result.toString())
-                    }
-                }.getOrNull()
-                if (posted != null && posted.status.value in 200..299) submitted = true
-                else delay(250)
             }
         }
     } finally {
@@ -77,8 +91,15 @@ internal suspend fun executeDaemonJob(
     files: JvmFileOperations,
     search: JvmSearchOperations,
     process: JvmProcessOperations?,
+    running: MutableMap<String, AbortSignal> = mutableMapOf(),
 ): JsonObject {
-    val context = OperationContext(payload.str("callId") ?: "daemon", AbortSignal())
+    val callId = payload.str("callId") ?: "daemon"
+    val context = OperationContext(callId, AbortSignal())
+    if (kind == "process.cancel") {
+        running[callId]?.abort()
+        return buildJsonObject { put("ok", true) }
+    }
+    if (kind == "process.run") running[callId] = context.signal
     return when (kind) {
         "files.read" -> buildJsonObject { put("ok", true); put("content", files.read(payload.str("path")!!, context)) }
         "files.readBytes" -> buildJsonObject { put("ok", true); put("content", Base64.getEncoder().encodeToString(files.readBytes(payload.str("path")!!, context))) }
@@ -120,8 +141,12 @@ internal suspend fun executeDaemonJob(
         "process.run" -> {
             val shell = process ?: throw IllegalStateException("Shell is disabled on this machine")
             val output = StringBuilder()
-            val code = shell.run(payload.str("command")!!, payload.str("timeout")?.toDoubleOrNull(), context) { output.append(it) }
-            buildJsonObject { put("ok", true); put("exitCode", code); put("output", output.toString()) }
+            try {
+                val code = shell.run(payload.str("command")!!, payload.str("timeout")?.toDoubleOrNull(), context) { output.append(it) }
+                buildJsonObject { put("ok", true); put("exitCode", code); put("output", output.toString()) }
+            } finally {
+                running.remove(callId)
+            }
         }
         else -> buildJsonObject { put("ok", false); put("error", "Unknown job $kind") }
     }

@@ -351,11 +351,20 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val secret = integration.data.obj("settings")?.str("signing_secret")
             if (secret.isNullOrBlank()) throw PlatformException(401, "Integration signing_secret is required")
             val body = platformJson.parseToJsonElement(raw).jsonObject
-            if (integration.data.str("kind") in setOf("slack_thread", "slack")) {
+            val kind = integration.data.str("kind").orEmpty()
+            if (kind in setOf("slack_thread", "slack")) {
                 val ok = Integrations.verifySlack(secret, call.request.header("X-Slack-Request-Timestamp"), call.request.header("X-Slack-Signature"), raw)
                 if (!ok) throw PlatformException(401, "Invalid Slack signature")
+            } else if (kind in setOf("discord_thread", "discord")) {
+                val ok = Integrations.verifyDiscord(
+                    secret,
+                    call.request.header("X-Signature-Ed25519"),
+                    call.request.header("X-Signature-Timestamp"),
+                    raw,
+                )
+                if (!ok) throw PlatformException(401, "Invalid Discord signature")
             } else {
-                val signature = call.request.header("X-Hub-Signature-256") ?: call.request.header("X-Signature-Ed25519")
+                val signature = call.request.header("X-Hub-Signature-256")
                 val expected = "sha256=" + hmacSha256Hex(secret, raw)
                 if (signature != expected && signature != hmacSha256Hex(secret, raw)) throw PlatformException(401, "Invalid integration signature")
             }
@@ -395,18 +404,44 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val method = body.str("method")
             val id = body["id"] ?: JsonPrimitive(1)
             val result = when (method) {
-                "initialize" -> jsonOf("protocolVersion" to "2025-11-25", "serverInfo" to jsonOf("name" to "autodev4", "version" to "4.0.0"))
+                "initialize" -> jsonOf(
+                    "protocolVersion" to "2025-11-25",
+                    "capabilities" to jsonOf("tools" to jsonOf("listChanged" to false)),
+                    "serverInfo" to jsonOf("name" to "autodev4", "version" to "4.0.0"),
+                )
                 "tools/list" -> jsonOf("tools" to listOf(
-                    jsonOf("name" to "launch_agent", "description" to "Launch an agent"),
-                    jsonOf("name" to "list_agents", "description" to "List agents"),
-                    jsonOf("name" to "resolve_interaction", "description" to "Resolve an approval or question"),
+                    jsonOf(
+                        "name" to "launch_agent",
+                        "description" to "Launch an agent",
+                        "inputSchema" to jsonOf("type" to "object", "properties" to jsonOf(
+                            "project_id" to jsonOf("type" to "string"),
+                            "config" to jsonOf("type" to "string"),
+                            "profile" to jsonOf("type" to "string"),
+                            "message" to jsonOf("type" to "string"),
+                        )),
+                    ),
+                    jsonOf(
+                        "name" to "list_agents",
+                        "description" to "List agents",
+                        "inputSchema" to jsonOf("type" to "object", "properties" to jsonOf("project_id" to jsonOf("type" to "string"))),
+                    ),
+                    jsonOf(
+                        "name" to "resolve_interaction",
+                        "description" to "Resolve an approval or question",
+                        "inputSchema" to jsonOf("type" to "object", "properties" to jsonOf(
+                            "project_id" to jsonOf("type" to "string"),
+                            "interaction_id" to jsonOf("type" to "string"),
+                            "approved" to jsonOf("type" to "boolean"),
+                            "answer" to jsonOf("type" to "string"),
+                        ), "required" to listOf("interaction_id")),
+                    ),
                 ))
                 "tools/call" -> {
                     val params = body.obj("params") ?: JsonObject(emptyMap())
                     val name = params.str("name")
                     val args = params.obj("arguments") ?: JsonObject(emptyMap())
                     val projectId = args.str("project_id") ?: service.store.list("project", principal.orgId).first().id
-                    when (name) {
+                    val payload = when (name) {
                         "launch_agent" -> runtime.launch(principal, projectId, args.str("config"), args.str("profile"), args.str("message").orEmpty())
                         "list_agents" -> {
                             service.project(principal, projectId)
@@ -415,6 +450,11 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
                         "resolve_interaction" -> runtime.resolveInteraction(principal, projectId, args.str("interaction_id")!!, args.bool("approved"), args.str("answer"))
                         else -> jsonOf("error" to "unknown tool")
                     }
+                    jsonOf(
+                        "content" to listOf(jsonOf("type" to "text", "text" to payload.toString())),
+                        "structuredContent" to payload,
+                        "isError" to (payload.str("error") != null),
+                    )
                 }
                 else -> jsonOf("ok" to true)
             }
@@ -463,7 +503,7 @@ private fun consoleHtml() = """
 <button onclick="addSecret()">保存密钥</button>
 <pre id="secrets"></pre>
 <script>
-let token='', org='', project='', agent='';
+let token='', org='', project='', agent='', eventCursor=0;
 async function api(path, body){
   const res = await fetch(path,{method: body?'POST':'GET', headers:{'content-type':'application/json', ...(token?{authorization:'Bearer '+token}:{})}, body: body?JSON.stringify(body):undefined});
   const text = await res.text();
@@ -486,7 +526,8 @@ async function launch(){
 }
 async function refresh(){
   if(!agent) return;
-  events.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/agents/'+agent+'/events'),null,2);
+  const page = await api('/api/v1/orgs/'+org+'/projects/'+project+'/agents/'+agent+'/events?after_sequence='+eventCursor);
+  if(Array.isArray(page) && page.length){ eventCursor = page[page.length-1].sequence || eventCursor; events.textContent += JSON.stringify(page,null,2); }
   interactions.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/interactions'),null,2);
   tools.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/tool-calls'),null,2);
   machines.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines'),null,2);

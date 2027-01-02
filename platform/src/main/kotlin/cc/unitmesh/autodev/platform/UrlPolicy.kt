@@ -14,10 +14,22 @@ object UrlPolicy {
         if (allowPrivate) return
         val host = uri.host.lowercase()
         require(host != "localhost" && !host.endsWith(".localhost")) { "Private hosts are blocked" }
-        val addresses = InetAddress.getAllByName(uri.host)
+        resolvePublicHttp(url, allowPrivate)
+    }
+
+    fun resolvePublicHttp(url: String, allowPrivate: Boolean = false): List<InetAddress> {
+        val uri = URI(url)
+        require(uri.scheme == "http" || uri.scheme == "https") { "Only HTTP(S) URLs are allowed" }
+        require(uri.host != null) { "URL host is required" }
+        require(uri.userInfo == null) { "URL must not contain credentials" }
+        val addresses = InetAddress.getAllByName(uri.host).toList()
+        if (allowPrivate) return addresses
+        val host = uri.host.lowercase()
+        require(host != "localhost" && !host.endsWith(".localhost")) { "Private hosts are blocked" }
         for (address in addresses) {
             require(!isPrivateAddress(address)) { "Private network addresses are blocked" }
         }
+        return addresses
     }
 
     fun isPrivateAddress(address: InetAddress): Boolean {

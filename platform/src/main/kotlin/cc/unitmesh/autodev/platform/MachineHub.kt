@@ -68,6 +68,9 @@ class MachineHub {
         val job = enqueue(machineId, kind, payload)
         return try {
             withTimeout(timeoutMillis) { job.result.await() }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            drop(job.id)
+            throw cancelled
         } catch (failure: Exception) {
             drop(job.id)
             throw failure
