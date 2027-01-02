@@ -102,29 +102,52 @@ private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray {
 }
 
 private fun readHttpResponse(bytes: ByteArray): Pair<Int, String> {
-    val text = bytes.decodeToString()
-    val split = text.indexOf("\r\n\r\n")
-    val header = if (split >= 0) text.substring(0, split) else text
-    var body = if (split >= 0) text.substring(split + 4) else ""
+    val split = indexOfHeaderBody(bytes)
+    val header = if (split >= 0) bytes.copyOfRange(0, split).decodeToString() else bytes.decodeToString()
+    val rawBody = if (split >= 0) bytes.copyOfRange(split + 4, bytes.size) else ByteArray(0)
     val status = header.lineSequence().first().split(' ').getOrNull(1)?.toIntOrNull() ?: 0
-    if (header.contains("Transfer-Encoding: chunked", ignoreCase = true)) {
-        body = decodeChunked(body)
-    }
-    return status to body
+    val bodyBytes = if (header.contains("Transfer-Encoding: chunked", ignoreCase = true)) {
+        decodeChunked(rawBody)
+    } else rawBody
+    return status to bodyBytes.decodeToString()
 }
 
-private fun decodeChunked(body: String): String {
+/** Decode HTTP chunked framing on the raw bytes so multi-byte characters stay intact. */
+private fun decodeChunked(body: ByteArray): ByteArray {
     val out = ByteArrayOutputStream()
-    var rest = body
-    while (rest.isNotEmpty()) {
-        val lineEnd = rest.indexOf("\r\n")
+    var offset = 0
+    while (offset < body.size) {
+        val lineEnd = indexOfCrlf(body, offset)
         if (lineEnd < 0) break
-        val size = rest.substring(0, lineEnd).substringBefore(';').trim().toIntOrNull(16) ?: break
+        val sizeLine = body.copyOfRange(offset, lineEnd).decodeToString()
+        val size = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+            ?: throw IllegalArgumentException("Invalid chunk size")
+        require(size >= 0) { "Invalid chunk size" }
         if (size == 0) break
         val start = lineEnd + 2
-        val chunk = rest.substring(start, (start + size).coerceAtMost(rest.length))
-        out.write(chunk.toByteArray())
-        rest = rest.drop(start + size + 2)
+        require(start <= body.size && size <= body.size - start) { "Invalid chunk size" }
+        val end = start + size
+        if (end > start) out.write(body, start, end - start)
+        offset = start + size + 2
     }
-    return out.toString(Charsets.UTF_8)
+    return out.toByteArray()
 }
+
+private fun indexOfHeaderBody(bytes: ByteArray): Int {
+    for (i in 0..bytes.size - 4) {
+        if (bytes[i] == CR && bytes[i + 1] == LF && bytes[i + 2] == CR && bytes[i + 3] == LF) return i
+    }
+    return -1
+}
+
+private fun indexOfCrlf(bytes: ByteArray, from: Int): Int {
+    var i = from
+    while (i < bytes.size - 1) {
+        if (bytes[i] == CR && bytes[i + 1] == LF) return i
+        i++
+    }
+    return -1
+}
+
+private const val CR = '\r'.code.toByte()
+private const val LF = '\n'.code.toByte()

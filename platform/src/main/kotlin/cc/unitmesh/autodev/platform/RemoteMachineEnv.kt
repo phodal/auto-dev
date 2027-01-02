@@ -19,8 +19,13 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.util.Base64
+import java.util.logging.Logger
 
 class LocalMachineEnv(override val target: String, root: Path, allowShell: Boolean) : ExecutionEnv {
     override val files: FileOperations = JvmFileOperations(root)
@@ -68,25 +73,40 @@ class DaemonMachineEnv(
     }
     override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
     override val process = if (!allowShell) null else ProcessOperations { command, timeout, context, emit ->
-        val callId = context.callId
+        val invocationId = newId("prc")
         try {
             val result = call(
                 "process.run",
                 buildJsonObject {
                     put("command", command)
-                    put("callId", callId)
+                    put("callId", context.callId)
+                    put("invocationId", invocationId)
                     timeout?.let { put("timeout", it) }
                 },
                 300_000,
             )
             if (context.signal.aborted) {
-                runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+                cancelRemoteProcess(invocationId)
             }
             emit(result.str("output").orEmpty())
             result.int("exitCode")
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+        } catch (cancelled: CancellationException) {
+            cancelRemoteProcess(invocationId)
             throw cancelled
+        }
+    }
+
+    private suspend fun cancelRemoteProcess(invocationId: String) {
+        withContext(NonCancellable) {
+            try {
+                call("process.cancel", buildJsonObject { put("invocationId", invocationId); put("callId", invocationId) }, 5_000)
+            } catch (timeout: TimeoutCancellationException) {
+                remoteLog.warning("Remote process cancel timed out for $invocationId: ${timeout.message}")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                remoteLog.warning("Remote process cancel failed for $invocationId: ${failure.message}")
+            }
         }
     }
 
@@ -95,6 +115,10 @@ class DaemonMachineEnv(
         val result = hub.call(machineId, kind, payload, timeout)
         if (result.bool("ok") == false) throw IllegalStateException(result.str("error") ?: "Machine call failed")
         return result
+    }
+
+    private companion object {
+        val remoteLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.DaemonMachineEnv")
     }
 }
 
