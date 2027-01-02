@@ -244,10 +244,23 @@ class PlatformStore private constructor(private val connection: Connection) : Au
         val createdAt: Long,
     )
 
+    /**
+     * Expired events that retention may delete. Idle, running, and waiting sessions
+     * are excluded in SQL so a window of old live-session events cannot starve
+     * cleanup of stopped sessions. Missing agent records remain eligible.
+     */
     @Synchronized
     fun eventsOlderThan(cutoff: Long, limit: Int = 200): List<StoredEvent> =
         connection.prepareStatement(
-            "SELECT seq, project_id, agent_id, created_at FROM events WHERE created_at<? ORDER BY seq LIMIT ?"
+            """
+            SELECT e.seq, e.project_id, e.agent_id, e.created_at
+            FROM events e
+            LEFT JOIN records a ON a.kind='agent' AND a.id=e.agent_id
+            WHERE e.created_at<?
+              AND (a.id IS NULL OR json_extract(a.data, '$.state')='stopped')
+            ORDER BY e.seq
+            LIMIT ?
+            """.trimIndent()
         ).use { statement ->
             statement.setLong(1, cutoff)
             statement.setInt(2, limit)

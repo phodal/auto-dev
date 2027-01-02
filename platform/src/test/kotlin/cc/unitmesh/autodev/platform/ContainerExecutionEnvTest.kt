@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class FakeContainerRunner : ContainerRunner {
@@ -64,6 +65,11 @@ class FakeContainerRunner : ContainerRunner {
 
     override fun remove(containerId: String) {
         removed += containerId
+        val namedHit = named[containerId]
+        if (namedHit != null) {
+            runningIds -= namedHit.id
+            named.remove(containerId)
+        }
         runningIds -= containerId
         named.entries.removeIf { it.value.id == containerId }
         if (runningIds.isEmpty()) running = false
@@ -227,6 +233,32 @@ class ContainerExecutionEnvTest {
         workdir.toFile().deleteRecursively()
     }
 
+    @Test fun createParsesContainerIdFromStdoutWhenStderrHasPullLogs() {
+        val dir = Files.createTempDirectory("fake-docker-stderr")
+        val engine = dir.resolve("docker")
+        Files.writeString(
+            engine,
+            """
+            #!/bin/sh
+            cmd="${'$'}1"
+            if [ "${'$'}cmd" = "run" ]; then
+              echo "Unable to find image 'debian:bookworm-slim' locally" >&2
+              echo "bookworm-slim: Pulling from library/debian" >&2
+              echo "ctr-from-stdout"
+              exit 0
+            fi
+            exit 0
+            """.trimIndent() + "\n",
+        )
+        engine.toFile().setExecutable(true)
+        val runner = CliContainerRunner(engine = engine.toAbsolutePath().toString())
+        val workdir = Files.createTempDirectory("ctr-stderr-id")
+        val id = runner.create(ContainerSpec("autodev-stderr", "debian:bookworm-slim", workdir))
+        assertEquals("ctr-from-stdout", id)
+        workdir.toFile().deleteRecursively()
+        dir.toFile().deleteRecursively()
+    }
+
     @Test fun registryCachesSeparatelyByAllowShellAndHonorsInjectedRunner() {
         val workdir = Files.createTempDirectory("ctr-cache")
         val runner = FakeContainerRunner()
@@ -246,6 +278,45 @@ class ContainerExecutionEnvTest {
         assertTrue(shell.process != null)
         assertEquals(2, injections)
         registry.close()
+        workdir.toFile().deleteRecursively()
+    }
+
+    @Test fun registryReusesContainersByMachineAndWorkspace() {
+        val machineDir = Files.createTempDirectory("ctr-machine-ws")
+        val worktree = Files.createTempDirectory("ctr-worktree-ws")
+        val runner = FakeContainerRunner()
+        val registry = ContainerEnvRegistry { runner }
+        val machine = Record(
+            "machine", "mch-ws", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to machineDir.toString()),
+            0,
+        )
+        val machineEnv = registry.open(machine, allowShell = true)
+        val worktreeEnv = registry.open(machine, allowShell = true, workspace = worktree)
+        machineEnv.ensureStarted()
+        worktreeEnv.ensureStarted()
+        assertEquals(2, runner.created.size)
+        assertEquals(machineDir.toAbsolutePath().normalize(), runner.created[0].workdir.toAbsolutePath().normalize())
+        assertEquals(worktree.toAbsolutePath().normalize(), runner.created[1].workdir.toAbsolutePath().normalize())
+        assertTrue(runner.created[0].name != runner.created[1].name)
+        registry.close("mch-ws")
+        machineDir.toFile().deleteRecursively()
+        worktree.toFile().deleteRecursively()
+    }
+
+    @Test fun emptyRegistryStillRemovesLeftoverContainerByName() {
+        val workdir = Files.createTempDirectory("ctr-reclaim")
+        val runner = FakeContainerRunner()
+        runner.seedLeftover("autodev-mch-reclaim", "leftover-reclaim", running = true, owner = "autodev-mch-reclaim")
+        val registry = ContainerEnvRegistry { runner }
+        val machine = Record(
+            "machine", "mch-reclaim", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to workdir.toString()),
+            0,
+        )
+        registry.reclaim(machine)
+        assertTrue(runner.removed.contains("autodev-mch-reclaim"))
+        assertNull(runner.findByName("autodev-mch-reclaim"))
         workdir.toFile().deleteRecursively()
     }
 

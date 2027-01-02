@@ -859,7 +859,11 @@ class PlatformRuntime(
         val bound = listMachines(agent).any { it.str("machine_id") == machineId }
         if (!bound) throw PlatformException(404, "Machine is not bound")
         require(machine.data.str("source_kind") in setOf("local", "container")) { "Only pool machines can be deleted" }
-        containers.close(machineId)
+        if (machine.data.str("source_kind") == "container") {
+            containers.reclaim(machine, boundWorkspaces(machineId, agent))
+        } else {
+            containers.close(machineId)
+        }
         service.store.delete("machine", machineId)
         service.store.list("binding", projectId = agent.projectId).filter { it.data.str("machine_id") == machineId }
             .forEach { service.store.delete("binding", it.id) }
@@ -940,6 +944,20 @@ class PlatformRuntime(
     private fun usesSessionWorktree(agent: Record): Boolean {
         val projectId = agent.projectId ?: return false
         return worktreeManager(projectId) != null
+    }
+
+    private fun boundWorkspaces(machineId: String, agent: Record): List<Path> {
+        val collected = ArrayList<Path>()
+        agent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { collected.add(Path.of(it)) }
+        service.store.list("binding", projectId = agent.projectId)
+            .filter { it.data.str("machine_id") == machineId }
+            .mapNotNull { it.data.str("agent_id") }
+            .forEach { agentId ->
+                service.store.get("agent", agentId)?.data?.str("workspace")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { collected.add(Path.of(it)) }
+            }
+        return collected.distinct()
     }
 
     private suspend fun finishLocalProcessInvocation(invocationId: String, live: LiveProcess) {
@@ -1458,7 +1476,7 @@ class PlatformRuntime(
                 }
                 DaemonMachineEnv(target, machine.id, service.machines, allowShell, agent?.id, agent?.id)
             }
-            "container" -> containers.open(machine, allowShell && service.allowLocalShell)
+            "container" -> containers.open(machine, allowShell && service.allowLocalShell, localWorkspace(machine, agent))
             else -> LocalMachineEnv(target, localWorkspace(machine, agent), allowShell && service.allowLocalShell)
         }
     }

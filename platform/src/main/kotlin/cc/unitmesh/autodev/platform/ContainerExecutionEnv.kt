@@ -38,6 +38,8 @@ data class ContainerExecResult(
     val exitCode: Int,
     val output: String,
     val timedOut: Boolean = false,
+    val stdout: String = output,
+    val stderr: String = "",
 )
 
 data class NamedContainer(
@@ -73,9 +75,10 @@ class CliContainerRunner(
         val args = createArgs(spec.copy(engine = engine))
         val result = runCli(args, timeoutMillis = 60_000, containerKey = spec.name)
         if (result.exitCode != 0) {
-            throw IllegalStateException("Failed to start container: ${result.output.take(512)}")
+            val detail = result.stderr.ifBlank { result.stdout }.ifBlank { result.output }
+            throw IllegalStateException("Failed to start container: ${detail.take(512)}")
         }
-        return result.output.trim().ifBlank { spec.name }
+        return lastNonEmptyLine(result.stdout) ?: spec.name
     }
 
     override fun exec(
@@ -99,7 +102,7 @@ class CliContainerRunner(
 
     override fun isRunning(containerId: String): Boolean {
         val result = runCli(listOf(engine, "inspect", "-f", "{{.State.Running}}", containerId), 10_000, containerKey = containerId)
-        return result.exitCode == 0 && result.output.trim() == "true"
+        return result.exitCode == 0 && result.stdout.trim() == "true"
     }
 
     override fun findByName(name: String): NamedContainer? {
@@ -113,7 +116,7 @@ class CliContainerRunner(
             containerKey = name,
         )
         if (result.exitCode != 0) return null
-        val parts = result.output.trim().split('\t')
+        val parts = result.stdout.trim().split('\t')
         if (parts.size < 2 || parts[0].isBlank()) return null
         val owner = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() && it != "<no value>" }
         return NamedContainer(parts[0], parts[1].trim() == "true", owner)
@@ -129,33 +132,16 @@ class CliContainerRunner(
     }
 
     private fun runCli(args: List<String>, timeoutMillis: Long?, containerKey: String): ContainerExecResult {
-        val builder = ProcessBuilder(args).redirectErrorStream(true)
+        val builder = ProcessBuilder(args)
         builder.environment().keys.retainAll(CONTAINER_ENV_ALLOWLIST)
         val process = builder.start()
         track(containerKey, process)
         try {
             process.outputStream.close()
-            val output = StringBuilder()
-            val reader = Thread({
-                runCatching {
-                    process.inputStream.use { stream ->
-                        val buffer = ByteArray(4096)
-                        while (true) {
-                            val read = stream.read(buffer)
-                            if (read < 0) break
-                            synchronized(output) {
-                                val remaining = CONTAINER_CLI_OUTPUT_CAP - output.length
-                                if (remaining > 0) {
-                                    output.append(String(buffer, 0, minOf(read, remaining), Charsets.UTF_8))
-                                }
-                            }
-                        }
-                    }
-                }
-            }, "container-cli-output").apply {
-                isDaemon = true
-                start()
-            }
+            val stdout = StringBuilder()
+            val stderr = StringBuilder()
+            val stdoutReader = drain(process.inputStream, stdout, "container-cli-stdout")
+            val stderrReader = drain(process.errorStream, stderr, "container-cli-stderr")
             val finished = if (timeoutMillis == null) {
                 process.waitFor()
                 true
@@ -166,14 +152,51 @@ class CliContainerRunner(
                 process.destroy()
                 if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
                 process.waitFor(1, TimeUnit.SECONDS)
-                reader.join(1_000)
-                return ContainerExecResult(-1, output.toString(), timedOut = true)
+                stdoutReader.join(1_000)
+                stderrReader.join(1_000)
+                return cliResult(-1, stdout.toString(), stderr.toString(), timedOut = true)
             }
-            reader.join(1_000)
-            return ContainerExecResult(process.exitValue(), output.toString())
+            stdoutReader.join(1_000)
+            stderrReader.join(1_000)
+            return cliResult(process.exitValue(), stdout.toString(), stderr.toString())
         } finally {
             untrack(containerKey, process)
         }
+    }
+
+    private fun drain(stream: java.io.InputStream, output: StringBuilder, threadName: String): Thread =
+        Thread({
+            runCatching {
+                stream.use { input ->
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        synchronized(output) {
+                            val remaining = CONTAINER_CLI_OUTPUT_CAP - output.length
+                            if (remaining > 0) {
+                                output.append(String(buffer, 0, minOf(read, remaining), Charsets.UTF_8))
+                            }
+                        }
+                    }
+                }
+            }
+        }, threadName).apply {
+            isDaemon = true
+            start()
+        }
+
+    private fun cliResult(exitCode: Int, stdout: String, stderr: String, timedOut: Boolean = false): ContainerExecResult {
+        if (stderr.isNotBlank()) {
+            containerCliLog.warning("container cli stderr: ${stderr.take(512)}")
+        }
+        return ContainerExecResult(
+            exitCode = exitCode,
+            output = stdout + stderr,
+            timedOut = timedOut,
+            stdout = stdout,
+            stderr = stderr,
+        )
     }
 
     private fun track(containerKey: String, process: Process) {
@@ -185,6 +208,11 @@ class CliContainerRunner(
     }
 
     companion object {
+        private val containerCliLog = java.util.logging.Logger.getLogger("cc.unitmesh.autodev.platform.CliContainerRunner")
+
+        fun lastNonEmptyLine(text: String): String? =
+            text.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
+
         fun detectEngine(): String {
             val configured = System.getenv("AUTODEV4_CONTAINER_ENGINE")?.trim().orEmpty()
             if (configured.isNotEmpty()) return configured
@@ -324,9 +352,11 @@ class ContainerEnvRegistry(
 ) : AutoCloseable {
     private val envs = ConcurrentHashMap<String, ContainerExecutionEnv>()
 
-    fun open(machine: Record, allowShell: Boolean): ContainerExecutionEnv {
-        val workdir = Path.of(machine.data.str("workspace") ?: error("container workspace is required"))
-        val key = cacheKey(machine.id, allowShell)
+    fun open(machine: Record, allowShell: Boolean, workspace: Path? = null): ContainerExecutionEnv {
+        val workdir = (workspace ?: Path.of(machine.data.str("workspace") ?: error("container workspace is required")))
+            .toAbsolutePath()
+            .normalize()
+        val key = cacheKey(machine.id, allowShell, workdir)
         return envs.compute(key) { _, current ->
             current ?: ContainerExecutionEnv(
                 target = "machine",
@@ -339,8 +369,25 @@ class ContainerEnvRegistry(
     }
 
     fun close(machineId: String) {
-        listOf(false, true).forEach { allowShell ->
-            envs.remove(cacheKey(machineId, allowShell))?.close()
+        envs.keys.filter { it.startsWith("$machineId:") }.forEach { key ->
+            envs.remove(key)?.close()
+        }
+    }
+
+    /**
+     * Close cached environments, then remove leftover host containers by deterministic
+     * name even when the in-memory cache is empty after a restart.
+     */
+    fun reclaim(machine: Record, extraWorkspaces: Collection<Path> = emptyList()) {
+        close(machine.id)
+        val defaultWorkspace = machineWorkspace(machine)
+        val names = linkedSetOf("autodev-${machine.id}")
+        extraWorkspaces.forEach { workspace ->
+            names += containerName(machine.id, workspace, defaultWorkspace)
+        }
+        val cli = runner()
+        names.forEach { name ->
+            runCatching { cli.remove(name) }
         }
     }
 
@@ -351,7 +398,21 @@ class ContainerEnvRegistry(
     }
 
     companion object {
-        internal fun cacheKey(machineId: String, allowShell: Boolean) = "$machineId:$allowShell"
+        internal fun cacheKey(machineId: String, allowShell: Boolean, workspace: Path) =
+            "$machineId:$allowShell:${workspace.toAbsolutePath().normalize()}"
+
+        internal fun machineWorkspace(machine: Record): Path? =
+            machine.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { Path.of(it).toAbsolutePath().normalize() }
+
+        fun containerName(machineId: String, workspace: Path, defaultWorkspace: Path?): String {
+            val effective = workspace.toAbsolutePath().normalize()
+            val fallback = defaultWorkspace?.toAbsolutePath()?.normalize()
+            if (fallback == null || fallback == effective) return "autodev-$machineId"
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(effective.toString().toByteArray(Charsets.UTF_8))
+            val hash = digest.joinToString("") { byte -> "%02x".format(byte) }.take(12)
+            return "autodev-$machineId-$hash"
+        }
 
         fun specOf(machine: Record, workdir: Path): ContainerSpec {
             val network = machine.data.str("network") ?: "none"
@@ -361,7 +422,7 @@ class ContainerEnvRegistry(
                 "none"
             }
             return ContainerSpec(
-                name = "autodev-${machine.id}",
+                name = containerName(machine.id, workdir, machineWorkspace(machine)),
                 image = machine.data.str("image") ?: "docker.io/library/debian:bookworm-slim",
                 workdir = workdir,
                 network = resolvedNetwork,

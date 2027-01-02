@@ -20,6 +20,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -506,6 +508,125 @@ class PlatformPartDTest {
         fixture.close()
     }
 
+    @Test fun retentionCleansStoppedEventsWhenIdleSessionsFillTheOldWindow() {
+        val dir = Files.createTempDirectory("part-d-retention-starve")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        store.put("agent", "agt-idle", jsonOf("id" to "agt-idle", "state" to "idle"), "org", "proj")
+        store.put("agent", "agt-running", jsonOf("id" to "agt-running", "state" to "running"), "org", "proj")
+        store.put("agent", "agt-stopped", jsonOf("id" to "agt-stopped", "state" to "stopped"), "org", "proj")
+        repeat(120) { store.appendEvent("proj", "agt-idle", jsonOf("event_kind" to "idle-old"), now = 1) }
+        repeat(120) { store.appendEvent("proj", "agt-running", jsonOf("event_kind" to "running-old"), now = 1) }
+        store.appendEvent("proj", "agt-stopped", jsonOf("event_kind" to "stopped-old"), now = 2)
+        val maintenance = Maintenance(
+            service, runtime, HttpFetch(true),
+            RetentionPolicy(eventTtlMillis = 10, dryRun = false),
+        )
+        maintenance.cleanupRetention(now = 100, dryRun = false)
+        assertEquals(120, store.events("agt-idle", limit = 200).size)
+        assertEquals(120, store.events("agt-running", limit = 200).size)
+        assertEquals(0, store.events("agt-stopped").size)
+        runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
+    @Test fun sourceRepoWorktreeIsMountedForContainerSessions() = testApplication {
+        val dir = Files.createTempDirectory("part-d-container-worktree")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val repoParent = Files.createTempDirectory("part-d-container-repo-root")
+        val repo = repoParent.resolve("repo").also { Files.createDirectories(it) }
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(repoParent),
+        )
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        val containers = FakeContainerRunner()
+        runtime.containerRunner = { containers }
+        application { platformApi(service, runtime) }
+        val boot = bootstrap()
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val setRepo = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/repo") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"source_repo":"$repo"}""")
+        }
+        assertEquals(HttpStatusCode.OK, setRepo.status, setRepo.bodyAsText())
+        val config = createConfig(boot)
+        val launched = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agents") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config":"${config.str("id")}"}""")
+        }
+        val agent = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject
+        val worktree = Path.of(agent.str("workspace")!!)
+        val principal = service.authenticate("Bearer ${boot.token}")
+        val pool = service.createPool(principal, "docker-pool", "docker", dir.resolve("pool").toString())
+        val machine = runtime.createPoolMachine(store.get("agent", agent.str("id")!!)!!, pool.str("id"))
+        val machineWorkspace = Path.of(machine.str("workspace")!!)
+        runBlocking {
+            runtime.runCommand(
+                store.get("agent", agent.str("id")!!)!!,
+                jsonOf("command" to "pwd", "machine_id" to machine.str("id")),
+            )
+        }
+        assertTrue(containers.created.isNotEmpty())
+        val mounted = containers.created.last().workdir.toAbsolutePath().normalize()
+        assertEquals(worktree.toAbsolutePath().normalize(), mounted)
+        assertTrue(mounted != machineWorkspace.toAbsolutePath().normalize())
+        runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+        repoParent.toFile().deleteRecursively()
+    }
+
+    @Test fun deletingContainerPoolMachineRemovesLeftoverAfterRestart() {
+        val dir = Files.createTempDirectory("part-d-container-reclaim")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val first = PlatformRuntime(service, sessions, HttpFetch(true), reply())
+        val firstRunner = FakeContainerRunner()
+        first.containerRunner = { firstRunner }
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val principal = service.authenticate("Bearer ${boot.str("token")}")
+        val config = service.createConfig(
+            principal, boot.str("project_id")!!,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+            "json",
+        )
+        val launched = runBlocking {
+            first.launch(principal, boot.str("project_id")!!, config.str("id"), null, "")
+        }
+        val agent = store.get("agent", launched.str("id")!!)!!
+        val pool = service.createPool(principal, "docker-pool", "docker", dir.resolve("pool").toString())
+        val machine = first.createPoolMachine(agent, pool.str("id"))
+        val machineId = machine.str("id")!!
+        runBlocking {
+            first.runCommand(store.get("agent", agent.id)!!, jsonOf("command" to "pwd", "machine_id" to machineId))
+        }
+        first.close()
+
+        val restartedSessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val restarted = PlatformRuntime(service, restartedSessions, HttpFetch(true), reply())
+        val restartedRunner = FakeContainerRunner()
+        restartedRunner.seedLeftover("autodev-$machineId", "leftover-$machineId", running = true, owner = "autodev-$machineId")
+        restarted.containerRunner = { restartedRunner }
+        restarted.deletePoolMachine(store.get("agent", agent.id)!!, machineId)
+        assertTrue(restartedRunner.removed.contains("autodev-$machineId"))
+        restarted.close()
+        store.close()
+        dir.toFile().deleteRecursively()
+    }
+
     @Test fun containerPoolMachineDeclaresNetworkIsolation() {
         val machine = Record(
             "machine", "mch", "org", null,
@@ -570,4 +691,10 @@ class PlatformPartDTest {
     }
 
     private fun quote(value: String) = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+    private fun git(cwd: Path, vararg args: String) {
+        val process = ProcessBuilder(listOf("git", "-C", cwd.toString()) + args).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        check(process.waitFor(15, TimeUnit.SECONDS) && process.exitValue() == 0) { output }
+    }
 }

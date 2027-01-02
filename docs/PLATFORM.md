@@ -133,13 +133,13 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 事件 SSE 为每个客户端维护独立有界队列。历史重放使用背压，不会因为超过队列容量而误判为慢客户端。慢客户端只影响自己；发送超时后发送 `event: gap` 与 `{"type":"resync","reason":"overflow"}`，然后断开该连接。每个事件带单调 `id`。空闲连接会发送 keepalive；客户端断开后停止轮询。重连时 `Last-Event-ID` 优先于 `after_sequence` 或 `after_offset`，从该偏移之后精确重放。
 
-项目可设置 `source_repo`。默认拒绝任意主机路径；启动平台时用 `--allowed-repo-root` 声明允许的仓库根目录，路径会按真实路径规范化。启动本地 Agent 时，平台为该会话创建独立 git worktree 和分支 `autodev/{agentId}`，本地机器和机器池也在该 worktree 中执行。两个会话可以同时改文件，互不共享工作树。工作区文件接口拒绝改写 `.git`。平台执行 git 时固定记录的 git-dir，并关闭 hooks、fsmonitor 和外部 diff。查看状态：`GET .../agents/{agent}/workspace`。进入脏工作区需要 `POST .../workspace/enter` 且 `acknowledge_dirty=true`。销毁默认拒绝未提交改动、未跟踪文件和未合并提交，也拒绝仍在运行的会话；只有 `force=true` 才继续。平台不会改动或删除自己没有创建的 worktree 或分支。
+项目可设置 `source_repo`。默认拒绝任意主机路径；启动平台时用 `--allowed-repo-root` 声明允许的仓库根目录，路径会按真实路径规范化。启动本地 Agent 时，平台为该会话创建独立 git worktree 和分支 `autodev/{agentId}`，本地机器、本机机器池和容器机器池都在该 worktree 中执行。两个会话可以同时改文件，互不共享工作树。工作区文件接口拒绝改写 `.git`。平台执行 git 时固定记录的 git-dir，并关闭 hooks、fsmonitor 和外部 diff。查看状态：`GET .../agents/{agent}/workspace`。进入脏工作区需要 `POST .../workspace/enter` 且 `acknowledge_dirty=true`。销毁默认拒绝未提交改动、未跟踪文件和未合并提交，也拒绝仍在运行的会话；只有 `force=true` 才继续。平台不会改动或删除自己没有创建的 worktree 或分支。
 
 ## 隔离、版本兼容与多副本治理
 
 ### 容器沙箱
 
-机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
+机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。项目配置了 `source_repo` 时，容器挂载该会话的 worktree 路径，而不是机器池目录。同一机器上的不同工作区使用独立容器。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器 CLI 分别读取 stdout 和 stderr，容器 ID 只取 stdout 的最后一行非空输出；镜像拉取日志留在 stderr。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。删除容器机器池实例时，即使进程刚重启、内存缓存为空，也会按确定性容器名删除遗留容器；容器不存在时忽略。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
 
 ### 版本化 Run
 
@@ -163,7 +163,7 @@ API Key 支持 `org_id`、可选 `project_ids` 允许名单，以及角色 `admi
 
 ### 数据保留
 
-`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。清理按独立间隔执行，默认 60 秒，不会每秒写库。只有显式 `stopped` 的会话才会清理事件和产物；`idle`、运行中或仍可继续接收输入的会话会保留。`--retention-dry-run` 只报告将要删除的项目，不删除数据，也不写入 `retention_audit`。实际清理会写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
+`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。清理按独立间隔执行，默认 60 秒，不会每秒写库。只有显式 `stopped` 的会话才会清理事件和产物；`idle`、运行中或仍可继续接收输入的会话会保留。过期事件在查询层就排除未停止会话，避免大量旧的空闲或运行中事件占满清理窗口后，已停止会话的过期事件永远清不掉。`--retention-dry-run` 只报告将要删除的项目，不删除数据，也不写入 `retention_audit`。实际清理会写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
 
 本阶段仍不覆盖真实多租户 microVM，以及原生 provider session 续接。
 
