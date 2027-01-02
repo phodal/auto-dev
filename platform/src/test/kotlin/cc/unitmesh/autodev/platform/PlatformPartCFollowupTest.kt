@@ -1235,6 +1235,60 @@ class PlatformPartCFollowupTest {
         }
     }
 
+    @Test fun literalPercentSequenceInSecretIsRedacted() {
+        val secretValue = "tok-%25-end"
+        val encoded = "tok-%2525-end"
+        val mixed = "to%6b-%25-end"
+        assertEquals("[redacted]", redactSecret(secretValue, secretValue, "[redacted]"))
+        assertEquals("[redacted]", redactSecret(encoded, secretValue, "[redacted]"))
+        assertEquals("[redacted]", redactSecret(mixed, secretValue, "[redacted]"))
+        assertTrue(containsEncodedSecret(secretValue, secretValue))
+        assertTrue(containsEncodedSecret(encoded, secretValue))
+        assertTrue(containsEncodedSecret(mixed, secretValue))
+        assertFalse(redactSecret("echo $secretValue", secretValue, "[redacted]").contains(secretValue))
+        assertFalse(redactSecret("echo $encoded", secretValue, "[redacted]").contains("%2525"))
+        assertFalse(redactSecret("echo $mixed", secretValue, "[redacted]").contains("%25"))
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/echo") { exchange ->
+            val body = "raw=$secretValue encoded=$encoded mixed=$mixed"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-percent-secret") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", secretValue, allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val fetched = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record,
+                        "http://127.0.0.1:${server.address.port}/echo?key=${placeholder(secret.str("id")!!)}",
+                    )
+                }
+                assertFalse(fetched.second.contains(secretValue), fetched.second)
+                assertFalse(fetched.second.contains(encoded), fetched.second)
+                assertFalse(fetched.second.contains("%25"), fetched.second)
+                assertTrue(fetched.second.contains("[redacted]"), fetched.second)
+                val overflow = fixture.runtime.overflow(
+                    record, "web_fetch.txt", "raw=$secretValue encoded=$encoded mixed=$mixed",
+                )
+                assertFalse(overflow.contains(secretValue), overflow)
+                assertFalse(overflow.contains("%25"), overflow)
+                assertTrue(overflow.contains("[redacted]"), overflow)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun consoleSecretFormPersistsAllowedHosts() = testApplication {
         val dir = Files.createTempDirectory("part-c-secret-form")
         val store = PlatformStore.open(dir.resolve("platform.db"))

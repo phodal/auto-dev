@@ -497,7 +497,8 @@ internal fun containsEncodedSecret(text: String, secret: String): Boolean {
 /**
  * Linear scan over UTF-8 secret bytes. Each byte may appear as a raw character,
  * a case-insensitive `%XX` escape, or, when [plusAsSpace] is set, `+` for space.
- * Literal `+` still matches a plus byte. No regex is built from the secret.
+ * Literal `+` still matches a plus byte. When `%25` can be either a literal `%25`
+ * or an encoded `%`, both paths stay reachable. No regex is built from the secret.
  */
 private fun replaceSecretMatches(
     text: String,
@@ -536,38 +537,38 @@ private fun containsSecretMatch(text: String, secretBytes: ByteArray, plusAsSpac
 }
 
 private fun matchSecretAt(text: String, start: Int, secretBytes: ByteArray, plusAsSpace: Boolean): Int {
-    var textIndex = start
-    var secretIndex = 0
-    while (secretIndex < secretBytes.size) {
-        if (textIndex >= text.length) return -1
+    if (start >= text.length || secretBytes.isEmpty()) return -1
+    val reachable = Array(secretBytes.size + 1) { HashSet<Int>() }
+    reachable[0].add(start)
+    for (secretIndex in secretBytes.indices) {
+        if (reachable[secretIndex].isEmpty()) continue
         val secretByte = secretBytes[secretIndex].toInt() and 0xFF
-        val percent = percentEncodedByte(text, textIndex)
-        if (percent != null && percent.first == secretByte) {
-            textIndex = percent.second
-            secretIndex++
-            continue
-        }
-        if (plusAsSpace && secretByte == 0x20 && text[textIndex] == '+') {
-            textIndex++
-            secretIndex++
-            continue
-        }
-        // A low surrogate is the second half of a supplementary character; never match from it.
-        if (Character.isLowSurrogate(text[textIndex])) return -1
-        val codePoint = Character.codePointAt(text, textIndex)
-        val consumed = Character.charCount(codePoint)
-        if (consumed == 1 && Character.isSurrogate(text[textIndex])) return -1
-        val literal = String(Character.toChars(codePoint)).toByteArray(StandardCharsets.UTF_8)
-        if (secretIndex + literal.size > secretBytes.size) return -1
-        for (offset in literal.indices) {
-            if ((secretBytes[secretIndex + offset].toInt() and 0xFF) != (literal[offset].toInt() and 0xFF)) {
-                return -1
+        for (textIndex in reachable[secretIndex]) {
+            if (textIndex >= text.length) continue
+            val percent = percentEncodedByte(text, textIndex)
+            if (percent != null && percent.first == secretByte) {
+                reachable[secretIndex + 1].add(percent.second)
             }
+            if (plusAsSpace && secretByte == 0x20 && text[textIndex] == '+') {
+                reachable[secretIndex + 1].add(textIndex + 1)
+            }
+            if (Character.isLowSurrogate(text[textIndex])) continue
+            val codePoint = Character.codePointAt(text, textIndex)
+            val consumed = Character.charCount(codePoint)
+            if (consumed == 1 && Character.isSurrogate(text[textIndex])) continue
+            val literal = String(Character.toChars(codePoint)).toByteArray(StandardCharsets.UTF_8)
+            if (secretIndex + literal.size > secretBytes.size) continue
+            var matches = true
+            for (offset in literal.indices) {
+                if ((secretBytes[secretIndex + offset].toInt() and 0xFF) != (literal[offset].toInt() and 0xFF)) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) reachable[secretIndex + literal.size].add(textIndex + consumed)
         }
-        textIndex += consumed
-        secretIndex += literal.size
     }
-    return textIndex
+    return reachable[secretBytes.size].maxOrNull() ?: -1
 }
 
 private fun percentEncodedByte(text: String, index: Int): Pair<Int, Int>? {
