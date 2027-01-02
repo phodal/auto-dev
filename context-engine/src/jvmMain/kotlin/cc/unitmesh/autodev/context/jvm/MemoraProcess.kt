@@ -51,18 +51,27 @@ fun runMemora(
     }
     val out = Thread { process.inputStream.copyTo(stdout) }
     val err = Thread { process.errorStream.copyTo(stderr) }
+    input.isDaemon = true
+    out.isDaemon = true
+    err.isDaemon = true
     input.start()
     out.start()
     err.start()
-    val finished = process.waitFor(30, TimeUnit.MINUTES)
-    if (!finished) {
-        process.destroyForcibly()
-        throw IllegalStateException("Memora 超时")
+    try {
+        val finished = process.waitFor(30, TimeUnit.MINUTES)
+        if (!finished) {
+            process.destroyForcibly()
+            throw IllegalStateException("Memora 超时")
+        }
+        input.join(1_000)
+        out.join(5_000)
+        err.join(5_000)
+        return process.exitValue()
+    } finally {
+        try { process.outputStream.close() } catch (_: Exception) {}
+        try { process.inputStream.close() } catch (_: Exception) {}
+        try { process.errorStream.close() } catch (_: Exception) {}
     }
-    input.join(1_000)
-    out.join(5_000)
-    err.join(5_000)
-    return process.exitValue()
 }
 
 private val MEMORA_COMMANDS = setOf(

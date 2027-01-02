@@ -59,7 +59,9 @@ class ContextCommandsTest {
             emptyMap(), ByteArrayInputStream(ByteArray(0)),
             PrintStream(after, true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
         )
-        assertTrue(after.toString(Charsets.UTF_8).contains(id))
+        val recalled = Json.parseToJsonElement(after.toString(Charsets.UTF_8)).jsonObject
+        assertTrue(recalled.getValue("selected").jsonArray.any { it.jsonPrimitive.content == id })
+        assertTrue(recalled.getValue("text").jsonPrimitive.content.contains("retry_payment"))
 
         val packed = ByteArrayOutputStream()
         assertEquals(

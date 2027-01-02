@@ -24,7 +24,7 @@ class JvmContextEngineTest {
         git(root, "commit", "-qam", "Change payment retry", "-m", "avoid duplicate payment during timeout")
 
         val memoryFile = root.resolve("memory.json")
-        val engine = openJvmContextEngine(root, memoryFile, workspaceName = "pay")
+        val engine = openJvmContextEngine(root, memoryFile, workspaceName = "pay", allowMemora = false)
         val stored = engine.memoryStore().store("When changing retry_payment, run the payment tests.", MemoryKind.PROCEDURAL)
         engine.memoryStore().review(stored.id, true)
 
@@ -41,7 +41,7 @@ class JvmContextEngineTest {
         assertTrue(packed.evidence.any { it.source == "commit" }, packed.evidence.toString())
         assertTrue(packed.usedBytes <= 8192)
 
-        val reopened = openJvmContextEngine(root, memoryFile, workspaceName = "pay")
+        val reopened = openJvmContextEngine(root, memoryFile, workspaceName = "pay", allowMemora = false)
         assertEquals(1, reopened.memoryStore().list().count { it.id == stored.id })
     }
 
@@ -53,7 +53,7 @@ class JvmContextEngineTest {
         git(root, "add", ".")
         git(root, "commit", "-qm", "Add payment")
         val memoryFile = root.resolve("memory.json")
-        val engine = openJvmContextEngine(root, memoryFile, workspaceName = "pay")
+        val engine = openJvmContextEngine(root, memoryFile, workspaceName = "pay", allowMemora = false)
         engine.memoryStore().store("UNIQUE_PENDING_MEMORY_TOKEN retry_payment", MemoryKind.PROCEDURAL)
         val packed = engine.assemble(TaskContextRequest("UNIQUE_PENDING_MEMORY_TOKEN", budgetBytes = 8192))
         assertTrue(packed.evidence.none { it.path == "memory.json" }, packed.evidence.toString())

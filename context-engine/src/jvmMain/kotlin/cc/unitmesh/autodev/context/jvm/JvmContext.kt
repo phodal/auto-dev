@@ -45,6 +45,11 @@ class JvmWorkspaceSnapshot(
                 else FileVisitResult.CONTINUE
             }
 
+            override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult {
+                if (file == real) throw exc
+                return FileVisitResult.CONTINUE
+            }
+
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile || attrs.size() > 1_000_000) return FileVisitResult.CONTINUE
                 val absolute = runCatching { file.toRealPath() }.getOrElse { file.toAbsolutePath().normalize() }
@@ -71,7 +76,7 @@ class JvmGitHistory(private val root: Path) : GitHistory {
 
     override fun commits(limit: Int): List<CommitRecord> {
         val format = "COMMIT%x1f%H%x1f%P%x1f%cI%x1f%s%x1f%b"
-        val raw = git(real, "log", "-n", limit.toString(), "--pretty=format:$format", "--numstat") ?: return emptyList()
+        val raw = git(real, "-c", "core.quotepath=false", "log", "-n", limit.toString(), "--pretty=format:$format", "--numstat") ?: return emptyList()
         return parseLog(raw)
     }
 }
@@ -125,13 +130,21 @@ class JvmFileMemoryStore(private val file: Path) : MemoryStore {
 
     private fun <T> locked(block: () -> T): T {
         file.parent?.let { Files.createDirectories(it) }
-        java.nio.channels.FileChannel.open(
-            lockFile,
-            java.nio.file.StandardOpenOption.CREATE,
-            java.nio.file.StandardOpenOption.WRITE,
-        ).use { channel ->
-            channel.lock().use { return block() }
+        val key = lockFile.toAbsolutePath().normalize().toString()
+        val monitor = LOCKS.computeIfAbsent(key) { Any() }
+        synchronized(monitor) {
+            java.nio.channels.FileChannel.open(
+                lockFile,
+                java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.WRITE,
+            ).use { channel ->
+                channel.lock().use { return block() }
+            }
         }
+    }
+
+    companion object {
+        private val LOCKS = java.util.concurrent.ConcurrentHashMap<String, Any>()
     }
 }
 
@@ -139,8 +152,9 @@ fun openJvmContextEngine(
     root: Path,
     memoryFile: Path? = null,
     workspaceName: String = root.toAbsolutePath().normalize().toString(),
+    allowMemora: Boolean = true,
 ): ContextSession {
-    configuredMemoraBinary()?.let { binary ->
+    if (allowMemora) configuredMemoraBinary()?.let { binary ->
         return openMemoraContextEngine(binary, root, memoryFile, workspaceName)
     }
     val memory = memoryFile?.let { JvmFileMemoryStore(it) } ?: InMemoryMemoryStore()
@@ -226,14 +240,22 @@ private val STAT = Regex("""(\d+|-)\t(\d+|-)\t(.+)""")
 private fun git(root: Path, vararg args: String): String? {
     return try {
         val process = ProcessBuilder(listOf("git", "-C", root.toString()) + args)
-            .redirectErrorStream(true)
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
-        val output = process.inputStream.bufferedReader().readText()
+        val output = StringBuilder()
+        val reader = Thread {
+            process.inputStream.bufferedReader().use { stream ->
+                stream.forEachLine { line -> output.append(line).append('\n') }
+            }
+        }
+        reader.start()
         if (!process.waitFor(15, TimeUnit.SECONDS)) {
             process.destroyForcibly()
+            reader.join(1_000)
             return null
         }
-        if (process.exitValue() != 0) null else output
+        reader.join(1_000)
+        if (process.exitValue() != 0) null else output.toString()
     } catch (_: Exception) {
         null
     }

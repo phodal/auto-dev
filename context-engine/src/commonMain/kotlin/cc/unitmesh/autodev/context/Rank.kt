@@ -27,6 +27,7 @@ internal fun rankSymbols(index: CodeIndex, query: String, extra: List<String> = 
     }
     val n = docs.size.coerceAtLeast(1)
     val queryIds = identifiers(query)
+    val lowerFiles = index.files.associate { it.path to it.text.lowercase() }
     return docs.mapIndexed { i, symbol ->
         var score = 0.0
         val tf = tfs[i]
@@ -42,7 +43,7 @@ internal fun rankSymbols(index: CodeIndex, query: String, extra: List<String> = 
             score += 8.0
             reason = "symbol"
         }
-        val haystack = (index.byPath[symbol.path]?.text.orEmpty() + " " + symbol.signature).lowercase()
+        val haystack = (lowerFiles[symbol.path].orEmpty() + " " + symbol.signature).lowercase()
         if (queryTerms.any { term -> term.length >= 2 && haystack.contains(term) } && score == 0.0) {
             score += 0.5
         }

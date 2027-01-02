@@ -85,13 +85,25 @@ internal class ContextArguments(args: List<String>) {
             }
         }
         workspace = Path.of(values["--workspace"] ?: ".")
-        val state = Path.of(values["--state-dir"] ?: Path.of(System.getProperty("user.home"), ".autodev3", "context").toString())
+        val state = if (values["--state-dir"] != null) {
+            Path.of(values.getValue("--state-dir"))
+        } else {
+            val key = workspace.toAbsolutePath().normalize().toString()
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(key.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+            Path.of(System.getProperty("user.home"), ".autodev3", "context", digest)
+        }
         memoryFile = state.resolve("memory.json")
         intent = values["--intent"] ?: "auto"
         budgetBytes = values["--budget"]?.toIntOrNull()
         budgetTokens = values["--budget-tokens"]?.toIntOrNull()
         require(values["--budget"] == null || budgetBytes != null) { label("invalidOption") }
         require(values["--budget-tokens"] == null || budgetTokens != null) { label("invalidOption") }
+        if (head == "memory" && rest.firstOrNull() == "recall" && budgetTokens != null) {
+            throw IllegalArgumentException(label("invalidOption"))
+        }
         kind = when (values["--kind"] ?: "procedural") {
             "procedural" -> MemoryKind.PROCEDURAL
             "decision" -> MemoryKind.DECISION

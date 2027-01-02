@@ -11,7 +11,7 @@ class ContextEngineTest {
         SourceFile("pay.rs", "pub fn retry_payment() -> u8 { 2 }"),
         SourceFile("charge.rs", "pub fn charge() -> u8 { retry_payment() }"),
         SourceFile("tests/pay.rs", "fn test_retry_payment() { assert_eq!(retry_payment(), 2); }"),
-        SourceFile("README.md", "# Payment guide\nAlways call retry_payment."),
+        SourceFile("README.md", "# Payment guide\nAlways call retry_payment.\n" + "padding\n".repeat(50) + "quorum_recovery lives here\n"),
         SourceFile("limit.go", "if len(token) > 32<<10 { return errTooLarge }"),
     )
 
@@ -36,6 +36,12 @@ class ContextEngineTest {
         assertTrue("tests/pay.rs" in paths, paths.toString())
         assertTrue(hits.any { it.path == "charge.rs" }, paths.toString())
         assertEquals("pay.rs", hits.first().path)
+    }
+
+    @Test
+    fun documentHitsIncludeMatchesPastTheFirstWindow() {
+        val hits = engine().search("quorum_recovery", 8).hits
+        assertTrue(hits.any { it.path == "README.md" && it.excerpt.contains("quorum_recovery") }, hits.toString())
     }
 
     @Test

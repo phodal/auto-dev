@@ -9,15 +9,17 @@
 ```sh
 ./gradlew :cli:installDist
 export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
+repo="$PWD"
 "$AUTODEV3_BIN" task-context "retry_payment" --workspace "$repo" --budget 8192
 "$AUTODEV3_BIN" task-context "为什么修改 retry_payment" --workspace "$repo" --intent auto --budget-tokens 4096
 "$AUTODEV3_BIN" memory store "修改 retry_payment 时先跑支付测试。" --kind procedural --workspace "$repo"
 "$AUTODEV3_BIN" memory inbox --workspace "$repo"
-"$AUTODEV3_BIN" memory review 1 approve --workspace "$repo"
+id=$("$AUTODEV3_BIN" memory inbox --workspace "$repo" | awk -F '\t' 'NR==1 { print $1 }')
+"$AUTODEV3_BIN" memory review "$id" approve --workspace "$repo"
 "$AUTODEV3_BIN" memory recall "retry_payment" --workspace "$repo"
 ```
 
-`--workspace` 默认当前目录。记忆默认写到 `~/.autodev3/context/memory.json`，可用 `--state-dir` 改到其他目录。`task-context` 和 `memory recall` 输出 JSON。
+`--workspace` 默认当前目录。记忆默认按工作区路径分目录，写到 `~/.autodev3/context/<workspace>/memory.json`，可用 `--state-dir` 改到其他目录。`task-context` 和 `memory recall` 输出 JSON。`memory recall` 不接受 `--budget-tokens`。
 
 ## 与 Memora 基准对齐
 

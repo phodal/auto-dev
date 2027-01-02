@@ -34,7 +34,7 @@ private val TEXT_EXT = setOf(
 )
 
 private val SYMBOL = Regex(
-    """(?:^|\s)(?:(?:public|private|protected|internal|pub|export|async|suspend|override|open|static|final)\s+)*(?:(?:fun|function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)|(?:class|interface|object|struct|enum|trait|record)\s+([A-Za-z_][A-Za-z0-9_]*))""",
+    """(?:^|\s)(?:(?:public|private|protected|internal|pub|export|async|suspend|override|open|static|final)\s+){0,8}(?:(?:fun|function|def|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)|(?:class|interface|object|struct|enum|trait|record)\s+([A-Za-z_][A-Za-z0-9_]*))""",
 )
 
 internal fun visiblePath(path: String): Boolean {
@@ -49,7 +49,12 @@ internal fun classify(path: String): FileKind {
     val lower = path.replace('\\', '/').lowercase()
     val name = lower.substringAfterLast('/')
     if (lower.endsWith(".md") || lower.endsWith(".txt") || lower.endsWith(".rst")) return FileKind.DOCUMENT
-    if ("/test" in "/$lower" || name.contains("test") || name.contains("spec")) return FileKind.TEST
+    val parts = lower.split('/')
+    if (parts.any { it == "test" || it == "tests" || it == "spec" || it == "specs" }) return FileKind.TEST
+    if (name.startsWith("test") || name.endsWith("test.kt") || name.endsWith("test.java") ||
+        name.endsWith("_test.rs") || name.endsWith("_test.py") || name.endsWith("_test.go") ||
+        name.endsWith(".test.js") || name.endsWith(".test.ts") || name.endsWith(".spec.js") || name.endsWith(".spec.ts")
+    ) return FileKind.TEST
     return FileKind.CODE
 }
 
@@ -63,17 +68,7 @@ internal fun buildIndex(workspace: ContextWorkspace): CodeIndex {
         if (source.text.any { it == '\u0000' }) continue
         val lines = source.text.split('\n')
         val extracted = extractSymbols(path, lines)
-        val found = extracted.ifEmpty {
-            listOf(
-                SymbolSpan(
-                    path.substringAfterLast('/'),
-                    path,
-                    1,
-                    minOf(lines.size.coerceAtLeast(1), 40),
-                    lines.firstOrNull().orEmpty().trim(),
-                ),
-            )
-        }
+        val found = extracted.ifEmpty { fallbackSpans(path, lines) }
         val indexed = IndexedFile(
             path = path,
             text = source.text,
@@ -91,6 +86,7 @@ internal fun buildIndex(workspace: ContextWorkspace): CodeIndex {
 internal fun extractSymbols(path: String, lines: List<String>): List<SymbolSpan> {
     val starts = mutableListOf<Pair<Int, String>>()
     lines.forEachIndexed { index, line ->
+        if (line.length > 2_000) return@forEachIndexed
         val match = SYMBOL.find(line) ?: return@forEachIndexed
         val name = match.groupValues[1].ifEmpty { match.groupValues[2] }
         if (name.isNotEmpty()) starts += (index + 1) to name
@@ -100,6 +96,19 @@ internal fun extractSymbols(path: String, lines: List<String>): List<SymbolSpan>
         val end = minOf(lines.size, maxOf(start, next - 1), start + 80)
         SymbolSpan(name, path, start, end, lines[start - 1].trim())
     }
+}
+
+internal fun fallbackSpans(path: String, lines: List<String>): List<SymbolSpan> {
+    val total = lines.size.coerceAtLeast(1)
+    val spans = mutableListOf<SymbolSpan>()
+    var start = 1
+    val name = path.substringAfterLast('/')
+    while (start <= total) {
+        val end = minOf(total, start + 39)
+        spans += SymbolSpan(name, path, start, end, lines.getOrNull(start - 1).orEmpty().trim())
+        start = end + 1
+    }
+    return spans
 }
 
 internal fun termFrequency(text: String): Map<String, Int> = recount(text)

@@ -75,7 +75,10 @@ class ContextEngine(
             recallMemories(
                 memory,
                 MemoryRecallRequest(request.query, budget = limits.bytes, files = request.files, symbols = request.symbols),
-            ).selected.mapNotNull { id -> memory.list().firstOrNull { it.id == id && it.state == MemoryState.ACTIVE } }
+            ).selected.let { ids ->
+                val active = memory.list().filter { it.state == MemoryState.ACTIVE }.associateBy { it.id }
+                ids.mapNotNull { active[it] }
+            }
                 .map { record ->
                     TaskEvidence(
                         source = "approved_memory",
@@ -105,21 +108,21 @@ class ContextEngine(
 
         val ordered = when (intent.mode()) {
             "why" -> commits.take(2) + codeEvidence + memories + commits.drop(2)
-            "should" -> memories.take(2) + codeEvidence + commits
+            "should" -> memories.take(2) + codeEvidence + commits + memories.drop(2)
             else -> codeEvidence + memories + if (intent.history) commits else emptyList()
         }
 
-        return pack(intent.mode(), limits, ordered, codeEvidence.sumOf { (it.end ?: 0) - (it.start ?: 0) + 1 })
+        return pack(intent.mode(), limits, ordered, codeEvidence.sumOf { (it.end ?: 0) - (it.start ?: 0) + 1 }, workspace.head())
     }
 
-    private fun pack(intent: String, limits: BudgetLimits, candidates: List<TaskEvidence>, candidateLines: Int): TaskContext {
+    private fun pack(intent: String, limits: BudgetLimits, candidates: List<TaskEvidence>, candidateLines: Int, head: String?): TaskContext {
         val selected = mutableListOf<TaskEvidence>()
         var omitted = 0
         var omittedLines = 0
         fun snapshot(evidence: List<TaskEvidence>, omittedCount: Int, omittedLineCount: Int, usedBytes: Int, usedTokens: Int?) =
             TaskContext(
                 workspace = workspaceName,
-                head = workspace.head(),
+                head = head,
                 intent = intent,
                 limitBytes = limits.bytes,
                 usedBytes = usedBytes,
@@ -165,7 +168,13 @@ class ContextEngine(
                 if (item.start != null && item.end != null) omittedLines += item.end - item.start + 1
             }
         }
-        return measure(selected, omitted, omittedLines)?.first ?: best
+        measure(selected, omitted, omittedLines)?.first?.let { return it }
+        val kept = selected.toMutableList()
+        while (kept.isNotEmpty()) {
+            kept.removeAt(kept.lastIndex)
+            measure(kept, candidates.size - kept.size, omittedLines)?.first?.let { return it }
+        }
+        return empty.first
     }
 
     private fun rankedHits(
