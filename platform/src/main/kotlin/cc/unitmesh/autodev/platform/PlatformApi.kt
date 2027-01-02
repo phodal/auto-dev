@@ -43,7 +43,11 @@ fun Application.platformApi(
         try {
             proceed()
         } catch (failure: PlatformException) {
-            call.respond(HttpStatusCode.fromValue(failure.status), jsonOf("error" to (failure.message ?: "error")))
+            val body = jsonOf("error" to (failure.message ?: "error"))
+            call.respond(
+                HttpStatusCode.fromValue(failure.status),
+                if (failure.details == null) body else JsonObject(body + failure.details),
+            )
         } catch (failure: IllegalArgumentException) {
             call.respond(HttpStatusCode.BadRequest, jsonOf("error" to (failure.message ?: "bad request")))
         }
@@ -70,14 +74,15 @@ fun Application.platformApi(
         get("/api/v1/me") { call.respond(service.me(service.authenticate(call.request.header(HttpHeaders.Authorization)))) }
         post("/api/v1/me/api-keys") {
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization))
-            call.respond(service.issuePersonalKey(principal, call.receive<JsonObject>().str("name") ?: "personal"))
+            val body = call.receive<JsonObject>()
+            call.respond(service.issuePersonalKey(principal, body.str("name") ?: "personal", body.str("role"), parseProjectIds(body)))
         }
         get("/api/v1/provider-catalog") {
             call.respond(ProviderCatalog.json())
         }
         post("/api/v1/orgs/{org}/otel-exporters") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            service.requireAdmin(principal)
+            service.requireOrgAdmin(principal)
             val body = call.receive<JsonObject>()
             val id = newId("otl")
             val data = jsonOf("id" to id, "endpoint" to body.str("endpoint"), "variant" to (body.str("variant") ?: "otel"))
@@ -102,7 +107,10 @@ fun Application.platformApi(
         }
         get("/api/v1/orgs/{org}/projects") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(JsonArray(service.store.list("project", principal.orgId).map { it.data }))
+            service.requireRead(principal)
+            call.respond(JsonArray(service.store.list("project", principal.orgId).map { it.data }.filter { project ->
+                principal.allowsProject(project.str("id").orEmpty())
+            }))
         }
         post("/api/v1/orgs/{org}/invitations") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -119,7 +127,8 @@ fun Application.platformApi(
         }
         post("/api/v1/orgs/{org}/api-keys") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(service.issueOrgKey(principal, call.receive<JsonObject>().str("name") ?: "service"))
+            val body = call.receive<JsonObject>()
+            call.respond(service.issueOrgKey(principal, body.str("name") ?: "service", body.str("role"), parseProjectIds(body)))
         }
         get("/api/v1/orgs/{org}/secrets") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -165,7 +174,7 @@ fun Application.platformApi(
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(JsonArray(service.store.list("machine", principal.orgId).map { machine ->
                 JsonObject(machine.data.filterKeys { it != "token_hash" } + mapOf(
-                    "connection_state" to JsonPrimitive(if (service.machines.isOnline(machine.id) || machine.data.str("source_kind") == "local") "online" else "offline"),
+                    "connection_state" to JsonPrimitive(if (machineListedOnline(service, machine)) "online" else "offline"),
                     "capabilities" to capabilitiesOf(machine).toJson(),
                     "heartbeat_role" to JsonPrimitive("health_evidence"),
                 ))
@@ -174,7 +183,7 @@ fun Application.platformApi(
         post("/api/v1/orgs/{org}/machine-pools") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(service.createPool(principal, body.str("name")!!, body.str("provider") ?: "local", body.str("workspace_root")))
+            call.respond(service.createPool(principal, body.str("name")!!, body.str("provider") ?: "local", body.str("workspace_root"), body.str("image"), body.str("network")))
         }
         post("/api/v1/orgs/{org}/projects/{project}/grants") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -204,7 +213,7 @@ fun Application.platformApi(
         }
         post("/api/v1/orgs/{org}/projects/{project}/agent-profiles/{profile}/config") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(service.advanceProfile(principal, call.parameters["profile"]!!, call.receive<JsonObject>().str("config_id")!!))
+            call.respond(service.advanceProfile(principal, call.parameters["profile"]!!, call.receive<JsonObject>().str("config_id")!!, call.parameters["project"]!!))
         }
         get("/api/v1/orgs/{org}/members") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -212,7 +221,10 @@ fun Application.platformApi(
         }
         get("/api/v1/orgs/{org}/usage") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(JsonArray(service.store.list("usage", principal.orgId).map { it.data }))
+            call.respond(JsonArray(service.store.list("usage", principal.orgId).map { it.data }.filter { usage ->
+                val projectId = usage.str("project_id")
+                projectId == null || principal.allowsProject(projectId)
+            }))
         }
         get("/api/v1/orgs/{org}/skills/{id}/revisions") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -375,6 +387,7 @@ fun Application.platformApi(
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/attachments") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.requireOperate(principal)
             val agent = runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
             val body = call.receive<JsonObject>()
             val bytes = java.util.Base64.getDecoder().decode(body.str("content_base64")!!)
@@ -558,10 +571,18 @@ fun Application.platformApi(
     }
 }
 
+private fun parseProjectIds(body: JsonObject): List<String> =
+    body.arr("project_ids").mapNotNull { (it as? JsonPrimitive)?.content }.filter { it.isNotBlank() }
+
 private fun org(service: PlatformService, header: String?, orgId: String): Principal {
     val principal = service.authenticate(header)
     if (principal.orgId != orgId) throw PlatformException(404, "Organization not found")
     return principal
+}
+
+private fun machineListedOnline(service: PlatformService, machine: Record): Boolean {
+    val kind = machine.data.str("source_kind")
+    return kind == "local" || kind == "container" || service.machines.isOnline(machine.id)
 }
 
 private fun consoleHtml() = """

@@ -5,14 +5,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlin.coroutines.coroutineContext
 
 class Maintenance(
     private val service: PlatformService,
     private val runtime: PlatformRuntime,
     private val http: HttpFetch,
+    private val retention: RetentionPolicy = RetentionPolicy(),
+    private val cleanupIntervalMillis: Long = retention.cleanupIntervalMillis,
 ) {
+    @Volatile private var lastCleanupAt: Long = 0
     suspend fun run(intervalMillis: Long = 1_000) {
         while (coroutineContext.isActive) {
             try {
@@ -107,6 +112,10 @@ class Maintenance(
             }
             pending.forEach { delivery -> deliver(webhook, delivery) }
         }
+        if (now - lastCleanupAt >= cleanupIntervalMillis) {
+            cleanupRetention(now)
+            lastCleanupAt = now
+        }
         service.store.list("webhook").forEach { webhook ->
             val types = webhookEventTypes(webhook)
             service.store.list("agent", projectId = webhook.projectId).forEach { agent ->
@@ -186,5 +195,88 @@ class Maintenance(
             "id" to delivery.id, "webhook_id" to webhook.id, "payload" to body,
             "state" to if (attempts >= 8 && state != "delivered") "gave_up" else state, "attempts" to attempts,
         ), delivery.orgId, delivery.projectId)
+    }
+
+    fun cleanupRetention(now: Long = System.currentTimeMillis(), dryRun: Boolean = retention.dryRun): JsonObject {
+        if (!retention.enabled) {
+            return jsonOf("enabled" to false, "dry_run" to dryRun, "deleted" to 0, "failed" to 0)
+        }
+        val auditId = newId("rtn")
+        var deleted = 0
+        var failed = 0
+        val items = mutableListOf<JsonObject>()
+        fun record(kind: String, id: String, action: String, error: String? = null) {
+            items += jsonOf("kind" to kind, "id" to id, "action" to action, "error" to error)
+        }
+        if (retention.eventTtlMillis > 0) {
+            service.store.eventsOlderThan(now - retention.eventTtlMillis).forEach { event ->
+                if (!sessionFinished(event.agentId, event.projectId)) return@forEach
+                try {
+                    if (!dryRun) service.store.deleteEvent(event.seq)
+                    deleted++
+                    record("event", event.seq.toString(), if (dryRun) "would_delete" else "deleted")
+                } catch (failure: Exception) {
+                    failed++
+                    record("event", event.seq.toString(), "failed", failure.message)
+                }
+            }
+        }
+        if (retention.logTtlMillis > 0) {
+            val cutoff = now - retention.logTtlMillis
+            service.store.list("webhook_delivery").filter {
+                it.data.str("state") in setOf("delivered", "gave_up") && it.updatedAt < cutoff
+            }.forEach { delivery ->
+                try {
+                    if (!dryRun) service.store.delete("webhook_delivery", delivery.id)
+                    deleted++
+                    record("webhook_delivery", delivery.id, if (dryRun) "would_delete" else "deleted")
+                } catch (failure: Exception) {
+                    failed++
+                    record("webhook_delivery", delivery.id, "failed", failure.message)
+                }
+            }
+            runtime.invocations.finishedBefore(cutoff).forEach { invocation ->
+                try {
+                    if (!dryRun) runtime.invocations.deleteFinished(invocation.invocationId)
+                    deleted++
+                    record("invocation", invocation.invocationId, if (dryRun) "would_delete" else "deleted")
+                } catch (failure: Exception) {
+                    failed++
+                    record("invocation", invocation.invocationId, "failed", failure.message)
+                }
+            }
+        }
+        if (retention.artifactTtlMillis > 0) {
+            val cutoff = now - retention.artifactTtlMillis
+            service.store.list("artifact").filter { artifact ->
+                artifact.updatedAt < cutoff && sessionFinished(artifact.data.str("agent_id"), artifact.projectId)
+            }.forEach { artifact ->
+                try {
+                    if (!dryRun) service.store.delete("artifact", artifact.id)
+                    deleted++
+                    record("artifact", artifact.id, if (dryRun) "would_delete" else "deleted")
+                } catch (failure: Exception) {
+                    failed++
+                    record("artifact", artifact.id, "failed", failure.message)
+                }
+            }
+        }
+        val audit = jsonOf(
+            "id" to auditId,
+            "dry_run" to dryRun,
+            "deleted" to deleted,
+            "failed" to failed,
+            "checked_at" to now,
+            "items" to buildJsonArray { items.forEach { add(it) } },
+        )
+        if (!dryRun) service.store.put("retention_audit", auditId, audit)
+        return audit
+    }
+
+    private fun sessionFinished(agentId: String?, @Suppress("UNUSED_PARAMETER") projectId: String?): Boolean {
+        if (agentId == null) return true
+        val agent = service.store.get("agent", agentId) ?: return true
+        // Idle, running, waiting, and empty-input sessions can still accept work.
+        return agent.data.str("state") == "stopped"
     }
 }

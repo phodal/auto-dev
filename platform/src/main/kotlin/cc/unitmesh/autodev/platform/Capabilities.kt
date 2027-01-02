@@ -72,5 +72,12 @@ private fun requiredLiveRecovery(source: JsonObject): String {
     return mode
 }
 
-internal fun capabilitiesOf(machine: Record): EnvironmentCapabilities =
-    if (machine.data.str("source_kind") == "byo") EnvironmentCapabilities.remote else EnvironmentCapabilities.local
+internal fun capabilitiesOf(machine: Record): EnvironmentCapabilities = when (machine.data.str("source_kind")) {
+    "byo" -> EnvironmentCapabilities.remote
+    "container" -> EnvironmentCapabilities(
+        liveRecovery = "none",
+        credentialEgress = machine.data.bool("credential_egress") == true,
+        networkIsolation = machine.data.str("network") != "egress",
+    )
+    else -> EnvironmentCapabilities.local
+}
