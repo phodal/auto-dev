@@ -322,6 +322,15 @@ class SqliteDurableStore private constructor(
         getLong("due_at").takeUnless { wasNull() }, getBoolean("finished"),
     )
 
+    override suspend fun latestInboxPosition(): Long = exclusive {
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT COALESCE(MAX(position), 0) FROM session_inbox").use { rows ->
+                check(rows.next())
+                rows.getLong(1)
+            }
+        }
+    }
+
     override suspend fun dueSessions(limit: Int, afterPosition: Long): List<InboxEntry> = exclusive {
         require(limit > 0 && afterPosition >= 0)
         val now = nowMillis()

@@ -45,15 +45,19 @@ class InboxContractTest {
         a.bind(lease, binding, buildJsonObject { put("type", "session"); put("id", id) })
         val input = buildJsonObject { put("text", "hello") }
         val changed = buildJsonObject { put("text", "changed") }
+        val initial = b.latestInboxPosition()
         val entries = List(12) { i -> async(Dispatchers.Default) {
             (if (i % 2 == 0) a else b).enqueue(binding, "first", input)
         } }.awaitAll()
         val first = entries.distinct().single()
+        assertTrue(first.position > initial)
+        assertTrue(b.latestInboxPosition() >= first.position)
         assertEquals(1L, a.cursor(id)?.seq)
         assertFailsWith<InboxConflict> { a.enqueue(binding, "first", changed) }
         assertFailsWith<IllegalArgumentException> { b.enqueue(binding.copy(target = "other"), "second", changed) }
         val second = b.enqueue(binding, "second", changed)
         assertTrue(second.position > first.position)
+        assertTrue(a.latestInboxPosition() >= second.position)
         assertEquals(first, a.dueHead(lease))
         assertTrue(b.dueSessions(100).none { it.sessionId == id })
         assertTrue(lease.renew())

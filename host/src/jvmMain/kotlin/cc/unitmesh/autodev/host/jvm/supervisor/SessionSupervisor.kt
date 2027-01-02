@@ -122,22 +122,26 @@ class SessionSupervisor(
         require(parallelism > 0 && pollMillis > 0)
         val slots = Semaphore(parallelism)
         var cursor = 0L
+        var lastPosition = 0L
         while (isActive) {
             val available = slots.availablePermits
-            // Only an empty page from a successful scan proves we have reached the end.
+            // A busy poll is not the end of a page. Preserve progress past broken sessions.
             if (available == 0) {
                 delay(pollMillis)
                 continue
             }
             val entries = try {
-                store.dueSessions(available, cursor)
+                store.dueSessions(available, cursor).also { page ->
+                    // Freeze the end of each non-empty pass. Even a steady stream of newer rows
+                    // must leave room for a previously queued head or an expired approval.
+                    if (cursor == 0L && page.isNotEmpty()) lastPosition = store.latestInboxPosition()
+                }
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 onFailure(null, failure)
                 delay(pollMillis)
                 continue
             }
-            if (entries.isEmpty()) cursor = 0
             for (entry in entries) {
                 slots.acquire()
                 cursor = entry.position
@@ -152,6 +156,7 @@ class SessionSupervisor(
                     }
                 }
             }
+            if (entries.size < available || cursor >= lastPosition) cursor = 0L
             delay(pollMillis)
         }
     }

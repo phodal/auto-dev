@@ -61,6 +61,7 @@ CONTRACTS = {
             "serviceShutdownReleasesTheLeaseAndRetainsTheOriginalSubmission",
             "sqliteShutdownDuringReadAndItsReplayKeepsTheChildClaimable",
             "fullSchedulerKeepsItsPositionWhenTheOldestSessionCannotBeOpened",
+            "newArrivalsCannotStarveAnOlderSessionWhoseHeadJustAdvanced",
             "supervisedEffectsInOneBatchWaitForThePreviousReceipt",
             "redeliveryCannotAcknowledgeAnAnswerFromADifferentBranch",
             "unknownWriteBlocksSubsequentCommandsAndLegacyResume",

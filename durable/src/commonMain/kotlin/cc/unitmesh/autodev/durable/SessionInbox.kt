@@ -28,6 +28,8 @@ data class InboxUpdate(val position: Long, val dueAtMillis: Long?, val finished:
 interface SessionInboxStore : DurableStore {
     suspend fun enqueue(binding: DurableBinding, requestId: String, input: JsonObject): InboxEntry
     suspend fun inboxEntry(sessionId: String, requestId: String): InboxEntry?
+    /** Last committed position, or zero for an empty inbox. New admissions cannot extend a scan forever. */
+    suspend fun latestInboxPosition(): Long
     /** Candidates are advisory. Re-read [dueHead] under a new lease before dispatch. */
     suspend fun dueSessions(limit: Int, afterPosition: Long = 0): List<InboxEntry>
     suspend fun dueHead(lease: SessionLease): InboxEntry?

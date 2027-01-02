@@ -80,6 +80,11 @@ class MemoryDurableStore(
         sessions[sessionId]?.inbox?.get(requestId)
     }
 
+    override suspend fun latestInboxPosition() = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        position
+    }
+
     override suspend fun dueSessions(limit: Int, afterPosition: Long) = mutex.withLock {
         check(!closed) { "Durable store is closed" }
         require(limit > 0 && afterPosition >= 0)

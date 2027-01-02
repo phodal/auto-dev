@@ -213,6 +213,44 @@ class SessionSupervisorTest {
         }
     }
 
+    @Test fun newArrivalsCannotStarveAnOlderSessionWhoseHeadJustAdvanced() = runBlocking {
+        MemoryDurableStore().use { db ->
+            val next = CompletableDeferred<Unit>()
+            val pages = AtomicInteger()
+            val store = object : SessionInboxStore by db {
+                override suspend fun dueSessions(limit: Int, afterPosition: Long): List<InboxEntry> {
+                    val page = pages.incrementAndGet()
+                    if (page > 1) {
+                        // Make the second request eligible behind the cursor, and always offer a newer head.
+                        while (db.inboxEntry("session", "a1")?.finished != true) delay(5)
+                        db.enqueue(spec.copy(sessionId = "new-$page").binding.durable(), "new",
+                            buildJsonObject { put("text", "new") })
+                    }
+                    return db.dueSessions(limit, afterPosition)
+                }
+            }
+            val service = SessionSupervisor(store, HostFactory {
+                HostCapabilities(model, ModelStream { request, _ ->
+                    if (request.messages.last().text == "second") next.complete(Unit)
+                    reply
+                }, emptyList(), allow)
+            })
+            service.provision(spec)
+            service.provision(spec.copy(sessionId = "other"))
+            for (i in 2..12) service.provision(spec.copy(sessionId = "new-$i"))
+            service.submit("session", "alice", "a1", "first")
+            service.submit("session", "alice", "a2", "second")
+            service.submit("other", "alice", "b1", "other")
+            val job = launch { service.run(2, 10) { _, error -> throw error } }
+            try {
+                withTimeout(5_000) {
+                    while (!next.isCompleted && pages.get() < 8) delay(5)
+                    assertTrue(next.isCompleted, "New arrivals kept the scan from returning to the old head")
+                }
+            } finally { job.cancelAndJoin() }
+        }
+    }
+
     @Test fun fullSchedulerKeepsItsPositionWhenTheOldestSessionCannotBeOpened() = runBlocking {
         MemoryDurableStore().use { db ->
             val failures = AtomicInteger()
