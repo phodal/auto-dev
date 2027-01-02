@@ -35,8 +35,9 @@ fun main(args: Array<String>) = runBlocking {
     }
     val store = PlatformStore.open(options.dataDir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(options.dataDir.resolve("sessions.db"))
+    val replicaId = options.replicaId ?: loadReplicaId(options.dataDir)
     val service = PlatformService(
-        store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir,
+        store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(store, replicaId), options.dataDir,
         options.allowPrivate, options.allowLocalShell, options.allowedRepoRoots,
     )
     val stream = if (options.faux) ModelStream { _, _ ->
@@ -44,7 +45,7 @@ fun main(args: Array<String>) = runBlocking {
     } else null
     val runtime = PlatformRuntime(service, sessions, HttpFetch(options.allowPrivate), stream)
     val http = HttpFetch(options.allowPrivate)
-    val maintenance = Maintenance(service, runtime, http)
+    val maintenance = Maintenance(service, runtime, http, options.retention)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     scope.launch {
         while (true) {
@@ -80,6 +81,8 @@ internal data class PlatformOptions(
     val faux: Boolean,
     val allowLocalShell: Boolean,
     val allowedRepoRoots: List<Path>,
+    val replicaId: String?,
+    val retention: RetentionPolicy,
 )
 
 internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
@@ -90,6 +93,12 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
     var faux = false
     var allowLocalShell = false
     val allowedRepoRoots = mutableListOf<Path>()
+    var replicaId: String? = System.getenv("AUTODEV4_REPLICA_ID")
+    var eventTtl = 30L * 24 * 60 * 60 * 1000
+    var logTtl = eventTtl
+    var artifactTtl = eventTtl
+    var retentionDryRun = false
+    var retentionEnabled = true
     var index = 0
     while (index < args.size) {
         when (val flag = args[index++]) {
@@ -99,9 +108,26 @@ internal fun parsePlatformOptions(args: List<String>): PlatformOptions {
             "--allow-private-network" -> allowPrivate = true
             "--allow-local-shell" -> allowLocalShell = true
             "--allowed-repo-root" -> allowedRepoRoots.add(Path.of(args[index++]))
+            "--replica-id" -> replicaId = args[index++]
+            "--retention-event-ttl-ms" -> eventTtl = args[index++].toLong()
+            "--retention-log-ttl-ms" -> logTtl = args[index++].toLong()
+            "--retention-artifact-ttl-ms" -> artifactTtl = args[index++].toLong()
+            "--retention-dry-run" -> retentionDryRun = true
+            "--disable-retention" -> retentionEnabled = false
             "--faux" -> faux = true
             else -> error("Unknown option $flag")
         }
     }
-    return PlatformOptions(dataDir, host, port, allowPrivate, faux, allowLocalShell, allowedRepoRoots)
+    return PlatformOptions(
+        dataDir, host, port, allowPrivate, faux, allowLocalShell, allowedRepoRoots, replicaId,
+        RetentionPolicy(eventTtl, logTtl, artifactTtl, retentionDryRun, retentionEnabled),
+    )
+}
+
+internal fun loadReplicaId(dataDir: Path): String {
+    val file = dataDir.resolve("replica.id")
+    if (Files.exists(file)) return Files.readString(file).trim().ifBlank { newId("rpl") }
+    val id = newId("rpl")
+    Files.writeString(file, id)
+    return id
 }

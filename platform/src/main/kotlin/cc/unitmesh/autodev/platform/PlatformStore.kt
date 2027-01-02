@@ -47,6 +47,54 @@ class PlatformStore private constructor(private val connection: Connection) : Au
         return get(kind, id)
     }
 
+    /**
+     * Compare-and-swap write. Succeeds only when the stored JSON still equals [expectedData].
+     * A missing row is inserted only when [expectedData] is null.
+     */
+    @Synchronized
+    fun casPut(
+        kind: String,
+        id: String,
+        expectedData: String?,
+        data: JsonObject,
+        orgId: String? = null,
+        projectId: String? = null,
+        now: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (expectedData == null) {
+            return connection.prepareStatement(
+                """
+                INSERT INTO records(kind, id, org_id, project_id, data, updated_at)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(kind, id) DO NOTHING
+                """.trimIndent()
+            ).use { statement ->
+                statement.setString(1, kind)
+                statement.setString(2, id)
+                statement.setString(3, orgId)
+                statement.setString(4, projectId)
+                statement.setString(5, data.toString())
+                statement.setLong(6, now)
+                statement.executeUpdate() == 1
+            }
+        }
+        return connection.prepareStatement(
+            """
+            UPDATE records SET org_id=?, project_id=?, data=?, updated_at=?
+            WHERE kind=? AND id=? AND data=?
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, orgId)
+            statement.setString(2, projectId)
+            statement.setString(3, data.toString())
+            statement.setLong(4, now)
+            statement.setString(5, kind)
+            statement.setString(6, id)
+            statement.setString(7, expectedData)
+            statement.executeUpdate() == 1
+        }
+    }
+
     @Synchronized
     fun get(kind: String, id: String): Record? =
         connection.prepareStatement("SELECT kind, id, org_id, project_id, data, updated_at FROM records WHERE kind=? AND id=?").use { statement ->
@@ -189,6 +237,36 @@ class PlatformStore private constructor(private val connection: Connection) : Au
         }
     }
 
+    data class StoredEvent(
+        val seq: Long,
+        val projectId: String,
+        val agentId: String,
+        val createdAt: Long,
+    )
+
+    @Synchronized
+    fun eventsOlderThan(cutoff: Long, limit: Int = 200): List<StoredEvent> =
+        connection.prepareStatement(
+            "SELECT seq, project_id, agent_id, created_at FROM events WHERE created_at<? ORDER BY seq LIMIT ?"
+        ).use { statement ->
+            statement.setLong(1, cutoff)
+            statement.setInt(2, limit)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        add(StoredEvent(rows.getLong(1), rows.getString(2), rows.getString(3), rows.getLong(4)))
+                    }
+                }
+            }
+        }
+
+    @Synchronized
+    fun deleteEvent(seq: Long): Boolean =
+        connection.prepareStatement("DELETE FROM events WHERE seq=?").use { statement ->
+            statement.setLong(1, seq)
+            statement.executeUpdate() == 1
+        }
+
     override fun close() = connection.close()
 
     companion object {
@@ -239,6 +317,7 @@ class PlatformStore private constructor(private val connection: Connection) : Au
                     """.trimIndent()
                 )
                 statement.execute("CREATE INDEX IF NOT EXISTS events_agent ON events(agent_id, seq)")
+                statement.execute("CREATE INDEX IF NOT EXISTS events_created ON events(created_at)")
             }
             return PlatformStore(connection)
         }

@@ -95,6 +95,33 @@ class SqliteInvocationStore private constructor(private val connection: Connecti
         }
     }
 
+    fun finishedBefore(cutoffMillis: Long, limit: Int = 200): List<WorkerInvocation> = synchronized(this) {
+        connection.prepareStatement(
+            """
+            SELECT * FROM invocations
+            WHERE state<>? AND COALESCE(ended_at, started_at)<?
+            ORDER BY started_at, invocation_id LIMIT ?
+            """.trimIndent()
+        ).use { statement ->
+            statement.setString(1, InvocationState.RUNNING.name)
+            statement.setLong(2, cutoffMillis)
+            statement.setInt(3, limit)
+            statement.executeQuery().use { rows ->
+                buildList { while (rows.next()) add(rows.invocation()) }
+            }
+        }
+    }
+
+    fun deleteFinished(invocationId: String): Boolean = synchronized(this) {
+        connection.prepareStatement(
+            "DELETE FROM invocations WHERE invocation_id=? AND state<>?"
+        ).use { statement ->
+            statement.setString(1, invocationId)
+            statement.setString(2, InvocationState.RUNNING.name)
+            statement.executeUpdate() == 1
+        }
+    }
+
     override fun close() = connection.close()
 
     private fun list(sql: String, key: String): List<WorkerInvocation> =

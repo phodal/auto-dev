@@ -89,6 +89,10 @@ class PlatformRuntime(
     }
     private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
     private val spawnLocks = ConcurrentHashMap<String, Mutex>()
+    internal var containerRunner: ContainerRunner = CliContainerRunner()
+    private val containers = ContainerEnvRegistry(containerRunner)
+    /** Test seam: override the runtime schema advertised during resume checks. */
+    internal var runtimeSchemaVersion: Int = RUNTIME_SCHEMA_VERSION
     /** Test seam: observe the child record after the first persist and before task enqueue. */
     internal var onChildRecordVisible: ((Record) -> Unit)? = null
 
@@ -108,6 +112,7 @@ class PlatformRuntime(
         spawnedAt: Long? = null,
         timeoutAt: Long? = null,
     ): JsonObject {
+        service.requireOperate(principal)
         service.project(principal, projectId)
         val config = resolveConfig(projectId, configId, profileId)
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
@@ -129,6 +134,7 @@ class PlatformRuntime(
             spawnedAt?.let { put("spawned_at", it) }
             timeoutAt?.let { put("timeout_at", it) }
             actor?.let { put("actor", it) }
+            snapshotOf(config.id, compiled, runtimeSchemaVersion).toJson().forEach { (key, value) -> put(key, value) }
         }
         val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
         service.store.put("agent", agentId, if (currentMachine == null) data else JsonObject(data + ("current_machine_id" to JsonPrimitive(currentMachine))), principal.orgId, projectId)
@@ -162,10 +168,12 @@ class PlatformRuntime(
         deliverAt: Long? = null,
         requiredCapabilities: JsonObject? = null,
     ): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         rejectStopped(agent)
         val modeName = normalizeBusyMode(mode)
         requireCapabilities(agent, requiredCapabilities)
+        requireRunCompatible(agent)
         enforceBudget(agent.orgId!!, projectId)
         if (requestId.isBlank() || requestId.length > 128 || !isValidSessionId(requestId)) {
             throw PlatformException(400, "request_id is invalid")
@@ -208,6 +216,7 @@ class PlatformRuntime(
             if (deliverAt != null) put("deliver_at", deliverAt)
             requiredCapabilities?.let { put("required_capabilities", it) }
             actor?.let { put("actor", it) }
+            currentSnapshot(agent).toJson().forEach { (key, value) -> put(key, value) }
         }, agent.orgId, projectId)
         event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to modeName, "actor" to actor, "state" to state))
         if (!scheduled && modeName == "cancel") {
@@ -227,6 +236,7 @@ class PlatformRuntime(
         requestId: String,
         cascade: Boolean = true,
     ): JsonObject {
+        service.requireOperate(principal)
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -256,6 +266,7 @@ class PlatformRuntime(
     }
 
     suspend fun promoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -265,6 +276,7 @@ class PlatformRuntime(
     }
 
     suspend fun demoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        service.requireOperate(principal)
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -275,6 +287,7 @@ class PlatformRuntime(
     }
 
     suspend fun drainOnce(): Int {
+        refuseIncompatibleRuns()
         var handled = supervisor.drainOnce()
         publishCompletedAnswers()
         handled += deliverReadyInputs()
@@ -396,6 +409,7 @@ class PlatformRuntime(
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
+        requireRunCompatible(agent, input)
         val payload = input.data.str("text").orEmpty()
         if (!isValidSessionId(requestId)) throw PlatformException(400, "request_id is invalid")
         val view = meterAdmissionLocks.computeIfAbsent(agent.id) { Mutex() }.withLock {
@@ -449,15 +463,17 @@ class PlatformRuntime(
     }
 
     suspend fun changeConfig(principal: Principal, projectId: String, agentId: String, configId: String): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         service.ownedProject(projectId, "config", configId)
         val config = service.store.get("config", configId) ?: throw PlatformException(404, "Config not found")
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
         enforceGrants(principal, projectId, compiled)
+        val snapshot = snapshotOf(configId, compiled, runtimeSchemaVersion)
         val data = JsonObject(agent.data + mapOf(
             "config_id" to JsonPrimitive(configId),
             "instruction" to JsonPrimitive(compiled.instruction),
-        ))
+        ) + snapshot.toJson())
         service.store.put("agent", agentId, data, agent.orgId, projectId)
         event(projectId, agentId, "config_change", jsonOf("config_id" to configId, "instruction" to compiled.instruction, "model" to compiled.model))
         return data
@@ -467,6 +483,7 @@ class PlatformRuntime(
         val agent = service.store.get("agent", spec.sessionId) ?: error("Unknown agent ${spec.sessionId}")
         val config = service.store.get("config", agent.data.str("config_id")!!) ?: error("Missing agent config")
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
+        requireRunCompatible(agent)
         val env = RecordingExecutionEnv(environment(spec, agent, compiled), invocations, spec.sessionId, agent.id)
         val registrations = mutableListOf<Registration>()
         if (toolEnabled(compiled, "read", default = true)) registrations += Registration(createReadTool(env.files), Effect.READ, "1")
@@ -538,6 +555,7 @@ class PlatformRuntime(
     }
 
     fun resolveInteraction(principal: Principal, projectId: String, interactionId: String, approved: Boolean?, answer: String?): JsonObject {
+        service.requireOperate(principal)
         service.project(principal, projectId)
         val interaction = service.store.get("interaction", interactionId) ?: throw PlatformException(404, "Interaction not found")
         if (interaction.projectId != projectId) throw PlatformException(404, "Interaction not found")
@@ -608,6 +626,7 @@ class PlatformRuntime(
         outcome: String,
         note: String,
     ): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         if (outcome !in setOf("completed", "failed")) throw PlatformException(400, "Reconcile outcome must be completed or failed")
         val view = try {
@@ -640,6 +659,7 @@ class PlatformRuntime(
         name: String,
         bytes: ByteArray,
     ): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -662,6 +682,7 @@ class PlatformRuntime(
         requestId: String,
         evidence: JsonObject,
     ): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -804,7 +825,14 @@ class PlatformRuntime(
         val machineId = newId("mch")
         val workspace = Path.of(pool.data.str("workspace_root")!!).resolve(machineId)
         Files.createDirectories(workspace)
-        val data = jsonOf("id" to machineId, "name" to machineId, "source_kind" to "local", "pool_id" to pool.id, "workspace" to workspace.toString(), "lifecycle_state" to "active")
+        val provider = pool.data.str("provider") ?: "local"
+        val container = provider in setOf("docker", "podman", "container")
+        val data = jsonOf(
+            "id" to machineId, "name" to machineId, "source_kind" to if (container) "container" else "local",
+            "pool_id" to pool.id, "workspace" to workspace.toString(), "lifecycle_state" to "active",
+            "image" to pool.data.str("image"), "network" to (pool.data.str("network") ?: if (container) "none" else null),
+            "engine" to if (provider == "podman") "podman" else if (container) "docker" else null,
+        )
         service.store.put("machine", machineId, data, agent.orgId)
         bind(agent, machineId)
         return data
@@ -815,7 +843,8 @@ class PlatformRuntime(
         if (machine.orgId != agent.orgId) throw PlatformException(404, "Machine not found")
         val bound = listMachines(agent).any { it.str("machine_id") == machineId }
         if (!bound) throw PlatformException(404, "Machine is not bound")
-        require(machine.data.str("source_kind") == "local") { "Only pool machines can be deleted" }
+        require(machine.data.str("source_kind") in setOf("local", "container")) { "Only pool machines can be deleted" }
+        containers.close(machineId)
         service.store.delete("machine", machineId)
         service.store.list("binding", projectId = agent.projectId).filter { it.data.str("machine_id") == machineId }
             .forEach { service.store.delete("binding", it.id) }
@@ -1058,6 +1087,7 @@ class PlatformRuntime(
     }
 
     fun completeCustomTool(principal: Principal, projectId: String, toolCallId: String, result: String): JsonObject {
+        service.requireOperate(principal)
         service.project(principal, projectId)
         val call = service.store.get("tool_call", toolCallId) ?: throw PlatformException(404, "Tool call not found")
         if (call.projectId != projectId) throw PlatformException(404, "Tool call not found")
@@ -1183,6 +1213,7 @@ class PlatformRuntime(
     }
 
     fun enterWorkspace(principal: Principal, projectId: String, agentId: String, acknowledgeDirty: Boolean): JsonObject {
+        service.requireOperate(principal)
         agent(principal, projectId, agentId)
         val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo")
         return try {
@@ -1194,6 +1225,7 @@ class PlatformRuntime(
     }
 
     suspend fun destroyWorkspace(principal: Principal, projectId: String, agentId: String, force: Boolean): JsonObject {
+        service.requireOperate(principal)
         val agent = agent(principal, projectId, agentId)
         if (busy(agent) || processes.list(agentId).any { it.str("state") == "running" }) {
             throw PlatformException(409, "Agent is still running; refuse to destroy the workspace")
@@ -1398,15 +1430,17 @@ class PlatformRuntime(
         if (machine.data.str("lifecycle_state") == "disabled") {
             throw IllegalStateException("Machine ${machine.id} is disabled")
         }
-        return if (machine.data.str("source_kind") == "byo") {
-            if (!service.machines.isOnline(machine.id)) {
-                throw IllegalStateException(
-                    "Machine ${machine.id} is offline; live state cannot be recovered on another machine",
-                )
+        return when (machine.data.str("source_kind")) {
+            "byo" -> {
+                if (!service.machines.isOnline(machine.id)) {
+                    throw IllegalStateException(
+                        "Machine ${machine.id} is offline; live state cannot be recovered on another machine",
+                    )
+                }
+                DaemonMachineEnv(target, machine.id, service.machines, allowShell, agent?.id, agent?.id)
             }
-            DaemonMachineEnv(target, machine.id, service.machines, allowShell, agent?.id, agent?.id)
-        } else {
-            LocalMachineEnv(target, localWorkspace(machine, agent), allowShell && service.allowLocalShell)
+            "container" -> containers.open(machine, allowShell && service.allowLocalShell)
+            else -> LocalMachineEnv(target, localWorkspace(machine, agent), allowShell && service.allowLocalShell)
         }
     }
 
@@ -1850,7 +1884,50 @@ class PlatformRuntime(
 
     private data class CostEstimate(val amount: Double, val source: String)
 
+    internal fun currentSnapshot(agent: Record): RunSnapshot {
+        val compiled = compiledOf(agent) ?: return snapshotOf(agent.data.str("config_id").orEmpty(), CompiledAgentConfig(
+            instruction = "unknown", provider = "local", model = "unknown", tools = emptyMap(),
+            mcp = JsonObject(emptyMap()), machines = emptyList(), skills = emptyList(),
+            memoryStores = emptyList(), subagents = JsonObject(emptyMap()), customTools = emptyMap(),
+            source = JsonObject(emptyMap()),
+        ), runtimeSchemaVersion)
+        return snapshotOf(agent.data.str("config_id").orEmpty(), compiled, runtimeSchemaVersion)
+    }
+
+    internal fun requireRunCompatible(agent: Record, input: Record? = null) {
+        val current = currentSnapshot(agent)
+        val expected = input?.let { RunSnapshot.from(it.data) } ?: RunSnapshot.from(agent.data)
+        if (expected == null) {
+            // Legacy sessions created before snapshots are backfilled once, then checked on later resumes.
+            service.store.update("agent", agent.id) { record -> JsonObject(record.data + current.toJson()) }
+            return
+        }
+        requireCompatible(expected, current)
+    }
+
+    private suspend fun refuseIncompatibleRuns() {
+        service.store.listWhere("input", states = setOf("delivered")).forEach { input ->
+            if (input.data.str("run_status") in terminalRunStatuses) return@forEach
+            val agent = service.store.get("agent", input.data.str("agent_id") ?: return@forEach) ?: return@forEach
+            val principal = agent.data.str("principal") ?: return@forEach
+            val status = supervisor.status(agent.id, principal, input.id)?.status
+            if (status in terminalRunStatuses) return@forEach
+            try {
+                requireRunCompatible(agent, input)
+            } catch (failure: PlatformException) {
+                if (failure.status != 409) throw failure
+                mergeInput(input.id, mapOf(
+                    "compatibility_error" to JsonPrimitive(failure.message ?: "incompatible runtime"),
+                    "run_status" to JsonPrimitive("FAILED"),
+                    "state" to JsonPrimitive("failed"),
+                ) + (failure.details ?: JsonObject(emptyMap())))
+                runCatching { supervisor.cancel(agent.id, agent.data.str("principal") ?: return@forEach, input.id) }
+            }
+        }
+    }
+
     override fun close() {
+        containers.close()
         sessions.close()
         invocations.close()
     }
