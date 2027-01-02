@@ -54,6 +54,8 @@ internal class Arguments(args: List<String>, input: InputStream) {
         if ("--allow-shell" in flags) add(Effect.PROCESS)
     }
     val codeMode get() = "--code-mode" in flags
+    val harnessDir: Path? get() = values["--harness-dir"]?.let { Path.of(it) }
+    val harnessSnapshot: Path? get() = values["--harness-snapshot"]?.let { Path.of(it) }
 
     init {
         var index = if (acp) 1 else 0
@@ -66,7 +68,8 @@ internal class Arguments(args: List<String>, input: InputStream) {
                     break
                 }
                 "--session", "--workspace", "--state-dir", "--env-file", "--plugins", "--command",
-                "--context-window", "--reserve-tokens", "--keep-recent-tokens", "--store" -> {
+                "--context-window", "--reserve-tokens", "--keep-recent-tokens", "--store",
+                "--harness-dir", "--harness-snapshot" -> {
                     val value = args.getOrNull(index++)
                     require(!value.isNullOrBlank() && !value.startsWith("--") && key !in values) { label("invalidOption") }
                     values[key] = value
@@ -84,7 +87,8 @@ internal class Arguments(args: List<String>, input: InputStream) {
             require(!acp && plugins != null) { if (plugins == null) label("missingPlugins") else label("invalidOption") }
             require(!projectContext && "--env-file" !in values && "--session" !in values && "--state-dir" !in values &&
                 "--store" !in values &&
-                "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values) {
+                "--context-window" !in values && "--reserve-tokens" !in values && "--keep-recent-tokens" !in values &&
+                "--harness-dir" !in values && "--harness-snapshot" !in values) {
                 label("offlineSession")
             }
             require(!(listCommands && command != null)) { label("commandUsage") }
@@ -92,6 +96,7 @@ internal class Arguments(args: List<String>, input: InputStream) {
             prompt = ""
         } else if (acp) {
             require(rest.isEmpty() && !json && "--session" !in values) { label("invalidOption") }
+            require("--harness-dir" !in values && "--harness-snapshot" !in values) { label("invalidOption") }
             prompt = ""
         } else {
             prompt = if (rest == listOf("-")) input.bufferedReader(Charsets.UTF_8).readText() else rest.joinToString(" ")
@@ -154,6 +159,13 @@ internal suspend fun runCli(
             }
             return runContextCommand(args, out)
         }
+        if (args.firstOrNull() == "harness") {
+            if (args.drop(1) == listOf("--help") || args == listOf("harness", "export", "--help")) {
+                out.println(label("harnessHelp"))
+                return 0
+            }
+            return runHarnessCommand(args, out)
+        }
         if (args.firstOrNull() in remoteCommands) return runRemote(args, env, input, out, err)
         if (args.firstOrNull() == "checks" || args.firstOrNull() == "evidence") {
             if (args.drop(1) == listOf("--help")) {
@@ -179,6 +191,7 @@ internal suspend fun runCli(
         shutdown.hold(agent.cliShutdownTarget()).use {
             err.println(label("session") + " " + agent.sessionId)
             for (issue in agent.diagnostics) err.println(label("resource") + " " + terminal(issue.path + " " + issue.message))
+            cli.harnessSnapshot?.let { writeHarnessSnapshot(it, agent.harnessSnapshot(), cli.root, cli.harnessDir) }
             agent.runtime.subscribe { event, _ -> renderer.event(event) }
             val run = agent.prompt(cli.prompt)
             val answer = run.messages.lastOrNull { it.role == "assistant" }

@@ -108,7 +108,7 @@ internal suspend fun Arguments.openAgent(
         authorizer = authorizer, createIfMissing = create,
         retryPolicy = RetryPolicy(), pluginGrants = plugins?.grants.orEmpty(), storage = storage,
         modelTargets = bound?.targets.orEmpty(), thinkingLevel = bound?.thinkingLevel ?: "off",
-        automaticCompaction = resolved.settings(), codeMode = codeMode,
+        automaticCompaction = resolved.settings(), codeMode = codeMode, harnessDir = harnessDir,
     )
     return try {
         plugins?.let { local.runtime.reloadSources(it.sources) }
