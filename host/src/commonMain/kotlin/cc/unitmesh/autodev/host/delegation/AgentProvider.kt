@@ -8,7 +8,7 @@ data class Origin(val principal: String, val workspace: String, val source: Stri
     init { require(listOf(principal, workspace, source).none { it.isBlank() }) }
 }
 
-enum class Action { SUBMIT, OBSERVE, RESULT, CANCEL }
+enum class Action { SUBMIT, OBSERVE, RESULT, CANCEL, OPEN, SEND }
 
 /** Rotate revision on any change of account, native project, machine, model or policy. */
 @Serializable
@@ -23,7 +23,8 @@ fun interface AgentAccess {
 }
 
 @Serializable
-data class ExecutionRef(val id: String) {
+data class ExecutionRef(val id: String, val conversation: ConversationRef? = null) {
+    internal val sessionId get() = conversation?.id ?: id
     init { require(id.matches(Regex("ext-[a-f0-9]{64}"))) }
 }
 
@@ -58,10 +59,13 @@ data class Answer(val native: NativeRun, val text: String) {
 }
 
 /** A provider instance owns one configured target. Discovery exposes only authorized instances. */
-interface AgentProvider {
+interface AgentEndpoint {
     val binding: BindingRef
-    suspend fun submit(key: ExecutionRef, prompt: String): Observation
     suspend fun observe(native: NativeRun): Observation
+}
+
+interface AgentProvider : AgentEndpoint {
+    suspend fun submit(key: ExecutionRef, prompt: String): Observation
 }
 
 interface ResultReader {
@@ -81,7 +85,7 @@ interface SubmissionLookup {
 class AccessDenied : IllegalStateException("External agent unavailable or not authorized")
 class InvalidReceipt : IllegalStateException("External execution receipt mismatch")
 
-class AgentProviderRegistry(providers: List<AgentProvider>, private val access: AgentAccess) {
+class AgentProviderRegistry(providers: List<AgentEndpoint>, private val access: AgentAccess) {
     private val instances = providers.associateBy { it.binding }
     init { require(instances.size == providers.size) }
 
@@ -94,15 +98,18 @@ class AgentProviderRegistry(providers: List<AgentProvider>, private val access: 
                 when (it) {
                     Action.RESULT -> provider is ResultReader
                     Action.CANCEL -> provider is ExactCancellation
-                    else -> true
+                    Action.SUBMIT -> provider is AgentProvider
+                    Action.OPEN -> provider is ConversationProvider
+                    Action.SEND -> provider is ConversationProvider && Action.OPEN in grant.actions
+                    Action.OBSERVE -> true
                 }
             }
             if (Action.OBSERVE !in allowed) null else Grant(grant.binding, allowed)
         }
     }
 
-    internal suspend fun resolve(origin: Origin, binding: BindingRef, action: Action): AgentProvider {
-        if (discover(origin).none { it.binding == binding && action in it.actions }) throw AccessDenied()
+    internal suspend fun resolve(origin: Origin, binding: BindingRef, vararg actions: Action): AgentEndpoint {
+        if (discover(origin).none { it.binding == binding && it.actions.containsAll(actions.toList()) }) throw AccessDenied()
         return instances.getValue(binding)
     }
 }

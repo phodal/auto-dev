@@ -12,8 +12,57 @@ class T3AgentProvider(
     private val client: T3Client,
     private val providerInstance: String,
     private val model: String,
-) : AgentProvider, ResultReader, ExactCancellation, SubmissionLookup {
+) : AgentProvider, ConversationProvider, ResultReader, ExactCancellation, SubmissionLookup {
     init { require(providerInstance.isNotBlank() && model.isNotBlank()) }
+
+    override suspend fun threads(page: PageRequest): ThreadPage {
+        val result = client.call("t3_thread_list", buildJsonObject {
+            put("projectId", binding.target)
+            put("limit", page.limit)
+            page.cursor?.let { put("cursor", it.toInt().also { n -> require(n >= 0) }) }
+        })
+        verify(result.text("projectId") == binding.target)
+        return ThreadPage(result.array("threads").map { it.summary() }, result.cursor("nextCursor"))
+    }
+
+    private fun JsonObject.summary(): ExternalThread {
+        verify(text("projectId") == binding.target)
+        return ExternalThread(id("threadId"), text("title").orEmpty())
+    }
+
+    override suspend fun history(thread: String, page: PageRequest): HistoryPage {
+        val reply = read(thread, messages = true, page = page)
+        val messages = reply.array("items").mapNotNull { item ->
+            if (!item.local(thread)) return@mapNotNull null
+            val role = when (item.text("type")) {
+                "assistant_message" -> Speaker.ASSISTANT
+                "user_message" -> Speaker.USER
+                else -> return@mapNotNull null
+            }
+            ExternalMessage(role, item.text("text") ?: return@mapNotNull null, item["textTruncated"] == JsonPrimitive(true))
+        }
+        return HistoryPage(reply.getValue("thread").jsonObject.summary(), messages, reply.cursor("earlierPosition"))
+    }
+
+    private fun JsonObject.cursor(field: String) = (get(field) as? JsonPrimitive)?.intOrNull?.toString()
+
+    private fun JsonObject.local(thread: String) = text("sourceThreadId") == thread && text("visibility") == "local" &&
+        (get("subagentId") == null || get("subagentId") == JsonNull)
+
+    override suspend fun send(thread: String, key: ExecutionRef, prompt: String, beforeSend: suspend () -> Unit): Observation {
+        val detail = read(thread).getValue("thread").jsonObject
+        if (detail["readOnly"] == JsonPrimitive(true) || detail["archived"] != JsonPrimitive(false) ||
+            detail.text("providerInstanceId") != providerInstance || detail.text("model") != model) throw AccessDenied()
+        beforeSend()
+        val receipt = client.call("t3_thread_send", buildJsonObject {
+            put("threadId", thread)
+            put("mode", "queue")
+            put("message", prompt)
+            put("clientRequestId", key.id)
+        })
+        verify(receipt.text("threadId") == thread && receipt.text("delivery") in setOf("started", "queued"))
+        return Observation(NativeRun(binding.target, receipt.id("runId"), thread), receipt.state())
+    }
 
     override suspend fun submit(key: ExecutionRef, prompt: String): Observation {
         val receipt = client.call("t3_thread_launch", buildJsonObject {
@@ -68,9 +117,7 @@ class T3AgentProvider(
     override suspend fun result(native: NativeRun): Answer? {
         val thread = threadId(native)
         val message = read(thread, messages = true).array("items").lastOrNull {
-            it.text("sourceThreadId") == thread && it.text("runId") == native.run &&
-                it.text("visibility") == "local" && it.text("type") == "assistant_message" &&
-                (it["subagentId"] == null || it["subagentId"] == JsonNull)
+            it.local(thread) && it.text("runId") == native.run && it.text("type") == "assistant_message"
         } ?: return null
         if (message.text("status") != "completed" ||
             (message.containsKey("textTruncated") && message["textTruncated"] != JsonPrimitive(false))) return null
@@ -82,11 +129,12 @@ class T3AgentProvider(
         return native.thread ?: throw InvalidReceipt()
     }
 
-    private suspend fun read(thread: String, messages: Boolean = false): JsonObject {
+    private suspend fun read(thread: String, messages: Boolean = false, page: PageRequest? = null): JsonObject {
         val page = client.call("t3_thread_read", buildJsonObject {
             put("threadId", thread)
             put("view", "messages")
-            put("limit", if (messages) 100 else 1)
+            put("limit", page?.limit ?: if (messages) 100 else 1)
+            page?.cursor?.let { put("beforePosition", it.toInt().also { n -> require(n >= 0) }) }
             put("maxCharsPerItem", if (messages) 20000 else 1)
         })
         val row = page["thread"] as? JsonObject ?: throw InvalidReceipt()
@@ -107,7 +155,7 @@ class T3AgentProvider(
 
 internal fun JsonObject.text(name: String) = (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
 internal fun JsonObject.id(name: String) = text(name)?.takeIf { it.isNotBlank() } ?: throw InvalidReceipt()
-private fun JsonObject.array(name: String) = (get(name) as? JsonArray)?.map {
+internal fun JsonObject.array(name: String) = (get(name) as? JsonArray)?.map {
     it as? JsonObject ?: throw InvalidReceipt()
 } ?: throw InvalidReceipt()
 internal fun verify(condition: Boolean) { if (!condition) throw InvalidReceipt() }

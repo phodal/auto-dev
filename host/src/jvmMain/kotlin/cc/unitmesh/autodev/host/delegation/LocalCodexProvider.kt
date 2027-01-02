@@ -43,15 +43,7 @@ class LocalCodexProvider(
             "--sandbox", "read-only", "--no-subagents", "--model", model,
             "-c", "memories.generate_memories=false", "-c", "memories.use_memories=false", "-",
         ).directory(workspace.toFile()).redirectOutput(events.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD)
-        // Do not forward the caller's personal thread, database, credentials or tool bindings.
-        builder.environment().apply {
-            clear()
-            put("PATH", "${executable.parent}:/usr/bin:/bin:/usr/sbin:/sbin")
-            put("HOME", home.toString())
-            put("CODEX_HOME", home.toString())
-            put("CODEX_SQLITE_HOME", home.toString())
-            put("LANG", "en_US.UTF-8")
-        }
+        builder.isolateCodex(executable, home)
         val process = builder.start()
         active[key.id] = process
         process.onExit().thenAcceptAsync {
@@ -128,5 +120,17 @@ class LocalCodexProvider(
             }
         }
         observe(native)
+    }
+}
+
+internal fun ProcessBuilder.isolateCodex(executable: Path, home: Path) {
+    // Do not forward the caller's personal thread, database, credentials or tool bindings.
+    environment().apply {
+        clear()
+        put("PATH", "${executable.parent}:/usr/bin:/bin:/usr/sbin:/sbin")
+        put("HOME", home.toString())
+        put("CODEX_HOME", home.toString())
+        put("CODEX_SQLITE_HOME", home.toString())
+        put("LANG", "en_US.UTF-8")
     }
 }
