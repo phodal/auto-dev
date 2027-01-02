@@ -202,9 +202,14 @@ class PlatformService(
         return data
     }
 
-    fun authenticateMachine(token: String): Record {
+    fun authenticateMachine(token: String, touch: Boolean = true): Record {
         val machine = store.find("machine") { it.data.str("token_hash") == sha256Hex(token) }
             ?: throw PlatformException(401, "Invalid machine token")
+        if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine is disabled")
+        if (!touch) {
+            machines.heartbeat(machine.id)
+            return machine
+        }
         val updated = store.update("machine", machine.id) { current ->
             if (current.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine is disabled")
             JsonObject(current.data + ("connection_state" to JsonPrimitive("online")))

@@ -42,17 +42,23 @@ class Maintenance(
         service.store.list("schedule").filter { it.data.str("state") == "scheduled" && (it.data.long("due_at") ?: Long.MAX_VALUE) <= now }
             .forEach { schedule ->
                 try {
-                    val agent = service.store.get("agent", schedule.data.str("agent_id")!!) ?: return@forEach
+                    val agent = service.store.get("agent", schedule.data.str("agent_id")!!)
+                        ?: throw PlatformException(404, "Agent not found")
+                    if (agent.data.str("state") == "stopped") throw PlatformException(409, "Agent is stopped")
                     val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
                     runtime.submit(principal, agent.projectId!!, agent.id, newId("req"), schedule.data.str("message").orEmpty(), "queued")
                     service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + ("state" to JsonPrimitive("delivered"))), schedule.orgId, schedule.projectId)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + mapOf(
-                        "state" to JsonPrimitive("failed"),
-                        "last_error" to JsonPrimitive(failure.message ?: "Scheduled message failed"),
-                    )), schedule.orgId, schedule.projectId)
+                    val next = schedule.data + ("last_error" to JsonPrimitive(failure.message ?: "Scheduled message failed"))
+                    val updated = if (permanentCronFailure(failure) || failure.message.orEmpty().contains("stopped")) {
+                        next + ("state" to JsonPrimitive("failed"))
+                    } else {
+                        // Transient errors such as an offline machine stay scheduled for the next tick.
+                        next
+                    }
+                    service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(updated), schedule.orgId, schedule.projectId)
                 }
             }
         service.store.list("cron").filter { it.data.bool("enabled") != false && (it.data.long("next_run_at") ?: Long.MAX_VALUE) <= now }
@@ -155,6 +161,8 @@ class Maintenance(
         val state = try {
             val (status, _) = http.postJson(url, body, headers, service.allowPrivateNetwork)
             if (status in 200..299) "delivered" else "pending"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             "pending"
         }
