@@ -19,6 +19,21 @@ export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
 
 `--workspace` 默认当前目录。记忆默认写到 `~/.autodev3/context/memory.json`，可用 `--state-dir` 改到其他目录。`task-context` 和 `memory recall` 输出 JSON。
 
+## 与 Memora 基准对齐
+
+[memora-benchmarks](https://github.com/phodal/memora-benchmarks) 直接调用 Memora CLI。把 `autodev3` 当作同一入口时，先设置 `MEMORA_BIN` 指向同一份 Memora 二进制。带 `--db`、`--home` 或 `--project` 的调用会原样转给该二进制，检索命中与直接运行 Memora 一致。
+
+```sh
+export MEMORA_BIN=/path/to/memora
+python3 context-engine/benchmark/parity.py \
+  --memora "$MEMORA_BIN" \
+  --autodev "$AUTODEV3_BIN" \
+  --source /path/to/memora \
+  --benchmarks /path/to/memora-benchmarks
+```
+
+对照快照是 Memora `28c65525a1a5b6b5b3aa36e4d41d48457d60a171`。仓库里 2026-12-18 的冻结排名来自当时的索引器；当前 Memora 在同一快照上的命中以当场运行的二进制为准。
+
 ## 结果
 
 - `intent` 为 `what`、`why` 或 `should`。`auto` 根据中英文线索判断；同时出现历史和规范时回到 `what`。

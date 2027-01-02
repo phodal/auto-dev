@@ -75,4 +75,30 @@ class ContextCommandsTest {
         assertTrue(json.getValue("evidence").jsonArray.isNotEmpty())
         assertTrue(json.getValue("used_bytes").jsonPrimitive.content.toInt() <= 4096)
     }
+
+    @Test
+    fun memoraFlagsForwardToTheConfiguredBinary() = runBlocking {
+        val binary = System.getenv("MEMORA_BIN") ?: return@runBlocking
+        val workspace = Files.createTempDirectory("cli-memora")
+        val db = workspace.resolve("bench.db")
+        val home = workspace.resolve("home")
+        Files.createDirectories(home)
+        val direct = ByteArrayOutputStream()
+        val forwarded = ByteArrayOutputStream()
+        val args = listOf("--db", db.toString(), "--home", home.toString(), "--project", workspace.toString(), "status")
+        val process = ProcessBuilder(listOf(binary) + args).start()
+        process.inputStream.copyTo(direct)
+        assertEquals(0, process.waitFor())
+        assertEquals(
+            0,
+            runCli(
+                args,
+                mapOf("MEMORA_BIN" to binary),
+                ByteArrayInputStream(ByteArray(0)),
+                PrintStream(forwarded, true, Charsets.UTF_8),
+                PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+            ),
+        )
+        assertEquals(direct.toString(Charsets.UTF_8), forwarded.toString(Charsets.UTF_8))
+    }
 }

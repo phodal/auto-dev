@@ -7,6 +7,8 @@ import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.coding.toJsonEvent
 import cc.unitmesh.autodev.host.Effect
 import cc.unitmesh.autodev.host.jvm.CheckOutcomeUnavailable
+import cc.unitmesh.autodev.host.jvm.memoraInvocation
+import cc.unitmesh.autodev.host.jvm.runMemora
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.InputStream
@@ -142,6 +144,9 @@ internal suspend fun runCli(
         return 0
     }
     return try {
+        if (memoraInvocation(args)) {
+            return runMemora(args, env, input, out, err)
+        }
         if (args.firstOrNull() == "task-context" || args.firstOrNull() == "memory") {
             if (args.drop(1) == listOf("--help") || args == listOf("task-context", "--help") || args == listOf("memory", "--help")) {
                 out.println(label("contextHelp"))

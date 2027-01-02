@@ -45,6 +45,40 @@ class JvmContextEngineTest {
         assertEquals(1, reopened.memoryStore().list().count { it.id == stored.id })
     }
 
+    @Test
+    fun pendingMemoryFileIsNotIndexedAsSource() {
+        val root = Files.createTempDirectory("context-memory")
+        git(root, "init", "-q")
+        root.resolve("pay.rs").writeText("pub fn retry_payment() -> u8 { 1 }\n")
+        git(root, "add", ".")
+        git(root, "commit", "-qm", "Add payment")
+        val memoryFile = root.resolve("memory.json")
+        val engine = openJvmContextEngine(root, memoryFile, workspaceName = "pay")
+        engine.memoryStore().store("UNIQUE_PENDING_MEMORY_TOKEN retry_payment", MemoryKind.PROCEDURAL)
+        val packed = engine.assemble(TaskContextRequest("UNIQUE_PENDING_MEMORY_TOKEN", budgetBytes = 8192))
+        assertTrue(packed.evidence.none { it.path == "memory.json" }, packed.evidence.toString())
+        assertTrue(packed.evidence.none { it.excerpt.orEmpty().contains("UNIQUE_PENDING_MEMORY_TOKEN") }, packed.evidence.toString())
+    }
+
+    @Test
+    fun parseLogKeepsNumstatWithTheCommitThatProducedIt() {
+        val raw = """
+            COMMIT${'\u001f'}aaa${'\u001f'}bbb${'\u001f'}2026-12-18T00:00:00Z${'\u001f'}first${'\u001f'}body one
+            1	2	pay.rs
+            COMMIT${'\u001f'}ccc${'\u001f'}aaa${'\u001f'}2026-12-18T01:00:00Z${'\u001f'}second${'\u001f'}
+            3	0	charge.rs
+        """.trimIndent()
+        val commits = parseLog(raw)
+        assertEquals(2, commits.size)
+        assertEquals("aaa", commits[0].sha)
+        assertEquals(listOf("pay.rs"), commits[0].files)
+        assertEquals(1, commits[0].insertions)
+        assertEquals(2, commits[0].deletions)
+        assertEquals("ccc", commits[1].sha)
+        assertEquals(listOf("charge.rs"), commits[1].files)
+        assertEquals(3, commits[1].insertions)
+    }
+
     private fun git(root: java.nio.file.Path, vararg args: String) {
         val command = mutableListOf(
             "git", "-C", root.toString(),

@@ -26,8 +26,14 @@ import kotlin.io.path.readText
 
 private val JSON = Json { prettyPrint = true; ignoreUnknownKeys = true }
 
-class JvmWorkspaceSnapshot(private val root: Path) : ContextWorkspace {
+class JvmWorkspaceSnapshot(
+    private val root: Path,
+    private val exclude: Set<Path> = emptySet(),
+) : ContextWorkspace {
     private val real = root.toRealPath()
+    private val excluded = exclude.mapNotNull { path ->
+        runCatching { path.toRealPath() }.getOrElse { path.toAbsolutePath().normalize() }
+    }.toSet()
 
     override fun files(): List<SourceFile> {
         val collected = mutableListOf<SourceFile>()
@@ -40,6 +46,8 @@ class JvmWorkspaceSnapshot(private val root: Path) : ContextWorkspace {
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 if (!attrs.isRegularFile || attrs.size() > 1_000_000) return FileVisitResult.CONTINUE
+                val absolute = runCatching { file.toRealPath() }.getOrElse { file.toAbsolutePath().normalize() }
+                if (absolute in excluded) return FileVisitResult.CONTINUE
                 val relative = real.relativize(file).toString().replace('\\', '/')
                 if (!visiblePath(relative)) return FileVisitResult.CONTINUE
                 val text = runCatching { file.readText(StandardCharsets.UTF_8) }.getOrNull() ?: return FileVisitResult.CONTINUE
@@ -61,7 +69,7 @@ class JvmGitHistory(private val root: Path) : GitHistory {
     private val real = root.toRealPath()
 
     override fun commits(limit: Int): List<CommitRecord> {
-        val format = "COMMIT%x1f%H%x1f%P%x1f%cI%x1f%s%x1f%b%x1e"
+        val format = "COMMIT%x1f%H%x1f%P%x1f%cI%x1f%s%x1f%b"
         val raw = git(real, "log", "-n", limit.toString(), "--pretty=format:$format", "--numstat") ?: return emptyList()
         return parseLog(raw)
     }
@@ -69,31 +77,60 @@ class JvmGitHistory(private val root: Path) : GitHistory {
 
 class JvmFileMemoryStore(private val file: Path) : MemoryStore {
     private val inner = InMemoryMemoryStore()
+    private val lockFile = file.resolveSibling(file.fileName.toString() + ".lock")
 
     init {
-        if (Files.isRegularFile(file)) {
-            val records = JSON.decodeFromString<List<StoredMemory>>(file.readText())
-            inner.replaceAll(records.map { it.toRecord() })
-        }
+        locked { reload() }
     }
 
-    override fun list(): List<MemoryRecord> = inner.list()
+    override fun list(): List<MemoryRecord> = locked {
+        reload()
+        inner.list()
+    }
 
-    override fun store(content: String, kind: MemoryKind, files: List<String>, symbols: List<String>): MemoryRecord {
+    override fun store(content: String, kind: MemoryKind, files: List<String>, symbols: List<String>): MemoryRecord = locked {
+        reload()
         val record = inner.store(content, kind, files, symbols)
         persist()
-        return record
+        record
     }
 
-    override fun review(id: Long, approve: Boolean): MemoryRecord {
+    override fun review(id: Long, approve: Boolean): MemoryRecord = locked {
+        reload()
         val record = inner.review(id, approve)
         persist()
-        return record
+        record
+    }
+
+    private fun reload() {
+        if (!Files.isRegularFile(file)) {
+            inner.replaceAll(emptyList())
+            return
+        }
+        val records = JSON.decodeFromString<List<StoredMemory>>(file.readText())
+        inner.replaceAll(records.map { it.toRecord() })
     }
 
     private fun persist() {
         file.parent?.let { Files.createDirectories(it) }
-        Files.writeString(file, JSON.encodeToString(inner.list().map { StoredMemory.from(it) }))
+        val tmp = file.resolveSibling(file.fileName.toString() + ".tmp")
+        Files.writeString(tmp, JSON.encodeToString(inner.list().map { StoredMemory.from(it) }))
+        try {
+            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    private fun <T> locked(block: () -> T): T {
+        file.parent?.let { Files.createDirectories(it) }
+        java.nio.channels.FileChannel.open(
+            lockFile,
+            java.nio.file.StandardOpenOption.CREATE,
+            java.nio.file.StandardOpenOption.WRITE,
+        ).use { channel ->
+            channel.lock().use { return block() }
+        }
     }
 }
 
@@ -103,7 +140,14 @@ fun openJvmContextEngine(
     workspaceName: String = root.toAbsolutePath().normalize().toString(),
 ): ContextEngine {
     val memory = memoryFile?.let { JvmFileMemoryStore(it) } ?: InMemoryMemoryStore()
-    return ContextEngine(JvmWorkspaceSnapshot(root), JvmGitHistory(root), memory, workspaceName)
+    val exclude = memoryFile?.let { file ->
+        setOf(
+            file,
+            file.resolveSibling(file.fileName.toString() + ".lock"),
+            file.resolveSibling(file.fileName.toString() + ".tmp"),
+        )
+    }.orEmpty()
+    return ContextEngine(JvmWorkspaceSnapshot(root, exclude), JvmGitHistory(root), memory, workspaceName)
 }
 
 @Serializable
@@ -128,34 +172,48 @@ private data class StoredMemory(
 
 internal fun parseLog(raw: String): List<CommitRecord> {
     val commits = mutableListOf<CommitRecord>()
-    for (block in raw.split('\u001e')) {
-        val text = block.trim()
-        if (text.isEmpty()) continue
-        val parts = text.split('\u001f')
-        if (parts.size < 6 || parts[0].trim() != "COMMIT") continue
-        val rest = parts[5]
-        val bodyAndStat = rest.split('\n')
-        val body = bodyAndStat.takeWhile { line -> !STAT.matches(line.trim()) }.joinToString("\n").trim()
-        var insertions = 0
-        var deletions = 0
-        val files = mutableListOf<String>()
-        for (line in bodyAndStat) {
-            val match = STAT.matchEntire(line.trim()) ?: continue
+    var sha = ""
+    var parent: String? = null
+    var time = ""
+    var subject = ""
+    val body = mutableListOf<String>()
+    val files = mutableListOf<String>()
+    var insertions = 0
+    var deletions = 0
+    var open = false
+    fun flush() {
+        if (!open) return
+        commits += CommitRecord(sha, parent, time, subject, body.joinToString("\n").trim(), files.toList(), insertions, deletions)
+        body.clear()
+        files.clear()
+        insertions = 0
+        deletions = 0
+        open = false
+    }
+    for (line in raw.split('\n')) {
+        if (line.startsWith("COMMIT\u001f")) {
+            flush()
+            val parts = line.split('\u001f')
+            if (parts.size < 6) continue
+            sha = parts[1].trim()
+            parent = parts[2].trim().split(' ').firstOrNull()?.ifEmpty { null }
+            time = parts[3].trim()
+            subject = parts[4].trim()
+            if (parts[5].isNotEmpty()) body += parts[5]
+            open = true
+            continue
+        }
+        if (!open) continue
+        val match = STAT.matchEntire(line.trim())
+        if (match != null) {
             insertions += match.groupValues[1].toIntOrNull() ?: 0
             deletions += match.groupValues[2].toIntOrNull() ?: 0
             files += match.groupValues[3]
+        } else if (files.isEmpty()) {
+            body += line
         }
-        commits += CommitRecord(
-            sha = parts[1].trim(),
-            parent = parts[2].trim().split(' ').firstOrNull()?.ifEmpty { null },
-            time = parts[3].trim(),
-            subject = parts[4].trim(),
-            body = body,
-            files = files,
-            insertions = insertions,
-            deletions = deletions,
-        )
     }
+    flush()
     return commits
 }
 
