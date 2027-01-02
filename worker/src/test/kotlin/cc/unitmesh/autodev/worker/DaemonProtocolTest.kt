@@ -121,6 +121,30 @@ class DaemonProtocolTest {
         assertTrue(!running.containsKey("c1"))
     }
 
+    @Test fun daemonCancelRecordsCancelledInvocation() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-cancel-record")
+        val files = JvmFileOperations(workspace)
+        val search = JvmSearchOperations(workspace)
+        val process = JvmProcessOperations(workspace)
+        val running = ConcurrentHashMap<String, cc.unitmesh.autodev.ai.AbortSignal>()
+        val store = cc.unitmesh.autodev.durable.MemoryInvocationStore()
+        val job = async {
+            executeDaemonJob(
+                "process.run",
+                buildJsonObject { put("command", "sleep 20"); put("callId", "c-cancel"); put("invocationId", "inv-daemon-cancel") },
+                files, search, process, running, store,
+            )
+        }
+        withTimeout(3_000) { while (!running.containsKey("inv-daemon-cancel")) delay(20) }
+        executeDaemonJob(
+            "process.cancel",
+            buildJsonObject { put("callId", "c-cancel"); put("invocationId", "inv-daemon-cancel") },
+            files, search, process, running, store,
+        )
+        withTimeout(5_000) { job.await() }
+        assertEquals(cc.unitmesh.autodev.durable.InvocationState.CANCELLED, store.get("inv-daemon-cancel")?.state)
+    }
+
     @Test fun overlappingProcessJobsWithTheSameCallIdCancelIndependently() = runBlocking {
         val workspace = Files.createTempDirectory("autodev-daemon-cancel-unique")
         val files = JvmFileOperations(workspace)
