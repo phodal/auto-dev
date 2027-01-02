@@ -44,10 +44,12 @@ class RemoteExecutionEnv(
     private val baseUrl: String,
     private val client: HttpClient = defaultWorkerClient(),
     bearerToken: String? = null,
+    sessionId: String? = null,
+    agentId: String? = null,
 ) : ExecutionEnv {
-    override val files: FileOperations = RemoteFileOperations(baseUrl, client, bearerToken)
-    override val search: SearchOperations = RemoteSearchOperations(baseUrl, client, bearerToken)
-    override val process: ProcessOperations = RemoteProcessOperations(baseUrl, client, bearerToken)
+    override val files: FileOperations = RemoteFileOperations(baseUrl, client, bearerToken, sessionId, agentId)
+    override val search: SearchOperations = RemoteSearchOperations(baseUrl, client, bearerToken, sessionId, agentId)
+    override val process: ProcessOperations = RemoteProcessOperations(baseUrl, client, bearerToken, sessionId, agentId)
     override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
 }
 
@@ -70,7 +72,7 @@ class RemoteExecutionEnvFactory(
         } catch (failure: Exception) {
             throw IllegalStateException("Execution target ${binding.target} is offline or unavailable", failure)
         }
-        return RemoteExecutionEnv(binding.target, url, client, bearerTokens[binding.target])
+        return RemoteExecutionEnv(binding.target, url, client, bearerTokens[binding.target], binding.sessionId, binding.sessionId)
     }
 }
 
@@ -96,12 +98,14 @@ private class RemoteFileOperations(
     private val baseUrl: String,
     private val client: HttpClient,
     private val bearerToken: String?,
+    private val sessionId: String?,
+    private val agentId: String?,
 ) : FileOperations {
     override suspend fun read(path: String, context: OperationContext): String {
         context.checkActive()
         return client.workerPost(bearerToken, "$baseUrl/v1/files/read") {
             contentType(ContentType.Application.Json)
-            setBody(PathRequest(path, context.callId))
+            setBody(PathRequest(path, context.callId, sessionId = sessionId, agentId = agentId))
         }.requireSuccess().body<TextResponse>().content
     }
 
@@ -110,7 +114,7 @@ private class RemoteFileOperations(
         context.checkActive()
         val encoded = client.workerPost(bearerToken, "$baseUrl/v1/files/readBytes") {
             contentType(ContentType.Application.Json)
-            setBody(PathRequest(path, context.callId))
+            setBody(PathRequest(path, context.callId, sessionId = sessionId, agentId = agentId))
         }.requireSuccess().body<BytesResponse>().content
         return Base64.decode(encoded)
     }
@@ -119,7 +123,7 @@ private class RemoteFileOperations(
         context.checkActive()
         client.workerPost(bearerToken, "$baseUrl/v1/files/write") {
             contentType(ContentType.Application.Json)
-            setBody(WriteRequest(path, content, expectedContent, context.callId))
+            setBody(WriteRequest(path, content, expectedContent, context.callId, sessionId = sessionId, agentId = agentId))
         }.requireSuccess()
     }
 }
@@ -128,12 +132,14 @@ private class RemoteSearchOperations(
     private val baseUrl: String,
     private val client: HttpClient,
     private val bearerToken: String?,
+    private val sessionId: String?,
+    private val agentId: String?,
 ) : SearchOperations {
     override suspend fun list(path: String, context: OperationContext): List<DirectoryEntry> {
         context.checkActive()
         return client.workerPost(bearerToken, "$baseUrl/v1/search/list") {
             contentType(ContentType.Application.Json)
-            setBody(PathRequest(path, context.callId))
+            setBody(PathRequest(path, context.callId, sessionId = sessionId, agentId = agentId))
         }.requireSuccess().body<ListResponse>().entries.map { DirectoryEntry(it.name, it.isDirectory) }
     }
 
@@ -141,7 +147,7 @@ private class RemoteSearchOperations(
         context.checkActive()
         return client.workerPost(bearerToken, "$baseUrl/v1/search/find") {
             contentType(ContentType.Application.Json)
-            setBody(FindRequest(path, pattern, maxResults, context.callId))
+            setBody(FindRequest(path, pattern, maxResults, context.callId, sessionId = sessionId, agentId = agentId))
         }.requireSuccess().body<PathsResponse>().paths
     }
 
@@ -152,7 +158,7 @@ private class RemoteSearchOperations(
             setBody(
                 GrepRequest(
                     path, query.pattern, query.glob, query.ignoreCase, query.literal, query.contextLines,
-                    maxResults, context.callId,
+                    maxResults, context.callId, sessionId = sessionId, agentId = agentId,
                 )
             )
         }.requireSuccess().body<GrepResponse>().lines.map { GrepLine(it.path, it.lineNumber, it.text, it.isMatch) }
@@ -163,6 +169,8 @@ private class RemoteProcessOperations(
     private val baseUrl: String,
     private val client: HttpClient,
     private val bearerToken: String?,
+    private val sessionId: String?,
+    private val agentId: String?,
 ) : ProcessOperations {
     override suspend fun run(
         command: String,
@@ -194,7 +202,7 @@ private class RemoteProcessOperations(
             try {
                 val response = client.workerPost(bearerToken, "$baseUrl/v1/process/run") {
                     contentType(ContentType.Application.Json)
-                    setBody(ProcessRequest(command, timeoutSeconds, context.callId, invocationId))
+                    setBody(ProcessRequest(command, timeoutSeconds, context.callId, invocationId, sessionId, agentId))
                 }.requireSuccess().body<ProcessResponse>()
                 finished = true
                 context.checkActive()

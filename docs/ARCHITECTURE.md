@@ -86,6 +86,7 @@ flowchart TD
   Gateway --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
+  Worker --> SQLite
   Platform[platform] --> Gateway
   Platform --> Host
   Platform --> Durable
@@ -105,7 +106,7 @@ flowchart TD
 
 `js-sdk` 只负责 JavaScript 发行。它从 `host` 的依赖图一次链接 Kotlin/JS，所有手写入口共享同一份标准库、协程和模型状态。Node 和浏览器共用会话工厂，只有 Node 入口安装文件会话宿主。构建与使用方式见 [JavaScript SDK](JS-SDK.md)。
 
-底层模块不反向依赖 Host、CLI 或传输协议。`worker` 的测试另外依赖 SQLite。`host:installCli` 是发行物复制任务，兼容早期安装路径，不参与运行时依赖。
+底层模块不反向依赖 Host、CLI 或传输协议。`worker` 运行时依赖 SQLite 调用日志，但不取得会话租约。`host:installCli` 是发行物复制任务，兼容早期安装路径，不参与运行时依赖。
 
 扩展按以下边界接入。
 

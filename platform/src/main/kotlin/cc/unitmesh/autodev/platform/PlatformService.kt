@@ -26,7 +26,26 @@ class PlatformService(
     val dataDir: Path,
     val allowPrivateNetwork: Boolean = false,
     val allowLocalShell: Boolean = true,
+    allowedRepoRoots: List<Path> = emptyList(),
 ) {
+    val allowedRepoRoots: List<Path> = allowedRepoRoots.map { root ->
+        val real = root.toRealPath()
+        require(java.nio.file.Files.isDirectory(real)) { "Allowed repo root must be a directory" }
+        real
+    }
+
+    fun normalizeSourceRepo(raw: String): String {
+        if (allowedRepoRoots.isEmpty()) throw PlatformException(403, "source_repo is not allowed")
+        val real = try {
+            Path.of(raw).toRealPath()
+        } catch (_: Exception) {
+            throw PlatformException(400, "source_repo is not a readable repository path")
+        }
+        if (allowedRepoRoots.none { real.startsWith(it) }) {
+            throw PlatformException(403, "source_repo is outside the allowed roots")
+        }
+        return real.toString()
+    }
     fun bootstrap(email: String, password: String, orgName: String): JsonObject {
         require(store.list("user").isEmpty()) { "Platform is already bootstrapped" }
         val userId = newId("usr")
@@ -81,10 +100,20 @@ class PlatformService(
         return JsonObject(store.get("org", orgId)!!.data + ("token" to JsonPrimitive(issueKey("user", userId, orgId, "org"))))
     }
 
-    fun createProject(principal: Principal, name: String): JsonObject {
+    fun createProject(principal: Principal, name: String, sourceRepo: String? = null): JsonObject {
         requireAdmin(principal)
         val projectId = newId("proj")
-        store.put("project", projectId, jsonOf("id" to projectId, "org_id" to principal.orgId, "name" to name), principal.orgId, projectId)
+        val normalized = sourceRepo?.let(::normalizeSourceRepo)
+        val data = jsonOf("id" to projectId, "org_id" to principal.orgId, "name" to name, "source_repo" to normalized)
+        store.put("project", projectId, data, principal.orgId, projectId)
+        return store.get("project", projectId)!!.data
+    }
+
+    fun setProjectRepo(principal: Principal, projectId: String, sourceRepo: String): JsonObject {
+        requireAdmin(principal)
+        project(principal, projectId)
+        val normalized = normalizeSourceRepo(sourceRepo)
+        store.update("project", projectId) { current -> JsonObject(current.data + ("source_repo" to JsonPrimitive(normalized))) }
         return store.get("project", projectId)!!.data
     }
 

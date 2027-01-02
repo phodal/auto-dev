@@ -31,6 +31,8 @@ class ExternalAgentLiveTest {
         val capabilities = client.call("orchestrator_capabilities", JsonObject(emptyMap()))
         val codex = capabilities.getValue("providers").jsonArray.single { it.jsonObject.text("providerInstanceId") == "codex" }
         val fixtureModel = codex.jsonObject.getValue("models").jsonArray.first().jsonObject.id("id")
+        Files.writeString(root.resolve("project-id"), project)
+        Files.writeString(root.resolve("model"), fixtureModel)
         verifyDelivery(root, T3AgentProvider(BindingRef("t3", project, fixtureModel), client, "codex", fixtureModel))
     }
 
