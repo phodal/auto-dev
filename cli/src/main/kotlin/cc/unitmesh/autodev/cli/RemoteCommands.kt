@@ -180,7 +180,12 @@ private suspend fun startServer(cli: RemoteArguments, state: RemoteState, env: M
         configFile?.toRealPath()?.startsWith(workspace) != true) { label("remoteWorkspace") }
     fun workspaceKey() = workspace?.let { Files.readAttributes(it, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() }
     val identity = workspaceKey()
-    val version = MessageDigest.getInstance("SHA-256").digest("${config.model.fields}|$identity".toByteArray())
+    val compaction = config.limits.settings()
+    val binding = buildString {
+        append("${config.model.fields}|$identity")
+        compaction?.let { append("|reserve=${it.reserveTokens}|keep=${it.keepRecentTokens}") }
+    }
+    val version = MessageDigest.getInstance("SHA-256").digest(binding.toByteArray())
     val spec = SessionSpec("main", "personal", "local-jvm", workspace?.toString() ?: "/no-workspace",
         Base64.getUrlEncoder().encodeToString(version), config.model.id, if (workspace == null) "chat" else "read-only",
         approvalTimeoutMillis = if (cli["--approval"] != null) 15 * 60_000L else null)
@@ -190,7 +195,7 @@ private suspend fun startServer(cli: RemoteArguments, state: RemoteState, env: M
         val tools = execution?.let { toolsFrom(it, setOf(Effect.READ)) }.orEmpty()
         HostCapabilities(config.model, ModelStreams.builtIn().boundTo(config.model), tools,
             Authorizer { if (it.effect == Effect.READ) Permission.Allow else Permission.Deny("Read only") },
-            environment = execution, options = config.options)
+            environment = execution, options = config.options, automaticCompaction = compaction)
     }
     val owner = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
     val finished = CountDownLatch(1)

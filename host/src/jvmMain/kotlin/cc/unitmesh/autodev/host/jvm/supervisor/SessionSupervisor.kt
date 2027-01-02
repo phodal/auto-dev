@@ -346,6 +346,7 @@ class SessionSupervisor(
                 spec.binding, session.manager, capabilities.model, capabilities.stream,
                 capabilities.tools, capabilities.authorizer, session.receipts,
                 systemPrompt = capabilities.systemPrompt, options = capabilities.options,
+                automaticCompaction = capabilities.automaticCompaction,
                 durable = runtime, executionEnv = capabilities.environment,
             )
             try {
@@ -432,7 +433,12 @@ class SessionSupervisor(
             return
         }
         val last = result.messages.lastOrNull()
-        val selected = session.manager.getBranch().lastOrNull()?.get("message")
+        // A post-turn compaction appends one checkpoint directly after the answer. The archived
+        // leaf above still has to match that exact checkpoint, even on a different JVM.
+        val branch = session.manager.getBranch()
+        val leaf = branch.lastOrNull()
+        val answer = if (leaf?.string("type") == "compaction") branch.getOrNull(branch.lastIndex - 1) else leaf
+        val selected = answer?.takeIf { it.string("type") == "message" }?.get("message")
         if (archived.string("status") != "completed" || parent.status != TaskStatus.COMPLETED || result.aborted ||
             last == null || last.fields != selected || last.role !in setOf("assistant", "toolResult") ||
             last.stopReason in setOf(StopReason.ERROR, StopReason.ABORTED)) {

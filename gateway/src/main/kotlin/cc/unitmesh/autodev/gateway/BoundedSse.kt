@@ -20,6 +20,7 @@ class SseQueueOverflow : RuntimeException("SSE client queue overflowed")
 
 suspend fun ServerSSESession.sendBounded(
     capacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+    authorized: suspend () -> Boolean = { true },
     produce: suspend (offer: suspend (ServerSentEvent) -> Boolean) -> Unit,
 ) {
     require(capacity > 0) { "SSE queue capacity must be positive" }
@@ -41,9 +42,11 @@ suspend fun ServerSSESession.sendBounded(
         }
         try {
             for (event in queue) {
+                // A device can be revoked while a slow client still has events queued.
+                if (!authorized()) return@coroutineScope
                 withTimeout(SSE_SEND_TIMEOUT_MILLIS) { send(event) }
             }
-            if (overflow) {
+            if (overflow && authorized()) {
                 withTimeout(SSE_SEND_TIMEOUT_MILLIS) {
                     send(
                         ServerSentEvent(

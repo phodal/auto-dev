@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.gateway
 
 import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.coding.session.buildConversationMessages
 import cc.unitmesh.autodev.coding.session.isValidSessionId
 import cc.unitmesh.autodev.host.jvm.supervisor.HostFactory
 import cc.unitmesh.autodev.host.jvm.supervisor.RequestSummary
@@ -120,10 +121,10 @@ internal class PersonalSessions(
         if (call.request.headers[HttpHeaders.IfNoneMatch] == etag) return call.respond(HttpStatusCode.NotModified)
         val (requestId, queued) = store.inboxOverview(id)
         val current = requestId?.let { supervisor.describe(id, principal, it) }
-        val entries = StoreConversationView(store, id).snapshot().view.getValue("entries").jsonArray
-        val messages = entries.mapNotNull { entry ->
-            val message = (entry.jsonObject["message"] as? JsonObject)?.let(::Message) ?: return@mapNotNull null
-            if (message.role in setOf("user", "assistant") && message.text.isNotBlank()) ChatLine(message.role, message.text) else null
+        val snapshot = checkNotNull(store.load(id))
+        val messages = buildConversationMessages(snapshot.entries, snapshot.leafId).mapNotNull { fields ->
+            val message = Message(fields)
+            if (message.text.isNotBlank()) ChatLine(message.role, message.text) else null
         }
         call.respond(Conversation(id, revision, messages, current, queued))
     }

@@ -18,18 +18,22 @@ import java.time.Duration
 import java.util.UUID
 
 internal class RemoteClient(private val origin: String, private val token: String?) {
+    private val deadline = Duration.ofSeconds(15)
     private val http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER)
         .connectTimeout(Duration.ofSeconds(5)).build()
 
     private suspend fun request(path: String, body: JsonObject? = null, etag: String? = null): JsonObject? {
-        val builder = HttpRequest.newBuilder(URI("$origin/v1$path")).timeout(Duration.ofSeconds(15))
+        val builder = HttpRequest.newBuilder(URI("$origin/v1$path")).timeout(deadline)
         if (token != null) builder.header("Authorization", "Bearer $token")
         if (etag != null) builder.header("If-None-Match", etag)
         if (body != null) builder.header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
         val result = try {
-            http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)).await()
-        } catch (_: IOException) { throw IOException(label("remoteNetwork")) }
+            // JDK 17 can stop its request timer at the headers, before the body has arrived.
+            withTimeoutOrNull(deadline.toMillis()) {
+                http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString(Charsets.UTF_8)).await()
+            }
+        } catch (_: IOException) { null } ?: throw IOException(label("remoteNetwork"))
         when (val status = result.statusCode()) {
             304 -> return null
             408, 429, in 500..599 -> throw IOException("${label("remoteHttp")} $status")

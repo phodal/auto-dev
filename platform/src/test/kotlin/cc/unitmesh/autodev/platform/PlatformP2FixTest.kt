@@ -7,6 +7,8 @@ import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.coding.tools.OperationContext
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,14 +93,17 @@ class PlatformP2FixTest {
 
     @Test fun webhookDeliveryRethrowsCancellation() {
         withRuntime("autodev-p2-webhook-cancel") { fixture ->
-            val started = java.util.concurrent.atomic.AtomicBoolean(false)
+            val started = CompletableDeferred<Unit>()
+            val closed = CompletableDeferred<Int>()
             val server = ServerSocket(0)
             val worker = thread(isDaemon = true) {
                 server.accept().use { socket ->
-                    started.set(true)
-                    socket.getInputStream().read(ByteArray(1024))
-                    Thread.sleep(5_000)
-                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".toByteArray())
+                    socket.soTimeout = 8_000
+                    val input = socket.getInputStream().bufferedReader()
+                    while (!input.readLine().isNullOrEmpty()) { /* Consume request headers. */ }
+                    repeat(2) { input.read() }
+                    started.complete(Unit)
+                    closed.completeWith(runCatching { input.read() })
                 }
             }
             try {
@@ -112,10 +117,11 @@ class PlatformP2FixTest {
                 )
                 runBlocking {
                     val job = launch { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
-                    withTimeout(3_000) { while (!started.get()) delay(20) }
-                    job.cancel()
-                    server.close()
-                    withTimeout(5_000) { job.join() }
+                    withTimeout(3_000) { started.await() }
+                    withTimeout(3_000) {
+                        job.cancelAndJoin()
+                        assertEquals(-1, closed.await())
+                    }
                     assertTrue(job.isCancelled)
                 }
                 val delivery = fixture.store.get("webhook_delivery", "dlv-cancel")!!.data

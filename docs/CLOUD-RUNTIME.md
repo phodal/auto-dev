@@ -40,7 +40,7 @@ flowchart LR
 4. 多会话服务应在服务级协程中使用 `supervisor.run { sessionId, failure -> … }`。它默认并发 4、每 250 毫秒扫描，按会话隔离异常。每页各会话最多交付一个队首。调度器记录本轮开始时的最大入队位置，到达后从头扫描，持续入队也能回访刚解锁的旧请求。异常回调应避免抛错或记录敏感内容。停服时取消并等待调度协程退出，再关闭存储。
 
    单会话嵌入和重启测试可用 `drainOnce()` 执行一轮。首个异常会终止该轮并传给调用方。如果最早的会话在领取前持续出错，例如配置无法解码或会话无法打开，反复调用可能一直阻塞后面的会话。`HostFactory` 在领取后解析能力，解析失败会消耗 `maxAttempts`，预算耗尽后再次领取只核对已有结果，无法确认完成时将该队首设为 `FAILED`。
-5. 在独立的 Ktor 应用上安装 `cloudGateway(supervisor, authenticate)`。鉴权函数验证请求后返回可信主体。HTTP 与执行端可以分进程连接同一数据库，见[运行示例](test-scripts/autodev4-cloud-lab/src/HttpProbe.kt)。客户端断开只结束订阅。服务需要自行配置 TLS、身份系统、资源配额和隔离执行环境。不要向外暴露旧的本地路由。
+5. 在独立的 Ktor 应用上安装 `cloudGateway(supervisor, authenticate = authenticate)`。鉴权函数验证请求后返回可信主体。HTTP 与执行端可以分进程连接同一数据库，见[运行示例](test-scripts/autodev4-cloud-lab/src/HttpProbe.kt)。客户端断开只结束订阅。服务需要自行配置 TLS、身份系统、资源配额和隔离执行环境。不要向外暴露旧的本地路由。
 
 ## 客户端协议
 

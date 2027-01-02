@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.host.jvm.supervisor
 
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.coding.compaction.CompactionSettings
 import cc.unitmesh.autodev.durable.ReplayPolicy
 import cc.unitmesh.autodev.durable.workflow.Phase
 import cc.unitmesh.autodev.durable.workflow.WorkflowPlan
@@ -58,6 +59,7 @@ class HostCapabilities(
     val environment: ExecutionEnv? = null,
     val systemPrompt: String? = null,
     val options: JsonObject = JsonObject(emptyMap()),
+    val automaticCompaction: CompactionSettings? = null,
     private val release: () -> Unit = {},
 ) : AutoCloseable {
     override fun close() = release()
