@@ -1,6 +1,6 @@
 # External Agent 如何接入 AutoDev 4
 
-**第一阶段已实现独立委派。** 直接会话、多轮交接和产品入口仍为设计。调研基线为 [AutoDev 4 · 9ebb5a669](https://github.com/phodal/auto-dev/commit/9ebb5a669b4b505757f64fdd03823f61d6066224)、[AI Workforce Platform · f91ba07aa](https://github.com/WeiJiLab/aiworkforce-platform/commit/f91ba07aad41180e421799f668a13f33440c647b) 和 [T3 Code · d0468d4a3](https://github.com/pingdotgg/t3code/commit/d0468d4a3c6892d80bd66203d9429ea688f61fab)。
+**已支持独立委派和直接打开已有会话。** 工作台和跨执行方交接仍为设计。调研基线为 [AutoDev 4 · 9ebb5a669](https://github.com/phodal/auto-dev/commit/9ebb5a669b4b505757f64fdd03823f61d6066224)、[AI Workforce Platform · f91ba07aa](https://github.com/WeiJiLab/aiworkforce-platform/commit/f91ba07aad41180e421799f668a13f33440c647b) 和 [T3 Code · d0468d4a3](https://github.com/pingdotgg/t3code/commit/d0468d4a3c6892d80bd66203d9429ea688f61fab)。
 
 ## 第一阶段如何使用
 
@@ -26,20 +26,60 @@ if (view.state == State.COMPLETED) {
 
 - 由认证上下文生成 `Origin`。从 `discover(origin)` 明确选定绑定，实例、账号、项目、模型、目录或授权变化必须轮换绑定版本。同一来源的稳定请求 ID 只允许同一绑定及原文。入队就返回引用。调度器领取独占租约，写提交意图后才调用对端。未确认的提交只尝试找回原执行，找不到时暂停，可调用 `refresh` 复核。对尚未调度的请求，`refresh` 会尝试首次派发。只读操作使用 `status`。
 - 需要主 Agent 委派时，将 [registrations](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/delegation/DelegationTools.kt) 返回的注册项传入当轮 ExecutionHost。使用该轮稳定的父请求 ID。模型只可从授权快照选择目标。宿主通过 Authorizer 审批 `delegate_agent` 与 `external_cancel` 的最终参数。查询用 `external_status` 和 `external_result`。父工具回执与独立收件箱分属两个事务，父回执丢失时仍应沿用 Host 的未知操作核对流程。
-- [T3 驱动](../host/src/commonMain/kotlin/cc/unitmesh/autodev/host/delegation/T3AgentProvider.kt)要求明确项目、实例及模型。[HTTP 客户端](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/delegation/T3HttpClient.kt)接收宿主提供的 MCP 地址与有效 Bearer 令牌。生产 OAuth 登录、轮换和目标白名单由接入宿主负责。只支持独立新线程。失联后用原请求键找唯一线程的首轮。只交付最近 100 条内完整且属于原运行的助手正文。
+- [T3 驱动](../host/src/commonMain/kotlin/cc/unitmesh/autodev/host/delegation/T3AgentProvider.kt)要求明确项目、实例及模型。[HTTP 客户端](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/delegation/T3HttpClient.kt)接收宿主提供的 MCP 地址与有效 Bearer 令牌。生产 OAuth 登录、轮换和目标白名单由接入宿主负责。委派创建独立新线程。失联后用原请求键找唯一线程的首轮。只交付最近 100 条内完整且属于原运行的助手正文。
 - [本机 Codex](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/delegation/LocalCodexProvider.kt)使用只读沙箱、单次临时进程、显式模型和专属配置目录。宿主提供已配置的绝对可执行文件、工作区、独立 CODEX_HOME 和私有回执目录。保护数据库、配置与回执目录，后两者须在工作区外。成功退出且收到完整回合事件后，原子保存结果。取消只操作本实例持有的进程句柄。JVM 消失后可读取已落盘的完成回执。若此前没有留下完成回执，无法仅凭 PID 恢复控制，保留待核对。
-- 扩展通过宿主显式安装。当前没有新增默认 CLI 命令、远程 Worker 能力、产品配置页或会话切换。下文的直接会话、跨会话投递和界面投影属于后续设计。
+- 扩展通过宿主显式安装。直接会话使用独立入口，不会把打开历史或续聊的权限暴露给主 Agent。
+
+## 第二阶段如何打开已有会话
+
+[CLI](../cli/src/main/kotlin/cc/unitmesh/autodev/cli/External.kt) 直接调用宿主，跳过托管模型配置。先执行 `./gradlew :cli:installDist`。以下示例使用已有线程，配置目录和工作区必须已经存在。设置私有状态目录，每次切换账号、权限或运行配置时轮换版本。目录中会保存请求原文和已取回的回答。
+
+```sh
+cli=cli/build/install/autodev3/bin/autodev3
+export AUTODEV_EXTERNAL_STATE="$HOME/.autodev3/external"
+mkdir -p -m 700 "$AUTODEV_EXTERNAL_STATE"
+export AUTODEV_EXTERNAL_REVISION=v1
+
+# Codex 使用明确指定的独立配置，目录中应已有该工作区的持久线程
+export AUTODEV_EXTERNAL_CODEX_BIN="$(command -v codex)"
+export AUTODEV_EXTERNAL_CODEX_HOME=/path/to/dedicated-codex-home
+export AUTODEV_EXTERNAL_WORKSPACE=/path/to/repository
+driver=codex
+
+# 如使用 T3，改为 driver=t3，并由宿主注入下表的连接参数
+"$cli" external "$driver" list
+"$cli" external "$driver" open "$thread_id"
+# 从 open 的 ref.id 取得 chat_id，发送正文使用标准输入
+printf '%s' '接着说明上次的结论' | "$cli" external "$driver" send "$chat_id" request-1
+printf '%s' '给出支持这个结论的证据' | "$cli" external "$driver" send "$chat_id" request-2
+"$cli" external "$driver" history "$chat_id"
+"$cli" external "$driver" status "$chat_id" "$execution_id"
+```
+
+| 环境变量 | 来源和约束 |
+| --- | --- |
+| `AUTODEV_EXTERNAL_T3_URL`、`AUTODEV_EXTERNAL_T3_TOKEN` | 可信 T3 的 HTTPS 地址，路径为 `/mcp`。本机允许 `http://127.0.0.1:端口/mcp`。由宿主提供 OAuth Bearer，避免写进命令行和项目文件 |
+| `AUTODEV_EXTERNAL_T3_PROJECT`、`AUTODEV_EXTERNAL_T3_PROVIDER`、`AUTODEV_EXTERNAL_T3_MODEL` | 项目 ID、实例 ID 和模型 ID。可浏览项目内历史，续聊要求实例及模型匹配，拒绝只读和归档线程 |
+| `AUTODEV_EXTERNAL_LIMIT` | 可选，每页 1 到 100，默认 20。T3 按消息，Codex 按轮。将 `next` 追加到 list，将 `earlier` 追加到 history 读取更早的记录 |
+
+`open` 读取最近一页并绑定原生线程，不发消息。[共享会话接口](../host/src/commonMain/kotlin/cc/unitmesh/autodev/host/delegation/ConversationProvider.kt) 以 OPEN 授权历史访问，SEND 另行授权。来源、绑定版本和线程共同决定会话引用。同一会话按队首次序派发。宿主租约只约束共享同一个收件箱和会话引用的客户端，使用 Codex 时请避免其他进程同时写原生线程。
+
+`send` 输出两行 JSON。第一行是执行引用，第二行是本次观测，完整结果可用时包含 answer。重试同一消息须保持请求 ID 和正文不变。使用新的请求 ID 会新建一轮。`status` 查询既有执行，`refresh` 可派发排在队首的消息或重新观测，`cancel` 请求停止指定执行，三者参数相同。前一轮仍在运行时，CLI 返回 QUEUED，前一轮结束后对排队的执行调用 refresh。没有独立后台守护进程。若收到 UNCONFIRMED，先在原生端核对，宿主不会猜测最新一轮、自动重发或继续派发后续消息。T3 的远程审批仍由 T3 处理。
+
+[Codex 会话驱动](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/delegation/CodexConversationProvider.kt) 对指定目录使用 app-server。查看时只读取，发送前复核工作区、原线程 ID、空闲状态和只读沙箱。跨进程取消由持有运行的发送进程执行，确认前请保持该进程运行。强制关闭进程不能保证后台继续执行。未缓存结果按原生运行 ID 在最近 20 轮内查找，T3 在最近 100 条中查找，较早的内容可翻页查看。历史仅展示用户和助手文本，T3 截断内容标记 truncated。
 
 ### 验证与复现
 
 ```sh
-./gradlew :host:jvmTest --tests '*DelegationServiceTest' --tests '*T3AgentProviderTest'
+./gradlew :host:jvmTest --tests '*delegation.*'
 python3 docs/test-scripts/external-agent-lab.py
 ```
 
 [隔离实验](test-scripts/external-agent-lab.py)在 macOS 上使用 PATH 中的 T3 Code Beta 0.1.17 与 Codex CLI 0.179.0。启动本机 T3 服务，通过一次性配对和 OAuth 接入 MCP。两条路径分别使用隔离的 Codex 配置和 SQLite，模型端是本地 Responses 模拟服务。脚本核对记忆关闭和个人线程库隔离，结束后清理本次临时目录。原生运行计数依赖上述 T3 版本的本地投影表。
 
 [两个实机用例](../host/src/jvmTest/kotlin/cc/unitmesh/autodev/host/delegation/ExternalAgentLiveTest.kt)复用同一个调用方。接受首条请求后故意丢弃提交回执，关闭再打开委派数据库，同键重试并通过查询找回答复。随后发起另一项独立任务并取消。实测两条路径各产生一个完成和一个停止的原生运行，零重复派发。此实验重建的是委派服务与数据库连接，保留原生运行端和进程句柄。它没有验证真实模型推理、生产授权或整机断电。
+
+CLI 验证先用 Codex exec 创建持久线程，T3 复用委派已完成的线程。每一步均新开 CLI 进程。两轮追问各带一个随机标记，模拟端按收到的标记生成不同回复，检查后一轮输入含上一轮内容。再查原生历史、同键重试、跨页读取和第二客户端取消，复查前轮结果。测试覆盖真实协议、进程和数据库，模型端为模拟。
 
 ## 先决定谁运行这一轮
 
@@ -85,7 +125,7 @@ flowchart TB
   View --> Client
 ```
 
-建议先实现独立委派。直接对话在第二阶段接入同一服务，分流发生在编译托管配置和分配机器之前。保留 v1 托管会话，新增带版本的 `ExternalSessionSpec`，仅存主体、工作区、授权目标引用和策略版本。外部项目可以没有本地目录。已有 `spawn_agent` 继续创建托管子 Agent。[现有子 Agent 配置](../platform/src/main/kotlin/cc/unitmesh/autodev/platform/AgentConfig.kt) 默认开启一组工具，[stopAgent](../platform/src/main/kotlin/cc/unitmesh/autodev/platform/PlatformRuntime.kt#L732-L749) 会遍历子会话输入。外部派发要单独授权，取消范围只到指定执行。
+独立委派和直接对话已接入同一服务，分流发生在编译托管配置和分配机器之前。保留 v1 托管会话，新增带版本的 `ExternalSessionSpec`，仅存主体、工作区、授权目标引用和策略版本。外部项目可以没有本地目录。已有 `spawn_agent` 继续创建托管子 Agent。[现有子 Agent 配置](../platform/src/main/kotlin/cc/unitmesh/autodev/platform/AgentConfig.kt) 默认开启一组工具，[stopAgent](../platform/src/main/kotlin/cc/unitmesh/autodev/platform/PlatformRuntime.kt#L732-L749) 会遍历子会话输入。外部派发要单独授权，取消范围只到指定执行。
 
 | 位置 | 建议职责 | 保持的边界 |
 |---|---|---|
@@ -180,7 +220,7 @@ T3 是区分这些能力的例子。[上游 sendToThread](https://github.com/pin
 ### 建议分三步交付
 
 1. **独立委派，已实现。** 同一调用方接入 T3 直连与本机 Codex 进程。覆盖同键并发、提交后断线、服务重建、撤权、错误回执和精确取消。
-2. **直连会话。** 增加外部会话入口，支持发现已有线程、首轮、续聊、结果分页与多客户端重连。验证第二轮回执丢失不会重发、第一轮迟到不能覆盖第二轮。用真实 T3 和隔离的本机 Agent 分别验收，核对原生运行数量。只有本机任务回执的适配器继续只提供单次委派。
+2. **直连已有会话，已实现。** CLI 支持发现已有线程、打开、续聊、历史分页与多客户端重连。验证第二轮回执丢失不会重发、第一轮迟到不能覆盖第二轮。用真实 T3 和隔离的本机 Agent 分别验收，核对原生运行数量。只有本机任务回执的适配器继续只提供单次委派。
 3. **共享入口与扩展。** CLI、工作台和自动化复用宿主命令，分别授予权限。再按真实协议加入原生事件流、插话、审批回传和交接。AI Workforce 可先把任务入口对“唯一 Worker”的约束下沉为设备目标校验，复用现有 DelegationService，在保留原有来源权限的前提下逐项开放直连任务。
 
 评审的首要验收场景是用户委派后继续主对话，再向原线程追问，随后断线重连并取消第二轮。必须能证明首轮和第二轮各自只派发一次，原线程没有被整体停止，权限变化不会泄露原结果，且主对话不受外部等待阻塞。

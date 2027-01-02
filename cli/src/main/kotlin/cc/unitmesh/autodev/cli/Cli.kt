@@ -162,6 +162,7 @@ internal suspend fun runCli(
             }
             return runChecks(CheckArguments(args), out, shutdown)
         }
+        if (args.firstOrNull() == "external") return runExternal(args.drop(1), env, input, out)
         val cli = Arguments(args, input)
         if (cli.commandMode) return runPluginCommands(cli, out, err, shutdown)
         val config = modelConfig(env, cli.configFile)
