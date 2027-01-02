@@ -106,6 +106,8 @@ private fun resolveIntegrationTarget(
     settings.forEach { (key, value) -> merged[key] = value }
     // Apply inbound thread context only for the integration that produced it.
     if (thread?.str("integration_id") == integration.id) {
+        // Drop fixed reply-target fields first so a missing inbound value cannot keep a stale destination.
+        listOf("message_id", "thread_ts", "issue_number", "pull_number", "comment_id", "review_comment").forEach { merged.remove(it) }
         thread.forEach { (key, value) ->
             val text = (value as? JsonPrimitive)?.content
             if (key != "integration_id" && key != "kind" && !text.isNullOrBlank() && text != "null") merged[key] = value

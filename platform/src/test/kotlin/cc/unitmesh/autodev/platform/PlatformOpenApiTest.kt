@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class PlatformOpenApiTest {
@@ -72,6 +73,29 @@ class PlatformOpenApiTest {
         assertTrue(sse.containsKey("text/event-stream"))
         assertEquals("user_id", document.obj("components")!!.obj("schemas")!!.obj("Principal")!!.obj("properties")!!.keys.first { it == "user_id" })
         assertTrue("invocation_id" in document.obj("components")!!.obj("schemas")!!.obj("Invocation")!!.obj("properties")!!.keys)
+        val schemasObj = document.obj("components")!!.obj("schemas")!!
+        assertTrue("passed" in schemasObj.obj("VerifyRequest")!!.obj("properties")!!.keys)
+        assertFalse("outcome" in schemasObj.obj("VerifyRequest")!!.obj("properties")!!.keys)
+        assertTrue("token" in schemasObj.obj("AcceptInviteResponse")!!.obj("properties")!!.keys)
+        assertEquals(
+            "InputAck",
+            document.obj("paths")!!.obj("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs")!!
+                .obj("post")!!.obj("responses")!!.obj("200")!!.obj("content")!!
+                .obj("application/json")!!.obj("schema")!!.str("\$ref")!!.substringAfterLast("/"),
+        )
+        assertEquals(
+            "AcceptInviteResponse",
+            document.obj("paths")!!.obj("/api/v1/invitations/{id}/accept")!!
+                .obj("post")!!.obj("responses")!!.obj("200")!!.obj("content")!!
+                .obj("application/json")!!.obj("schema")!!.str("\$ref")!!.substringAfterLast("/"),
+        )
+        assertTrue(schemasObj.obj("Principal")!!.obj("properties")!!.obj("user_id")!!.bool("nullable") == true)
+        val destroy = document.obj("paths")!!.obj("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/destroy")!!.obj("post")!!
+        assertEquals(false, destroy.obj("requestBody")!!.bool("required"))
+        assertTrue(document.obj("paths")!!.obj("/daemon/v1/connect")!!.obj("post")!!.obj("requestBody") == null)
+        val download = document.obj("paths")!!.obj("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/artifacts/{artifact}")!!.obj("get")!!
+            .obj("responses")!!.obj("200")!!.obj("content")!!.obj("*/*")!!.obj("schema")!!
+        assertEquals("binary", download.str("format"))
 
         val catalog = platformJson.parseToJsonElement(client.get("/api/v1/provider-catalog").bodyAsText())
         assertTrue(catalog is JsonArray)

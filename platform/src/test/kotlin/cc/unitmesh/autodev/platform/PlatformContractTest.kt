@@ -167,6 +167,22 @@ class PlatformContractTest {
             setBody(discordBody)
         }
         assertEquals(HttpStatusCode.OK, discordLaunch.status)
+        val agentsAfterUser = store.list("agent", projectId = project).size
+        val botBody = """{"config":"${config2.str("id")}","content":"bot echo","author":{"id":"BOT","username":"discordbot","bot":true}}"""
+        val botTimestamp = "1710000001"
+        val botSigner = java.security.Signature.getInstance("Ed25519")
+        botSigner.initSign(discordKeys.private)
+        botSigner.update((botTimestamp + botBody).toByteArray())
+        val botSignature = botSigner.sign().joinToString("") { "%02x".format(it) }
+        val botLaunch = client.post("/api/v1/orgs/$org/projects/$project/integrations/${discord.str("id")}/events") {
+            header("X-Signature-Ed25519", botSignature)
+            header("X-Signature-Timestamp", botTimestamp)
+            contentType(ContentType.Application.Json)
+            setBody(botBody)
+        }
+        assertEquals(HttpStatusCode.OK, botLaunch.status)
+        assertTrue(botLaunch.bodyAsText().contains("self_authored"))
+        assertEquals(agentsAfterUser, store.list("agent", projectId = project).size)
 
         val parsed = Integrations.parse("discord_thread", platformJson.parseToJsonElement("""{"content":"hi","author":{"id":"1","username":"a"}}""").jsonObject)
         assertEquals("hi", parsed.text)

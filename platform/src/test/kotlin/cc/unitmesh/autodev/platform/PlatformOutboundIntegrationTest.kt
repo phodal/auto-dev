@@ -455,6 +455,100 @@ class PlatformOutboundIntegrationTest {
         assertFalse(messageCommand.text.contains("token"), messageCommand.text)
     }
 
+    @Test fun inboundReplyClearsStaleFixedTargetFields() {
+        FakeProvider().use { fake ->
+            withRuntime("outbound-stale-target", allowPrivate = true) { fixture ->
+                val discord = fixture.configured("discordbot", "discord_thread", jsonOf(
+                    "secret_id" to fixture.tokenSecret("discord-bot-token", fake.host),
+                    "channel_id" to "999",
+                    "message_id" to "stale-msg",
+                    "api_base" to fake.base,
+                ))
+                val parsed = Integrations.parse(
+                    "discord_thread",
+                    platformJson.parseToJsonElement(
+                        """{"id":"interaction-6","type":2,"token":"tok","channel_id":"999","data":{"name":"ask"}}""",
+                    ).jsonObject,
+                )
+                val config = fixture.service.createConfig(
+                    fixture.owner, fixture.project,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""",
+                    "json",
+                )
+                val launched = runBlocking {
+                    fixture.runtime.launch(
+                        fixture.owner, fixture.project, config.str("id"), null, "",
+                        parsed.actor,
+                        parsed.thread?.let { JsonObject(it + ("integration_id" to kotlinx.serialization.json.JsonPrimitive(discord.id))) },
+                    )
+                }
+                val agent = fixture.store.get("agent", launched.str("id")!!)!!
+                runBlocking { fixture.runtime.postIntegration(discord, "slash-reply", agent) }
+                assertTrue(fake.discordBody.get().contains("slash-reply"), fake.discordBody.get())
+                assertFalse(fake.discordBody.get().contains("stale-msg"), fake.discordBody.get())
+                assertFalse(fake.discordBody.get().contains("message_reference"), fake.discordBody.get())
+
+                val github = fixture.configured("reviews", "github_pr", jsonOf(
+                    "secret_id" to fixture.tokenSecret("github-token", fake.host),
+                    "owner" to "acme",
+                    "repo" to "app",
+                    "issue_number" to "7",
+                    "api_base" to fake.base,
+                ))
+                val push = Integrations.parse(
+                    "github_pr",
+                    platformJson.parseToJsonElement(
+                        """{"repository":{"name":"other","owner":{"login":"fork"}},"sender":{"login":"octo"}}""",
+                    ).jsonObject,
+                )
+                val githubLaunch = runBlocking {
+                    fixture.runtime.launch(
+                        fixture.owner, fixture.project, config.str("id"), null, "",
+                        push.actor,
+                        push.thread?.let { JsonObject(it + ("integration_id" to kotlinx.serialization.json.JsonPrimitive(github.id))) },
+                    )
+                }
+                val githubAgent = fixture.store.get("agent", githubLaunch.str("id")!!)!!
+                val missingIssue = assertFailsWith<PlatformException> {
+                    runBlocking { fixture.runtime.postIntegration(github, "should-not-comment", githubAgent) }
+                }
+                assertEquals(400, missingIssue.status)
+                assertEquals("", fake.githubPath.get())
+            }
+        }
+    }
+
+    @Test fun selfAuthoredIntegrationEventsAreDetected() {
+        assertTrue(
+            Integrations.isSelfAuthored(
+                "slack_thread",
+                platformJson.parseToJsonElement("""{"event":{"text":"bot reply","bot_id":"B1","subtype":"bot_message"}}""").jsonObject,
+                jsonOf(),
+            ),
+        )
+        assertTrue(
+            Integrations.isSelfAuthored(
+                "discord_thread",
+                platformJson.parseToJsonElement("""{"content":"bot reply","author":{"id":"D9","username":"bot","bot":true}}""").jsonObject,
+                jsonOf(),
+            ),
+        )
+        assertTrue(
+            Integrations.isSelfAuthored(
+                "github_pr",
+                platformJson.parseToJsonElement("""{"comment":{"body":"pat reply"},"sender":{"login":"release-bot","type":"User"}}""").jsonObject,
+                jsonOf("account_login" to "release-bot"),
+            ),
+        )
+        assertFalse(
+            Integrations.isSelfAuthored(
+                "github_pr",
+                platformJson.parseToJsonElement("""{"comment":{"body":"human"},"sender":{"login":"octo","type":"User"}}""").jsonObject,
+                jsonOf("account_login" to "release-bot"),
+            ),
+        )
+    }
+
     @Test fun threadContextIsBoundToSourceIntegration() {
         FakeProvider().use { fake ->
             withRuntime("outbound-cross-int", allowPrivate = true) { fixture ->

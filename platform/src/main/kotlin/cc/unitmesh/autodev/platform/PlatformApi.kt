@@ -471,6 +471,11 @@ fun Application.platformApi(
                 call.respond(jsonOf("challenge" to (body.str("challenge") ?: "")))
                 return@post
             }
+            val settings = integration.data.obj("settings") ?: JsonObject(emptyMap())
+            if (Integrations.isSelfAuthored(kind.ifBlank { "custom" }, body, settings)) {
+                call.respond(jsonOf("ignored" to true, "reason" to "self_authored"))
+                return@post
+            }
             val parsed = Integrations.parse(integration.data.str("kind") ?: "custom", body)
             val principal = Principal("org", integration.orgId!!, integration.orgId, null, "admin")
             val launched = runtime.launch(

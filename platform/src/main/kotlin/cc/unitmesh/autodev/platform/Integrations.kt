@@ -120,6 +120,38 @@ object Integrations {
         return body.str("text") ?: body.toString()
     }
 
+    fun isSelfAuthored(kind: String, body: JsonObject, settings: JsonObject): Boolean {
+        val configured = listOf("bot_user_id", "bot_id", "bot_login", "account_login")
+            .mapNotNull { settings.str(it)?.takeIf { value -> value.isNotBlank() } }
+            .toSet()
+        return when (kind) {
+            "slack_thread", "slack" -> {
+                val event = body.obj("event") ?: body
+                if (!event.str("bot_id").isNullOrBlank() || !body.str("bot_id").isNullOrBlank()) return true
+                if (event.str("subtype") == "bot_message" || body.str("subtype") == "bot_message") return true
+                listOfNotNull(event.str("user"), event.str("bot_id"), body.str("user"), body.str("bot_id"))
+                    .any { it in configured }
+            }
+            "discord_thread", "discord" -> {
+                val authors = listOfNotNull(
+                    body.obj("author"),
+                    body.obj("member")?.obj("user"),
+                    body.obj("user"),
+                    body.obj("d")?.obj("author"),
+                )
+                if (authors.any { it.bool("bot") == true }) return true
+                authors.mapNotNull { it.str("id") }.any { it in configured }
+            }
+            "github_pr", "github" -> {
+                val sender = body.obj("sender")
+                if (sender?.str("type").equals("Bot", ignoreCase = true)) return true
+                val login = sender?.str("login")
+                login != null && login in configured
+            }
+            else -> false
+        }
+    }
+
     fun isDiscordInteraction(body: JsonObject): Boolean {
         if (body.str("token").isNullOrBlank() && body.obj("data") == null) return false
         val type = body.int("type") ?: body.str("type")?.toIntOrNull()
