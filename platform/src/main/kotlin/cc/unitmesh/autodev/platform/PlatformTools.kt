@@ -25,8 +25,9 @@ class PlatformTools(
     private val service: PlatformService,
     private val runtime: PlatformRuntime,
     private val http: HttpFetch,
+    private val searchUrl: String = System.getenv("AUTODEV4_SEARCH_URL") ?: "https://html.duckduckgo.com/html/",
 ) {
-    fun registrations(agent: Record, compiled: CompiledAgentConfig): List<Registration> {
+    suspend fun registrations(agent: Record, compiled: CompiledAgentConfig): List<Registration> {
         val tools = mutableListOf<Registration>()
         fun add(name: String, effect: Effect, tool: AgentTool) {
             val policy = compiled.tools[name] ?: return
@@ -40,7 +41,7 @@ class PlatformTools(
         })
         add("web_search", Effect.READ, platformTool("web_search", "Search the public web") { args ->
             val query = args.str("query") ?: error("query is required")
-            val url = "https://html.duckduckgo.com/html/?q=" + java.net.URLEncoder.encode(query, Charsets.UTF_8)
+            val url = searchUrl.trimEnd('/') + "/?q=" + java.net.URLEncoder.encode(query, Charsets.UTF_8)
             val (_, body) = http.get(url)
             body.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").take(8_192)
         })

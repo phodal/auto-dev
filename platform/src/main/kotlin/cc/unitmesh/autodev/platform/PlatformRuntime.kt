@@ -69,33 +69,134 @@ class PlatformRuntime(
         return service.store.get("agent", agentId)!!.data
     }
 
-    suspend fun submit(principal: Principal, projectId: String, agentId: String, requestId: String, text: String, mode: String, actor: JsonObject? = null, attachments: List<JsonObject> = emptyList()): JsonObject {
+    suspend fun submit(
+        principal: Principal,
+        projectId: String,
+        agentId: String,
+        requestId: String,
+        text: String,
+        mode: String,
+        actor: JsonObject? = null,
+        attachments: List<JsonObject> = emptyList(),
+        deliverAt: Long? = null,
+    ): JsonObject {
         val agent = agent(principal, projectId, agentId)
         val imageNotes = attachments.map { attachment ->
             val bytes = java.util.Base64.getDecoder().decode(attachment.str("content_base64") ?: "")
-            val id = putArtifact(agent, attachment.str("name") ?: "attachment", bytes, attachment.str("content_type") ?: "application/octet-stream")
-            "[attachment $id ${attachment.str("name") ?: "file"} ${attachment.str("content_type") ?: ""}]"
+            val contentType = attachment.str("content_type") ?: "application/octet-stream"
+            val id = putArtifact(agent, attachment.str("name") ?: "attachment", bytes, contentType)
+            val inline = if (contentType.startsWith("image/") && bytes.size <= 32_768) {
+                " data:${contentType};base64,${attachment.str("content_base64")}"
+            } else ""
+            "[attachment $id ${attachment.str("name") ?: "file"} $contentType$inline]"
         }
         val spoken = (listOf(text) + imageNotes).filter { it.isNotBlank() }.joinToString("\n")
         val payload = if (actor == null) spoken else "[${actor.str("display_name") ?: actor.str("provider_user_id")}] $spoken"
-        if (mode == "steering") {
-            service.store.put("steer", requestId, jsonOf("agent_id" to agentId, "text" to payload, "state" to "queued"), agent.orgId, projectId)
+        val scheduled = deliverAt != null && deliverAt > System.currentTimeMillis()
+        val state = if (scheduled) "scheduled" else "queued"
+        service.store.put("input", requestId, buildJsonObject {
+            put("id", requestId)
+            put("agent_id", agentId)
+            put("text", payload)
+            put("mode", mode)
+            put("state", state)
+            put("principal", agent.data.str("principal"))
+            if (deliverAt != null) put("deliver_at", deliverAt)
+            actor?.let { put("actor", it) }
+        }, agent.orgId, projectId)
+        event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to mode, "actor" to actor, "state" to state))
+        if (!scheduled && (mode == "steering" || !busy(agent))) {
+            return deliverInput(agent, requestId)
         }
-        val view = supervisor.submit(agentId, agent.data.str("principal")!!, requestId, payload)
+        return jsonOf("request_id" to requestId, "status" to state.uppercase(), "agent_id" to agentId)
+    }
+
+    suspend fun cancelInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+        if (input.data.str("state") !in setOf("queued", "scheduled")) throw PlatformException(409, "Only queued or scheduled inputs can be canceled")
+        val data = JsonObject(input.data + ("state" to JsonPrimitive("canceled")))
+        service.store.put("input", requestId, data, input.orgId, projectId)
+        return jsonOf("id" to requestId, "state" to "canceled")
+    }
+
+    suspend fun promoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be promoted")
+        service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("steering"))), input.orgId, projectId)
+        return deliverInput(agent, requestId)
+    }
+
+    suspend fun demoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
+        agent(principal, projectId, agentId)
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be demoted")
+        val data = JsonObject(input.data + ("mode" to JsonPrimitive("queued")))
+        service.store.put("input", requestId, data, input.orgId, projectId)
+        return jsonOf("id" to requestId, "mode" to "queued")
+    }
+
+    suspend fun drainOnce(): Int {
+        var handled = supervisor.drainOnce()
+        handled += deliverReadyInputs()
+        handled += supervisor.drainOnce()
+        return handled
+    }
+
+    suspend fun deliverReadyInputs(now: Long = System.currentTimeMillis()): Int {
+        var handled = 0
+        service.store.list("input").filter { it.data.str("state") == "scheduled" && (it.data.long("deliver_at") ?: Long.MAX_VALUE) <= now }
+            .forEach { input ->
+                service.store.put("input", input.id, JsonObject(input.data + ("state" to JsonPrimitive("queued"))), input.orgId, input.projectId)
+            }
+        service.store.list("agent").forEach { agent ->
+            val pending = service.store.list("input", projectId = agent.projectId)
+                .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "queued" }
+                .sortedBy { it.updatedAt }
+            val next = pending.firstOrNull { it.data.str("mode") == "steering" } ?: pending.firstOrNull()
+            if (next != null && (next.data.str("mode") == "steering" || !busy(agent))) {
+                deliverInput(agent, next.id)
+                handled++
+            }
+        }
+        return handled
+    }
+
+    private suspend fun deliverInput(agent: Record, requestId: String): JsonObject {
+        val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
+        val payload = input.data.str("text").orEmpty()
+        val view = supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
             ?: throw PlatformException(404, "Agent session is not provisioned")
-        service.store.put("input", requestId, jsonOf("id" to requestId, "agent_id" to agentId, "text" to payload, "mode" to mode, "state" to "queued"), agent.orgId, projectId)
-        event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to mode, "actor" to actor))
-        exportTrace(agentId)
-        recordUsage(agent.orgId!!, projectId, agentId, 0.001)
-        return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agentId)
+        service.store.put("input", requestId, JsonObject(input.data + ("state" to JsonPrimitive("delivered"))), agent.orgId, agent.projectId)
+        exportTrace(agent.id)
+        recordUsage(agent.orgId!!, agent.projectId!!, agent.id, 0.001)
+        return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agent.id)
+    }
+
+    private suspend fun busy(agent: Record): Boolean {
+        val principal = agent.data.str("principal") ?: return false
+        return service.store.list("input", projectId = agent.projectId)
+            .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
+            .any { input ->
+                val status = supervisor.status(agent.id, principal, input.id)?.status
+                status != null && status !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")
+            }
     }
 
     suspend fun changeConfig(principal: Principal, projectId: String, agentId: String, configId: String): JsonObject {
         val agent = agent(principal, projectId, agentId)
         service.ownedProject(projectId, "config", configId)
-        val data = JsonObject(agent.data + ("config_id" to JsonPrimitive(configId)))
+        val config = service.store.get("config", configId) ?: throw PlatformException(404, "Config not found")
+        val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
+        val data = JsonObject(agent.data + mapOf(
+            "config_id" to JsonPrimitive(configId),
+            "instruction" to JsonPrimitive(compiled.instruction),
+        ))
         service.store.put("agent", agentId, data, agent.orgId, projectId)
-        event(projectId, agentId, "config_change", jsonOf("config_id" to configId))
+        event(projectId, agentId, "config_change", jsonOf("config_id" to configId, "instruction" to compiled.instruction, "model" to compiled.model))
         return data
     }
 
@@ -111,7 +212,8 @@ class PlatformRuntime(
         registrations += Registration(createGrepTool(env.search), Effect.READ, "1")
         if (compiled.tools["write"]?.enabled == true) registrations += Registration(createWriteTool(env.files), Effect.WRITE, "1")
         registrations += tools.registrations(agent, compiled).filter { registration ->
-            compiled.tools[registration.tool.name]?.deferred != true || registration.tool.name == "tool_search"
+            val policy = compiled.tools[registration.tool.name]
+            registration.tool.name.startsWith("mcp__") || policy?.deferred != true || registration.tool.name == "tool_search"
         }
         val model = resolveModel(agent.orgId!!, compiled)
         val stream = streamOverride ?: resolveStream(agent.orgId!!, model)
@@ -334,22 +436,49 @@ class PlatformRuntime(
         return data
     }
 
-    fun mcpTools(agent: Record, server: String, config: JsonObject): List<cc.unitmesh.autodev.agent.AgentTool> {
+    suspend fun mcpTools(agent: Record, server: String, config: JsonObject): List<cc.unitmesh.autodev.agent.AgentTool> {
         val url = config.str("url") ?: return emptyList()
-        return listOf(platformTool("mcp__${server}__proxy", "Call MCP server $server") { args ->
-            val auth = config.obj("auth")
-            val secretId = auth?.str("secret_id")
-            val raw = secretId?.let { service.secretValue(agent.orgId!!, it) }
-            val token = if (auth?.str("type") == "oauth" && raw != null) {
-                runCatching { platformJson.parseToJsonElement(raw).jsonObject.str("access_token") }.getOrNull() ?: raw
-            } else raw
-            val headers = if (token == null) emptyMap() else mapOf("Authorization" to "Bearer $token")
-            val body = buildJsonObject {
-                put("jsonrpc", "2.0"); put("id", 1); put("method", args.str("method") ?: "tools/call")
-                put("params", args)
+        val headers = mcpHeaders(agent, config)
+        val listed = runCatching {
+            http.postJson(url, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", headers, service.allowPrivateNetwork).second
+        }.getOrNull()
+        val remote = listed?.let { body ->
+            runCatching {
+                platformJson.parseToJsonElement(body).jsonObject.obj("result")?.arr("tools")
+                    ?.map { it.jsonObject } ?: emptyList()
+            }.getOrDefault(emptyList())
+        }.orEmpty()
+        if (remote.isEmpty()) {
+            return listOf(platformTool("mcp__${server}__proxy", "Call MCP server $server") { args ->
+                callMcp(agent, url, config, args.str("method") ?: "tools/call", args)
+            })
+        }
+        return remote.map { tool ->
+            val name = tool.str("name") ?: "tool"
+            platformTool("mcp__${server}__$name", tool.str("description") ?: name) { args ->
+                callMcp(agent, url, config, "tools/call", buildJsonObject {
+                    put("name", name)
+                    put("arguments", args)
+                })
             }
-            http.postJson(url, body.toString(), headers, service.allowPrivateNetwork).second
-        })
+        }
+    }
+
+    private fun mcpHeaders(agent: Record, config: JsonObject): Map<String, String> {
+        val auth = config.obj("auth") ?: return emptyMap()
+        val secretId = auth.str("secret_id") ?: return emptyMap()
+        val raw = service.secretValue(agent.orgId!!, secretId)
+        val token = if (auth.str("type") == "oauth") {
+            runCatching { platformJson.parseToJsonElement(raw).jsonObject.str("access_token") }.getOrNull() ?: raw
+        } else raw
+        return mapOf("Authorization" to "Bearer $token")
+    }
+
+    private suspend fun callMcp(agent: Record, url: String, config: JsonObject, method: String, params: JsonObject): String {
+        val body = buildJsonObject {
+            put("jsonrpc", "2.0"); put("id", 1); put("method", method); put("params", params)
+        }
+        return http.postJson(url, body.toString(), mcpHeaders(agent, config), service.allowPrivateNetwork).second
     }
 
     fun postIntegration(integration: Record, text: String): String {
@@ -416,10 +545,12 @@ class PlatformRuntime(
                     }
                     else -> error("machine_sources entries need machine_name or machine_pool_name")
                 }
+                if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine ${machine.id} is disabled")
                 bound += machine
             }
         }
         val current = bound.first()
+        if (current.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine ${current.id} is disabled")
         if (current.data.str("source_kind") == "byo" && !service.machines.isOnline(current.id)) {
             throw PlatformException(409, "Machine ${current.id} is offline")
         }
@@ -432,6 +563,7 @@ class PlatformRuntime(
         val bound = listMachines(agent).any { it.str("machine_id") == machineId }
         if (!bound) throw PlatformException(404, "Machine is not bound")
         val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
+        if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine $machineId is disabled")
         if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machineId)) {
             throw PlatformException(409, "Machine $machineId is offline")
         }

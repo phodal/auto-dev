@@ -83,7 +83,7 @@ class PlatformCapabilitiesTest {
             """{"text":"see image","attachments":[{"name":"shot.png","content_type":"image/png","content_base64":"$image"}]}""",
         )
         assertEquals(HttpStatusCode.OK, input.status)
-        runtime.supervisor.drainOnce()
+        runtime.drainOnce()
         val events = client.get("/api/v1/orgs/$org/projects/$project/agents/$agentId/events") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }.bodyAsText()

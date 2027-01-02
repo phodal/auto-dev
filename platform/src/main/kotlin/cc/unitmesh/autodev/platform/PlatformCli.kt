@@ -22,10 +22,8 @@ suspend fun platformCli(args: List<String>) {
         when (args.firstOrNull()) {
             "login" -> {
                 val base = args.getOrElse(1) { "http://127.0.0.1:8080" }
-                print("email: ")
-                val email = readln()
-                print("password: ")
-                val password = readln()
+                val email = args.getOrNull(2) ?: run { print("email: "); readln() }
+                val password = args.getOrNull(3) ?: run { print("password: "); readln() }
                 val body = client.post("$base/api/v1/login") {
                     contentType(ContentType.Application.Json)
                     setBody("""{"email":"$email","password":"$password"}""")

@@ -43,7 +43,7 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
             }
             val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
             val result = try {
-                execute(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process)
+                executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process)
             } catch (failure: Exception) {
                 buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
             }
@@ -58,7 +58,7 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
     }
 }
 
-private suspend fun execute(
+internal suspend fun executeDaemonJob(
     kind: String,
     payload: JsonObject,
     files: JvmFileOperations,

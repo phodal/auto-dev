@@ -62,7 +62,7 @@ class PlatformApiTest {
         }
         assertEquals(HttpStatusCode.OK, launched.status)
         val agentId = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject.str("id")!!
-        runtime.supervisor.drainOnce()
+        runtime.drainOnce()
         val events = client.get("/api/v1/orgs/$org/projects/$project/agents/$agentId/events") {
             header(HttpHeaders.Authorization, "Bearer $token")
         }

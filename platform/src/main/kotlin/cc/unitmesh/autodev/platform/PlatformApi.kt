@@ -56,6 +56,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             call.respond(service.login(body.str("email")!!, body.str("password")!!))
         }
         get("/api/v1/me") { call.respond(service.me(service.authenticate(call.request.header(HttpHeaders.Authorization)))) }
+        post("/api/v1/me/api-keys") {
+            val principal = service.authenticate(call.request.header(HttpHeaders.Authorization))
+            call.respond(service.issuePersonalKey(principal, call.receive<JsonObject>().str("name") ?: "personal"))
+        }
         get("/api/v1/provider-catalog") {
             call.respond(JsonArray(listOf(
                 jsonOf("name" to "openai", "api" to "openai-completions"),
@@ -124,6 +128,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(service.createMachine(principal, call.receive<JsonObject>().str("name")!!))
         }
+        post("/api/v1/orgs/{org}/machines/{id}/disable") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(service.disableMachine(principal, call.parameters["id"]!!))
+        }
         get("/api/v1/orgs/{org}/machines") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(JsonArray(service.store.list("machine", principal.orgId).map { machine ->
@@ -178,6 +186,11 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             service.owned(principal, "skill", call.parameters["id"]!!)
             call.respond(JsonArray(service.store.list("skill_revision", principal.orgId).filter { it.data.str("id") == call.parameters["id"] }.map { it.data }))
         }
+        post("/api/v1/orgs/{org}/skills/{id}") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(service.updateSkill(principal, call.parameters["id"]!!, body.str("description"), body.str("body")))
+        }
         post("/api/v1/orgs/{org}/projects/{project}/agents") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
@@ -191,7 +204,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text") ?: "", body.str("delivery_mode") ?: "queued", body.obj("actor"), body.arr("attachments").map { it.jsonObject }))
+            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text") ?: "", body.str("delivery_mode") ?: "queued", body.obj("actor"), body.arr("attachments").map { it.jsonObject }, body.long("deliver_at")))
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -201,23 +214,17 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/cancel") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             service.project(principal, call.parameters["project"]!!)
-            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
-            service.store.put("input", input.id, JsonObject(input.data + ("state" to JsonPrimitive("canceled"))), input.orgId, input.projectId)
-            call.respond(jsonOf("id" to input.id, "state" to "canceled"))
+            call.respond(runtime.cancelInput(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["input"]!!))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/promote_to_steering") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             service.project(principal, call.parameters["project"]!!)
-            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
-            service.store.put("input", input.id, JsonObject(input.data + ("mode" to JsonPrimitive("steering"))), input.orgId, input.projectId)
-            call.respond(jsonOf("id" to input.id, "mode" to "steering"))
+            call.respond(runtime.promoteInput(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["input"]!!))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/demote_to_queued") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             service.project(principal, call.parameters["project"]!!)
-            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
-            service.store.put("input", input.id, JsonObject(input.data + ("mode" to JsonPrimitive("queued"))), input.orgId, input.projectId)
-            call.respond(jsonOf("id" to input.id, "mode" to "queued"))
+            call.respond(runtime.demoteInput(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["input"]!!))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -404,6 +411,16 @@ private fun consoleHtml() = """
 <h2>待处理交互</h2>
 <pre id="interactions"></pre>
 <button onclick="approve()">批准第一条</button>
+<h2>工具调用</h2>
+<pre id="tools"></pre>
+<h2>机器</h2>
+<button onclick="addMachine()">登记本机</button>
+<pre id="machines"></pre>
+<h2>密钥</h2>
+<input id="secretName" placeholder="名称">
+<input id="secretValue" placeholder="值">
+<button onclick="addSecret()">保存密钥</button>
+<pre id="secrets"></pre>
 <script>
 let token='', org='', project='', agent='';
 async function api(path, body){
@@ -430,6 +447,15 @@ async function refresh(){
   if(!agent) return;
   events.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/agents/'+agent+'/events'),null,2);
   interactions.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/interactions'),null,2);
+  tools.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/tool-calls'),null,2);
+  machines.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines'),null,2);
+}
+async function addMachine(){
+  status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines',{name:'console-machine'}),null,2);
+  await refresh();
+}
+async function addSecret(){
+  status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/secrets',{name:secretName.value,value:secretValue.value}),null,2);
 }
 async function approve(){
   const items = await api('/api/v1/orgs/'+org+'/projects/'+project+'/interactions');
@@ -449,7 +475,11 @@ private fun openApi() = """
 "/api/v1/login":{"post":{"summary":"Login"}},
 "/api/v1/orgs/{org}/projects/{project}/agents":{"post":{"summary":"Launch an agent"}},
 "/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs":{"post":{"summary":"Send input"}},
+"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config":{"post":{"summary":"Change a running agent config"}},
 "/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve":{"post":{"summary":"Resolve an interaction"}},
+"/api/v1/orgs/{org}/machines":{"post":{"summary":"Register a BYO machine"}},
+"/api/v1/orgs/{org}/secrets":{"post":{"summary":"Create a secret"}},
+"/api/v1/orgs/{org}/projects/{project}/webhooks":{"post":{"summary":"Create an event webhook"}},
 "/mcp":{"post":{"summary":"Platform MCP server"}},
 "/daemon/v1/poll":{"post":{"summary":"Machine daemon poll"}}
 }}

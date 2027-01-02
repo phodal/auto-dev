@@ -311,6 +311,37 @@ class PlatformService(
         return jsonOf("token" to token, "name" to name)
     }
 
+    fun issuePersonalKey(principal: Principal, name: String): JsonObject {
+        val userId = principal.userId ?: throw PlatformException(403, "Personal keys require a user login")
+        val token = issueKey("user", userId, principal.orgId, name)
+        return jsonOf("token" to token, "name" to name, "kind" to "user")
+    }
+
+    fun updateSkill(principal: Principal, skillId: String, description: String?, body: String?): JsonObject {
+        val skill = owned(principal, "skill", skillId)
+        val revision = newId("skr")
+        val data = JsonObject(skill.data + mapOf(
+            "description" to JsonPrimitive(description ?: skill.data.str("description").orEmpty()),
+            "body" to JsonPrimitive(body ?: skill.data.str("body").orEmpty()),
+            "revision" to JsonPrimitive(revision),
+        ))
+        store.put("skill", skillId, data, principal.orgId, skill.projectId)
+        store.put("skill_revision", revision, data, principal.orgId, skill.projectId)
+        return jsonOf("id" to skillId, "name" to data.str("name"), "description" to data.str("description"), "revision" to revision)
+    }
+
+    fun disableMachine(principal: Principal, machineId: String): JsonObject {
+        requireAdmin(principal)
+        val machine = owned(principal, "machine", machineId)
+        machines.markOffline(machineId)
+        val data = JsonObject(machine.data + mapOf(
+            "lifecycle_state" to JsonPrimitive("disabled"),
+            "connection_state" to JsonPrimitive("offline"),
+        ))
+        store.put("machine", machineId, data, principal.orgId)
+        return JsonObject(data.filterKeys { it != "token_hash" })
+    }
+
     fun project(principal: Principal, projectId: String): Record {
         val project = store.get("project", projectId) ?: throw PlatformException(404, "Project not found")
         if (project.orgId != principal.orgId) throw PlatformException(404, "Project not found")
@@ -349,11 +380,4 @@ class PlatformService(
     private fun publicSecret(data: JsonObject) = jsonOf(
         "id" to data.str("id"), "name" to data.str("name"), "kind" to data.str("kind"), "version" to data.int("version"),
     )
-}
-
-internal fun nextCron(cron: String, timezone: String, now: Long = System.currentTimeMillis()): Long {
-    // Five-field cron is stored for operators. The maintenance loop treats a due timestamp as the trigger.
-    require(cron.trim().split(Regex("\\s+")).size == 5) { "Cron must have five fields" }
-    require(timezone.isNotBlank())
-    return now + 60_000
 }

@@ -35,7 +35,12 @@ fun main(args: Array<String>) = runBlocking {
     val http = HttpFetch(options.allowPrivate)
     val maintenance = Maintenance(service, runtime, http)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    scope.launch { runtime.supervisor.run { _, _ -> } }
+    scope.launch {
+        while (true) {
+            runtime.drainOnce()
+            kotlinx.coroutines.delay(250)
+        }
+    }
     scope.launch { maintenance.run() }
     val server = embeddedServer(CIO, host = options.host, port = options.port) { platformApi(service, runtime) }
     server.start(wait = false)

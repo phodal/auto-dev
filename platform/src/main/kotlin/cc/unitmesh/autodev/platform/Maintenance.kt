@@ -19,9 +19,11 @@ class Maintenance(
 
     suspend fun runOnce(now: Long = System.currentTimeMillis()) {
         enqueueWebhooks()
+        runtime.deliverReadyInputs(now)
         service.store.list("machine").forEach { machine ->
             if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id, now)) {
                 service.machines.markOffline(machine.id)
+                service.store.put("machine", machine.id, kotlinx.serialization.json.JsonObject(machine.data + ("connection_state" to JsonPrimitive("offline"))), machine.orgId)
             }
         }
         service.store.list("schedule").filter { it.data.str("state") == "scheduled" && (it.data.long("due_at") ?: Long.MAX_VALUE) <= now }

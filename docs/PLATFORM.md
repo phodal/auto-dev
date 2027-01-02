@@ -49,6 +49,7 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 
 ```sh
 "$AUTODEV4_PLATFORM" cli login http://127.0.0.1:8080
+# 非交互：cli login http://127.0.0.1:8080 owner@example.com password
 "$AUTODEV4_PLATFORM" cli launch agent.json "检查仓库"
 "$AUTODEV4_PLATFORM" cli chat <agent-id>
 ```
@@ -57,7 +58,7 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 
 Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。超过 50KB 的抓取结果会存成 artifact，并返回预览。
 
-一个 Agent 可以绑定多台机器。`machine_sources` 里的自带机器和机器池必须先 grant 给项目。`switch_machine` 切换当前机器；目标离线时显式失败。输入可以带图片或其他附件，平台把它们存成 artifact，并在提示中给出引用。
+一个 Agent 可以绑定多台机器。`machine_sources` 里的自带机器和机器池必须先 grant 给项目。`switch_machine` 切换当前机器；目标离线时显式失败。输入可以带图片或其他附件，平台把它们存成 artifact，并在提示中给出引用。小于 32KB 的图片会以内联 data URL 交给模型。
 
 自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
 
@@ -67,4 +68,4 @@ Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并
 
 ## 验收范围
 
-`:platform:test` 覆盖初始化、密钥不回显、配置编译、机器握手、MCP 列表和 SSRF 拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，Bedrock 由平台注入 Converse + SigV4 流。
+`:platform:test` 覆盖初始化、个人与组织 API Key、密钥轮换、grant、离线机器拒绝、配置热更新、输入排队/插话/取消/定时、记忆读写、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程、自定义工具、提问、always_ask、always_deny、MCP 客户端、子 Agent、Webhook、事件流、预算拦截和 Bedrock 签名。`:worker:test` 覆盖守护进程的文件与进程作业。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队，取消只作用于尚未投递的输入。
