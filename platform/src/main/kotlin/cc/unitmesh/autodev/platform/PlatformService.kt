@@ -112,7 +112,7 @@ class PlatformService(
     }
 
     fun createProject(principal: Principal, name: String, sourceRepo: String? = null): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val projectId = newId("proj")
         val normalized = sourceRepo?.let(::normalizeSourceRepo)
         val data = jsonOf("id" to projectId, "org_id" to principal.orgId, "name" to name, "source_repo" to normalized)
@@ -129,7 +129,7 @@ class PlatformService(
     }
 
     fun invite(principal: Principal, email: String, role: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val id = newId("inv")
         val data = jsonOf("id" to id, "org_id" to principal.orgId, "email" to email.lowercase(), "role" to role, "state" to "pending")
         store.put("invitation", id, data, principal.orgId)
@@ -171,7 +171,7 @@ class PlatformService(
         kind: String = "generic",
         allowedHosts: List<String> = emptyList(),
     ): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val id = newId("sec")
         val data = buildJsonObject {
             put("id", id)
@@ -186,12 +186,12 @@ class PlatformService(
     }
 
     fun listSecrets(principal: Principal): List<JsonObject> {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         return store.list("secret", principal.orgId).map { publicSecret(it.data) }
     }
 
     fun updateSecret(principal: Principal, secretId: String, allowedHosts: List<String>): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         owned(principal, "secret", secretId)
         val updated = store.update("secret", secretId) { current ->
             JsonObject(current.data + ("allowed_hosts" to kotlinx.serialization.json.JsonArray(allowedHosts.map { JsonPrimitive(it) })))
@@ -200,7 +200,7 @@ class PlatformService(
     }
 
     fun rotateSecret(principal: Principal, secretId: String, value: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         owned(principal, "secret", secretId)
         val updated = store.update("secret", secretId) { current ->
             val version = (current.data.int("version") ?: 1) + 1
@@ -226,7 +226,7 @@ class PlatformService(
     }
 
     fun createProvider(principal: Principal, name: String, api: String?, baseUrl: String?, secretId: String?): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val catalog = ProviderCatalog.find(name)
         val resolvedApi = api?.takeIf { it.isNotBlank() } ?: catalog?.api ?: "openai-completions"
         val resolvedBase = baseUrl?.takeIf { it.isNotBlank() } ?: catalog?.baseUrl
@@ -242,7 +242,7 @@ class PlatformService(
     }
 
     fun createModel(principal: Principal, providerId: String, name: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         owned(principal, "provider", providerId)
         val id = newId("mdl")
         val data = jsonOf("id" to id, "provider_id" to providerId, "name" to name)
@@ -251,7 +251,7 @@ class PlatformService(
     }
 
     fun createMachine(principal: Principal, name: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val id = newId("mch")
         val token = newToken("mdt_")
         val data = jsonOf(
@@ -270,7 +270,7 @@ class PlatformService(
         image: String? = null,
         network: String? = null,
     ): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val id = newId("pol")
         val data = jsonOf(
             "id" to id, "name" to name, "provider" to provider,
@@ -323,9 +323,10 @@ class PlatformService(
         return data
     }
 
-    fun advanceProfile(principal: Principal, profileId: String, configId: String): JsonObject {
+    fun advanceProfile(principal: Principal, profileId: String, configId: String, projectId: String? = null): JsonObject {
         requireOperate(principal)
         val profile = owned(principal, "profile", profileId)
+        if (projectId != null && profile.projectId != projectId) throw PlatformException(404, "profile not found")
         ownedProject(profile.projectId!!, "config", configId)
         val data = JsonObject(profile.data + ("config_id" to JsonPrimitive(configId)))
         store.put("profile", profileId, data, principal.orgId, profile.projectId)
@@ -398,7 +399,7 @@ class PlatformService(
     }
 
     fun createBudget(principal: Principal, scope: String, scopeId: String, interval: String, amountUsd: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val id = newId("bdg")
         val data = jsonOf("id" to id, "scope" to scope, "scope_id" to scopeId, "interval" to interval, "amount_usd" to amountUsd, "usage" to "0")
         store.put("budget", id, data, principal.orgId)
@@ -435,16 +436,21 @@ class PlatformService(
     }
 
     fun issueOrgKey(principal: Principal, name: String, role: String? = null, projectIds: List<String> = emptyList()): JsonObject {
-        requireAdmin(principal)
-        val token = issueKey("org", principal.orgId!!, principal.orgId, name, role ?: "admin", projectIds)
-        return jsonOf("token" to token, "name" to name, "role" to (role ?: "admin"), "project_ids" to projectIds.ifEmpty { null })
+        requireOrgAdmin(principal)
+        val resolvedRole = normalizeKeyRole(role) ?: "admin"
+        requireIssuedRole(principal, resolvedRole)
+        val scopedProjects = issuedProjectIds(principal, projectIds)
+        val token = issueKey("org", principal.orgId!!, principal.orgId, name, resolvedRole, scopedProjects)
+        return jsonOf("token" to token, "name" to name, "role" to resolvedRole, "project_ids" to scopedProjects.ifEmpty { null })
     }
 
     fun issuePersonalKey(principal: Principal, name: String, role: String? = null, projectIds: List<String> = emptyList()): JsonObject {
         val userId = principal.userId ?: throw PlatformException(403, "Personal keys require a user login")
-        val resolvedRole = role ?: defaultRoleForLegacyKey("user", principal.role)
-        val token = issueKey("user", userId, principal.orgId, name, resolvedRole, projectIds)
-        return jsonOf("token" to token, "name" to name, "kind" to "user", "role" to resolvedRole, "project_ids" to projectIds.ifEmpty { null })
+        val resolvedRole = normalizeKeyRole(role) ?: defaultRoleForLegacyKey("user", principal.role)
+        requireIssuedRole(principal, resolvedRole)
+        val scopedProjects = issuedProjectIds(principal, projectIds)
+        val token = issueKey("user", userId, principal.orgId, name, resolvedRole, scopedProjects)
+        return jsonOf("token" to token, "name" to name, "kind" to "user", "role" to resolvedRole, "project_ids" to scopedProjects.ifEmpty { null })
     }
 
     fun updateSkill(principal: Principal, skillId: String, description: String?, body: String?): JsonObject {
@@ -462,7 +468,7 @@ class PlatformService(
     }
 
     fun disableMachine(principal: Principal, machineId: String): JsonObject {
-        requireAdmin(principal)
+        requireOrgAdmin(principal)
         val machine = owned(principal, "machine", machineId)
         machines.markOffline(machineId)
         val data = JsonObject(machine.data + mapOf(
@@ -484,6 +490,9 @@ class PlatformService(
     fun owned(principal: Principal, kind: String, id: String): Record {
         val record = store.get(kind, id) ?: throw PlatformException(404, "$kind not found")
         if (record.orgId != null && record.orgId != principal.orgId) throw PlatformException(404, "$kind not found")
+        if (record.projectId != null && !principal.allowsProject(record.projectId)) {
+            throw PlatformException(404, "$kind not found")
+        }
         return record
     }
 
@@ -495,6 +504,28 @@ class PlatformService(
 
     fun requireAdmin(principal: Principal) {
         if (!principal.canAdmin()) throw PlatformException(403, "Admin role required")
+    }
+
+    fun requireOrgScope(principal: Principal) {
+        if (principal.projectIds != null) throw PlatformException(403, "Organization-wide key required")
+    }
+
+    fun requireOrgAdmin(principal: Principal) {
+        requireAdmin(principal)
+        requireOrgScope(principal)
+    }
+
+    private fun requireIssuedRole(principal: Principal, role: String) {
+        if (roleRank(role) > roleRank(principal.role)) {
+            throw PlatformException(403, "Cannot issue a key with a higher role")
+        }
+    }
+
+    private fun issuedProjectIds(principal: Principal, requested: List<String>): List<String> {
+        val allowed = principal.projectIds ?: return requested
+        if (requested.isEmpty()) throw PlatformException(403, "Project-scoped keys must specify project_ids")
+        if (requested.any { it !in allowed }) throw PlatformException(403, "project_ids exceed the caller scope")
+        return requested
     }
 
     fun requireOperate(principal: Principal) {

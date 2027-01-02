@@ -17,13 +17,16 @@ class FakeContainerRunner : ContainerRunner {
     val removed = mutableListOf<String>()
     var nextExec: ContainerExecResult = ContainerExecResult(0, "ok")
     var running = true
+    private val runningIds = mutableSetOf<String>()
     private var seq = 0
 
     override fun create(spec: ContainerSpec): String {
         created += spec
         seq += 1
+        val id = "ctr-$seq"
+        runningIds += id
         running = true
-        return "ctr-$seq"
+        return id
     }
 
     override fun exec(
@@ -42,14 +45,22 @@ class FakeContainerRunner : ContainerRunner {
 
     override fun stop(containerId: String) {
         stopped += containerId
-        running = false
+        runningIds -= containerId
+        if (runningIds.isEmpty()) running = false
     }
 
     override fun remove(containerId: String) {
         removed += containerId
+        runningIds -= containerId
+        if (runningIds.isEmpty()) running = false
     }
 
-    override fun isRunning(containerId: String): Boolean = running
+    override fun isRunning(containerId: String): Boolean = running && containerId in runningIds
+
+    fun markStopped(containerId: String) {
+        runningIds -= containerId
+        if (runningIds.isEmpty()) running = false
+    }
 }
 
 class ContainerExecutionEnvTest {
@@ -107,6 +118,94 @@ class ContainerExecutionEnvTest {
         workdir.toFile().deleteRecursively()
     }
 
+    @Test fun cliTimeoutFiresWhileStdoutStaysOpen() {
+        val fake = installFakeDocker { command ->
+            if (command.contains("sleep")) "exec sleep 30" else "echo fake-ok"
+        }
+        val runner = CliContainerRunner(engine = fake.engine)
+        val started = System.currentTimeMillis()
+        val result = runner.exec("ctr-timeout", "sleep 30", 400, emptyMap())
+        val elapsed = System.currentTimeMillis() - started
+        assertTrue(result.timedOut)
+        assertTrue(elapsed < 5_000, "timeout waited ${elapsed}ms")
+        fake.close()
+    }
+
+    @Test fun closeDestroysOnlyThatContainersChildren() {
+        val fake = installFakeDocker { "exec sleep 20" }
+        val runner = CliContainerRunner(engine = fake.engine)
+        val firstDir = Files.createTempDirectory("ctr-close-a")
+        val secondDir = Files.createTempDirectory("ctr-close-b")
+        val first = ContainerExecutionEnv("machine", firstDir, runner, ContainerSpec("autodev-a", "debian", firstDir), true)
+        val second = ContainerExecutionEnv("machine", secondDir, runner, ContainerSpec("autodev-b", "debian", secondDir), true)
+        val firstDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val secondDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        val firstThread = Thread {
+            runCatching {
+                runBlocking {
+                    first.process!!.run("sleep 20", 25.0, OperationContext("a", AbortSignal())) { }
+                }
+            }
+            firstDone.set(true)
+        }
+        val secondThread = Thread {
+            runCatching {
+                runBlocking {
+                    second.process!!.run("sleep 20", 25.0, OperationContext("b", AbortSignal())) { }
+                }
+            }
+            secondDone.set(true)
+        }
+        firstThread.start()
+        secondThread.start()
+        Thread.sleep(400)
+        first.close()
+        firstThread.join(3_000)
+        assertTrue(firstDone.get())
+        assertFalse(secondDone.get())
+        second.close()
+        secondThread.join(3_000)
+        firstDir.toFile().deleteRecursively()
+        secondDir.toFile().deleteRecursively()
+        fake.close()
+    }
+
+    @Test fun ensureStartedRemovesStoppedContainerBeforeRecreate() {
+        val workdir = Files.createTempDirectory("ctr-restart")
+        val runner = FakeContainerRunner()
+        val env = ContainerExecutionEnv("machine", workdir, runner, ContainerSpec("autodev-restart", "debian", workdir), true)
+        val first = env.ensureStarted()
+        runner.markStopped(first)
+        val second = env.ensureStarted()
+        assertEquals(listOf(first), runner.removed)
+        assertEquals(2, runner.created.size)
+        assertTrue(first != second)
+        env.close()
+        workdir.toFile().deleteRecursively()
+    }
+
+    @Test fun registryCachesSeparatelyByAllowShellAndHonorsInjectedRunner() {
+        val workdir = Files.createTempDirectory("ctr-cache")
+        val runner = FakeContainerRunner()
+        var injections = 0
+        val registry = ContainerEnvRegistry {
+            injections += 1
+            runner
+        }
+        val machine = Record(
+            "machine", "mch-cache", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to workdir.toString()),
+            0,
+        )
+        val readOnly = registry.open(machine, allowShell = false)
+        val shell = registry.open(machine, allowShell = true)
+        assertEquals(null, readOnly.process)
+        assertTrue(shell.process != null)
+        assertEquals(2, injections)
+        registry.close()
+        workdir.toFile().deleteRecursively()
+    }
+
     @Test fun realContainerLifecycleIsGatedByEnvironmentVariable() {
         if (System.getenv("AUTODEV4_CONTAINER_TESTS") != "1") return
         val workdir = Files.createTempDirectory("container-real")
@@ -129,5 +228,54 @@ class ContainerExecutionEnvTest {
             env.close()
             workdir.toFile().deleteRecursively()
         }
+    }
+
+    private data class FakeDocker(val engine: String, val dir: java.nio.file.Path) {
+        fun close() {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    private fun installFakeDocker(commandBody: (String) -> String): FakeDocker {
+        val dir = Files.createTempDirectory("fake-docker")
+        val engine = dir.resolve("docker")
+        Files.writeString(
+            engine,
+            """
+            #!/bin/sh
+            cmd="${'$'}1"
+            shift
+            case "${'$'}cmd" in
+              run)
+                name=""
+                while [ ${'$'}# -gt 0 ]; do
+                  if [ "${'$'}1" = "--name" ]; then name="${'$'}2"; fi
+                  shift
+                done
+                echo "${'$'}{name:-ctr-fake}"
+                ;;
+              exec)
+                command=""
+                while [ ${'$'}# -gt 0 ]; do
+                  if [ "${'$'}1" = "-c" ]; then
+                    shift
+                    command="${'$'}1"
+                    break
+                  fi
+                  shift
+                done
+                case "${'$'}command" in
+                  *sleep*) ${commandBody("sleep")} ;;
+                  *) ${commandBody("other")} ;;
+                esac
+                ;;
+              inspect) echo true ;;
+              stop|rm) exit 0 ;;
+              *) exit 0 ;;
+            esac
+            """.trimIndent() + "\n",
+        )
+        engine.toFile().setExecutable(true)
+        return FakeDocker(engine.toAbsolutePath().toString(), dir)
     }
 }

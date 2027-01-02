@@ -48,7 +48,9 @@ class MachineHub(
     }
 
     fun isOnline(machineId: String, now: Long = System.currentTimeMillis(), ttlMillis: Long = 30_000): Boolean {
-        val persisted = leaseRecord(machineId)?.data?.long("last_heartbeat_at")
+        val lease = leaseRecord(machineId)
+        if (lease?.data?.str("connection_state") == "offline") return false
+        val persisted = lease?.data?.long("last_heartbeat_at")
         val last = persisted ?: online[machineId] ?: return false
         return now - last <= ttlMillis
     }
@@ -66,7 +68,7 @@ class MachineHub(
     fun poll(machineId: String, now: Long = System.currentTimeMillis()): MachineJob? {
         heartbeat(machineId, now)
         if (!holdsLease(machineId, now)) return null
-        claimPersistedJob(machineId, cancelOnly = false)?.let { return it }
+        if (store != null) return claimPersistedJob(machineId, cancelOnly = false)
         val queue = pending[machineId] ?: return null
         synchronized(queue) { return queue.removeFirstOrNull() }
     }
@@ -75,7 +77,7 @@ class MachineHub(
     fun pollCancel(machineId: String, now: Long = System.currentTimeMillis()): MachineJob? {
         heartbeat(machineId, now)
         if (!holdsLease(machineId, now)) return null
-        claimPersistedJob(machineId, cancelOnly = true)?.let { return it }
+        if (store != null) return claimPersistedJob(machineId, cancelOnly = true)
         val queue = pending[machineId] ?: return null
         synchronized(queue) {
             val index = queue.indexOfFirst { it.kind == "process.cancel" }

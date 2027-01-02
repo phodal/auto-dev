@@ -93,7 +93,7 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
 
-`run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。
+`run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。容器机器上的 `run_command` 进入该容器的执行环境，不会在平台宿主机上启动 shell。
 
 Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。`int__<name>__post_message` 在供应商出站投递接通前返回明确的能力错误，不会把本地事件记成已发送。
 
@@ -139,15 +139,15 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 ### 容器沙箱
 
-机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程在容器内执行。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。`stop()` / `close()` 会停止并删除容器，同时清理 CLI 子进程。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
+机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器命令超时会终止对应 CLI 进程。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
 
 ### 版本化 Run
 
-启动 Agent 或提交输入时，平台写入 `agent_version`、`runtime_schema_version` 和 `tool_manifest_hash`。`tool_manifest_hash` 是当前已注册工具清单的稳定摘要。恢复或重放时，如果运行时 schema 或工具清单与快照不一致，返回 `409 Conflict`，响应里带当前值和期望值。平台不会在运行时不匹配时静默继续。升级前没有快照的旧会话会先补写当前快照，再按同一规则检查。
+启动 Agent 或提交输入时，平台写入 `agent_version`、`runtime_schema_version` 和 `tool_manifest_hash`。`tool_manifest_hash` 是当前已注册工具清单的稳定摘要。恢复或重放时，如果运行时 schema 或工具清单与快照不一致，返回 `409 Conflict`，响应里带当前值和期望值。排队投递遇到不兼容输入时，会把该输入标为失败并写明原因，避免堵住后续队列。平台不会在运行时不匹配时静默继续。升级前没有快照的旧会话会先补写当前快照，再按同一规则检查。
 
 ### MachineHub 租约
 
-机器注册、心跳和租约写入 `PlatformStore`。每条租约包含 `owner_replica_id`、`lease_expires_at` 和 `lease_generation`。持有者通过心跳续租；租约过期后其他副本可以接管并递增 generation。被接管的旧副本不能覆盖新租约。进程重启后从存储恢复在线状态，不会只靠内存 Map。机器离线时仍然显式失败，不会改到另一台机器。
+机器注册、心跳和租约写入 `PlatformStore`。每条租约包含 `owner_replica_id`、`lease_expires_at` 和 `lease_generation`。持有者通过心跳续租；租约过期后其他副本可以接管并递增 generation。被接管的旧副本不能覆盖新租约。启用持久化后，poll 只领取存储中的作业，不会回放到本地队列。`markOffline` 之后机器视为离线。进程重启后从存储恢复在线状态，不会只靠内存 Map。机器离线时仍然显式失败，不会改到另一台机器。
 
 ### 项目级 RBAC
 
@@ -159,9 +159,11 @@ API Key 支持 `org_id`、可选 `project_ids` 允许名单，以及角色 `admi
 
 未配置角色或项目名单的旧密钥保持兼容：组织密钥默认 `admin` 且可访问全部项目；用户密钥沿用成员角色，其中 `owner` / `admin` 视为管理员，`member` 视为 `operator`。未写 `project_ids` 表示组织内全部项目。
 
+签发新密钥时，角色不能高于调用方，项目名单必须是调用方范围的子集。项目范围密钥不能签发无项目名单的密钥。组织级管理接口（密钥、secret、供应商、机器、机器池、邀请、预算等）要求调用方密钥没有 `project_ids` 限制。`viewer` 不能上传附件。跨项目的 profile、skill 读写按 `project_ids` 拒绝。`GET /api/v1/orgs/{org}/usage` 只返回调用方可访问项目的用量。
+
 ### 数据保留
 
-`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。`--retention-dry-run` 只记录将要删除的项目，不真正删除。每次清理写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
+`Maintenance` 按 TTL 清理过期事件、已结束调用日志和已结束会话产物。可用 `--retention-event-ttl-ms`、`--retention-log-ttl-ms`、`--retention-artifact-ttl-ms` 调整，默认 30 天。清理按独立间隔执行，默认 60 秒，不会每秒写库。进行中或未完成会话的事件会保留。`--retention-dry-run` 只报告将要删除的项目，不删除数据，也不写入 `retention_audit`。实际清理会写入 `retention_audit`。单条失败不会中断其余项目。`--disable-retention` 可关闭该策略。
 
 本阶段仍不覆盖真实多租户 microVM，以及原生 provider session 续接。
 

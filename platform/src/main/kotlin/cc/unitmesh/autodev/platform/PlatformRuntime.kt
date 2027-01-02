@@ -89,8 +89,8 @@ class PlatformRuntime(
     }
     private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
     private val spawnLocks = ConcurrentHashMap<String, Mutex>()
-    internal var containerRunner: ContainerRunner = CliContainerRunner()
-    private val containers = ContainerEnvRegistry(containerRunner)
+    internal var containerRunner: () -> ContainerRunner = { CliContainerRunner() }
+    private val containers = ContainerEnvRegistry { containerRunner() }
     /** Test seam: override the runtime schema advertised during resume checks. */
     internal var runtimeSchemaVersion: Int = RUNTIME_SCHEMA_VERSION
     /** Test seam: observe the child record after the first persist and before task enqueue. */
@@ -395,8 +395,23 @@ class PlatformRuntime(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    // Isolate one agent's delivery failure so later agents and maintenance steps still run.
-                    runtimeLog.warning("Deferred delivery for ${agent.id}/${next.id}: ${egress.redact(agent, failure.message.orEmpty())}")
+                    if (failure is PlatformException && failure.status == 409 && isIncompatibleRun(failure) &&
+                        service.store.get("input", next.id)?.data?.str("state") == "queued"
+                    ) {
+                        mergeInput(
+                            next.id,
+                            mapOf(
+                                "state" to JsonPrimitive("failed"),
+                                "run_status" to JsonPrimitive("FAILED"),
+                                "compatibility_error" to JsonPrimitive(failure.message ?: "incompatible runtime"),
+                                "error" to JsonPrimitive(failure.message ?: "Queued input is incompatible with the current runtime"),
+                            ) + (failure.details ?: JsonObject(emptyMap())),
+                        )
+                        handled++
+                    } else {
+                        // Isolate one agent's delivery failure so later agents and maintenance steps still run.
+                        runtimeLog.warning("Deferred delivery for ${agent.id}/${next.id}: ${egress.redact(agent, failure.message.orEmpty())}")
+                    }
                 }
             }
         }
@@ -808,7 +823,7 @@ class PlatformRuntime(
             val machine = service.store.get("machine", binding.data.str("machine_id")!!)
             jsonOf(
                 "machine_id" to binding.data.str("machine_id"),
-                "connection_state" to if (machine != null && (machine.data.str("source_kind") == "local" || service.machines.isOnline(machine.id))) "online" else "offline",
+                "connection_state" to if (machine != null && machineListedOnline(machine)) "online" else "offline",
             )
         }
 
@@ -865,7 +880,7 @@ class PlatformRuntime(
         }
         val command = args.str("command") ?: error("command is required")
         val waitMs = args.long("wait_ms") ?: 5_000
-        if (machine.data.str("source_kind") != "byo") {
+        if (machine.data.str("source_kind") == "local") {
             if (!service.allowLocalShell) throw PlatformException(403, "Local shell is disabled")
             val invocationId = newId("inv")
             invocations.start(
@@ -901,10 +916,14 @@ class PlatformRuntime(
             if (live.state != "running") finishLocalProcessInvocation(invocationId, live)
             return processes.snapshot(live).toString()
         }
+        if (machine.data.str("source_kind") == "container" && !service.allowLocalShell) {
+            throw PlatformException(403, "Local shell is disabled")
+        }
         val env = RecordingExecutionEnv(machineEnv(machine.id, machine, true, fresh), invocations, agent.id, agent.id)
         val processId = newId("prc")
         val output = StringBuilder()
-        val code = env.process?.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal())) { chunk ->
+        val process = env.process ?: throw PlatformException(403, "Shell is disabled on this machine")
+        val code = process.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal())) { chunk ->
             if (output.length < MAX_AGENT_COMMAND_OUTPUT) output.append(chunk.take(MAX_AGENT_COMMAND_OUTPUT - output.length))
         }
         return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString(), "agent_id" to agent.id).toString()
@@ -1904,6 +1923,15 @@ class PlatformRuntime(
         }
         requireCompatible(expected, current)
     }
+
+    private fun machineListedOnline(machine: Record): Boolean {
+        val kind = machine.data.str("source_kind")
+        return kind == "local" || kind == "container" || service.machines.isOnline(machine.id)
+    }
+
+    private fun isIncompatibleRun(failure: PlatformException): Boolean =
+        failure.details?.containsKey("expected_runtime_schema_version") == true ||
+            failure.message.orEmpty().contains("incompatible", ignoreCase = true)
 
     private suspend fun refuseIncompatibleRuns() {
         service.store.listWhere("input", states = setOf("delivered")).forEach { input ->

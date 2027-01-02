@@ -15,7 +15,9 @@ class Maintenance(
     private val runtime: PlatformRuntime,
     private val http: HttpFetch,
     private val retention: RetentionPolicy = RetentionPolicy(),
+    private val cleanupIntervalMillis: Long = retention.cleanupIntervalMillis,
 ) {
+    @Volatile private var lastCleanupAt: Long = 0
     suspend fun run(intervalMillis: Long = 1_000) {
         while (coroutineContext.isActive) {
             try {
@@ -110,7 +112,10 @@ class Maintenance(
             }
             pending.forEach { delivery -> deliver(webhook, delivery) }
         }
-        cleanupRetention(now)
+        if (now - lastCleanupAt >= cleanupIntervalMillis) {
+            cleanupRetention(now)
+            lastCleanupAt = now
+        }
         service.store.list("webhook").forEach { webhook ->
             val types = webhookEventTypes(webhook)
             service.store.list("agent", projectId = webhook.projectId).forEach { agent ->
@@ -205,6 +210,7 @@ class Maintenance(
         }
         if (retention.eventTtlMillis > 0) {
             service.store.eventsOlderThan(now - retention.eventTtlMillis).forEach { event ->
+                if (!sessionFinished(event.agentId, event.projectId)) return@forEach
                 try {
                     if (!dryRun) service.store.deleteEvent(event.seq)
                     deleted++
@@ -242,7 +248,9 @@ class Maintenance(
         }
         if (retention.artifactTtlMillis > 0) {
             val cutoff = now - retention.artifactTtlMillis
-            service.store.list("artifact").filter { it.updatedAt < cutoff && sessionFinished(it) }.forEach { artifact ->
+            service.store.list("artifact").filter { artifact ->
+                artifact.updatedAt < cutoff && sessionFinished(artifact.data.str("agent_id"), artifact.projectId)
+            }.forEach { artifact ->
                 try {
                     if (!dryRun) service.store.delete("artifact", artifact.id)
                     deleted++
@@ -261,15 +269,16 @@ class Maintenance(
             "checked_at" to now,
             "items" to buildJsonArray { items.forEach { add(it) } },
         )
-        service.store.put("retention_audit", auditId, audit)
+        if (!dryRun) service.store.put("retention_audit", auditId, audit)
         return audit
     }
 
-    private fun sessionFinished(artifact: Record): Boolean {
-        val agentId = artifact.data.str("agent_id") ?: return true
+    private fun sessionFinished(agentId: String?, projectId: String?): Boolean {
+        if (agentId == null) return true
         val agent = service.store.get("agent", agentId) ?: return true
         if (agent.data.str("state") == "stopped") return true
-        return service.store.listWhere("input", projectId = artifact.projectId, equals = mapOf("agent_id" to agentId))
+        if (agent.data.str("state") !in setOf("idle", null)) return false
+        return service.store.listWhere("input", projectId = projectId ?: agent.projectId, equals = mapOf("agent_id" to agentId))
             .none { input ->
                 input.data.str("state") in setOf("queued", "scheduled", "delivered") &&
                     input.data.str("run_status") !in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")

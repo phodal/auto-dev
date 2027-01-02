@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.ceil
 
 internal val CONTAINER_ENV_ALLOWLIST = setOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "HOME")
+internal const val CONTAINER_CLI_OUTPUT_CAP = 1_048_576
 
 data class ContainerLimits(
     val cpus: String = "1.0",
@@ -57,11 +58,11 @@ interface ContainerRunner {
 class CliContainerRunner(
     private val engine: String = detectEngine(),
 ) : ContainerRunner {
-    private val children = ConcurrentHashMap.newKeySet<Process>()
+    private val children = ConcurrentHashMap<String, MutableSet<Process>>()
 
     override fun create(spec: ContainerSpec): String {
         val args = createArgs(spec.copy(engine = engine))
-        val result = runCli(args, timeoutMillis = 60_000)
+        val result = runCli(args, timeoutMillis = 60_000, containerKey = spec.name)
         if (result.exitCode != 0) {
             throw IllegalStateException("Failed to start container: ${result.output.take(512)}")
         }
@@ -76,38 +77,59 @@ class CliContainerRunner(
         workdir: String,
     ): ContainerExecResult {
         val args = execArgs(engine, containerId, command, environment, workdir)
-        return runCli(args, timeoutMillis)
+        return runCli(args, timeoutMillis, containerKey = containerId)
     }
 
     override fun stop(containerId: String) {
-        runCatching { runCli(listOf(engine, "stop", "-t", "2", containerId), 10_000) }
+        runCatching { runCli(listOf(engine, "stop", "-t", "2", containerId), 10_000, containerKey = containerId) }
     }
 
     override fun remove(containerId: String) {
-        runCatching { runCli(listOf(engine, "rm", "-f", containerId), 10_000) }
+        runCatching { runCli(listOf(engine, "rm", "-f", containerId), 10_000, containerKey = containerId) }
     }
 
     override fun isRunning(containerId: String): Boolean {
-        val result = runCli(listOf(engine, "inspect", "-f", "{{.State.Running}}", containerId), 10_000)
+        val result = runCli(listOf(engine, "inspect", "-f", "{{.State.Running}}", containerId), 10_000, containerKey = containerId)
         return result.exitCode == 0 && result.output.trim() == "true"
     }
 
-    fun destroyChildren() {
-        children.forEach { process ->
+    fun destroyChildren(containerId: String) {
+        val processes = children.remove(containerId) ?: return
+        processes.forEach { process ->
             process.destroy()
             if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+            process.waitFor(1, TimeUnit.SECONDS)
         }
-        children.clear()
     }
 
-    private fun runCli(args: List<String>, timeoutMillis: Long?): ContainerExecResult {
+    private fun runCli(args: List<String>, timeoutMillis: Long?, containerKey: String): ContainerExecResult {
         val builder = ProcessBuilder(args).redirectErrorStream(true)
         builder.environment().keys.retainAll(CONTAINER_ENV_ALLOWLIST)
         val process = builder.start()
-        children += process
+        track(containerKey, process)
         try {
             process.outputStream.close()
-            val output = process.inputStream.bufferedReader().readText()
+            val output = StringBuilder()
+            val reader = Thread({
+                runCatching {
+                    process.inputStream.use { stream ->
+                        val buffer = ByteArray(4096)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read < 0) break
+                            synchronized(output) {
+                                val remaining = CONTAINER_CLI_OUTPUT_CAP - output.length
+                                if (remaining > 0) {
+                                    output.append(String(buffer, 0, minOf(read, remaining), Charsets.UTF_8))
+                                }
+                            }
+                        }
+                    }
+                }
+            }, "container-cli-output").apply {
+                isDaemon = true
+                start()
+            }
             val finished = if (timeoutMillis == null) {
                 process.waitFor()
                 true
@@ -117,12 +139,23 @@ class CliContainerRunner(
             if (!finished) {
                 process.destroy()
                 if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
-                return ContainerExecResult(-1, output, timedOut = true)
+                process.waitFor(1, TimeUnit.SECONDS)
+                reader.join(1_000)
+                return ContainerExecResult(-1, output.toString(), timedOut = true)
             }
-            return ContainerExecResult(process.exitValue(), output)
+            reader.join(1_000)
+            return ContainerExecResult(process.exitValue(), output.toString())
         } finally {
-            children.remove(process)
+            untrack(containerKey, process)
         }
+    }
+
+    private fun track(containerKey: String, process: Process) {
+        children.computeIfAbsent(containerKey) { ConcurrentHashMap.newKeySet() } += process
+    }
+
+    private fun untrack(containerKey: String, process: Process) {
+        children[containerKey]?.remove(process)
     }
 
     companion object {
@@ -196,6 +229,7 @@ class ContainerExecutionEnv(
         credentialEgress = spec.network != "none",
         networkIsolation = spec.network == "none",
     )
+    private val lifecycle = Any()
     @Volatile private var containerId: String? = null
     @Volatile private var closed = false
 
@@ -212,10 +246,12 @@ class ContainerExecutionEnv(
         result.exitCode
     }
 
-    fun ensureStarted(): String {
+    fun ensureStarted(): String = synchronized(lifecycle) {
         check(!closed) { "Container execution environment is closed" }
         containerId?.let { existing ->
             if (runner.isRunning(existing)) return existing
+            runCatching { runner.remove(existing) }
+            containerId = null
         }
         val id = runner.create(spec.copy(workdir = root))
         containerId = id
@@ -225,29 +261,37 @@ class ContainerExecutionEnv(
     fun stop() = close()
 
     override fun close() {
-        closed = true
-        val id = containerId
-        containerId = null
-        if (id != null) {
-            runCatching { runner.stop(id) }
-            runCatching { runner.remove(id) }
+        synchronized(lifecycle) {
+            closed = true
+            val id = containerId
+            containerId = null
+            if (id != null) {
+                runCatching { runner.stop(id) }
+                runCatching { runner.remove(id) }
+                (runner as? CliContainerRunner)?.let { cli ->
+                    cli.destroyChildren(id)
+                    cli.destroyChildren(spec.name)
+                }
+            } else {
+                (runner as? CliContainerRunner)?.destroyChildren(spec.name)
+            }
         }
-        (runner as? CliContainerRunner)?.destroyChildren()
     }
 }
 
 class ContainerEnvRegistry(
-    private val runner: ContainerRunner = CliContainerRunner(),
+    private val runner: () -> ContainerRunner = { CliContainerRunner() },
 ) : AutoCloseable {
     private val envs = ConcurrentHashMap<String, ContainerExecutionEnv>()
 
     fun open(machine: Record, allowShell: Boolean): ContainerExecutionEnv {
         val workdir = Path.of(machine.data.str("workspace") ?: error("container workspace is required"))
-        return envs.compute(machine.id) { _, current ->
+        val key = cacheKey(machine.id, allowShell)
+        return envs.compute(key) { _, current ->
             current ?: ContainerExecutionEnv(
                 target = "machine",
                 workdir = workdir,
-                runner = runner,
+                runner = runner(),
                 spec = specOf(machine, workdir),
                 allowShell = allowShell,
             )
@@ -255,14 +299,20 @@ class ContainerEnvRegistry(
     }
 
     fun close(machineId: String) {
-        envs.remove(machineId)?.close()
+        listOf(false, true).forEach { allowShell ->
+            envs.remove(cacheKey(machineId, allowShell))?.close()
+        }
     }
 
     override fun close() {
-        envs.keys.toList().forEach(::close)
+        envs.keys.toList().forEach { key ->
+            envs.remove(key)?.close()
+        }
     }
 
     companion object {
+        internal fun cacheKey(machineId: String, allowShell: Boolean) = "$machineId:$allowShell"
+
         fun specOf(machine: Record, workdir: Path): ContainerSpec {
             val network = machine.data.str("network") ?: "none"
             val resolvedNetwork = if (network == "egress") {

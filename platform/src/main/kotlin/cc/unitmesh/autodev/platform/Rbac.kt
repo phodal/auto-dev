@@ -35,3 +35,10 @@ internal fun Principal.canAdmin(): Boolean = role in ADMIN_ROLES
 
 internal fun Principal.allowsProject(projectId: String): Boolean =
     projectIds == null || projectId in projectIds
+
+internal fun roleRank(role: String): Int = when (role) {
+    "viewer" -> 1
+    "operator", "member" -> 2
+    "admin", "owner" -> 3
+    else -> 0
+}

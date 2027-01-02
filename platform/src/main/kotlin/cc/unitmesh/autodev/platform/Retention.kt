@@ -6,4 +6,5 @@ data class RetentionPolicy(
     val artifactTtlMillis: Long = 30L * 24 * 60 * 60 * 1000,
     val dryRun: Boolean = false,
     val enabled: Boolean = true,
+    val cleanupIntervalMillis: Long = 60_000,
 )
