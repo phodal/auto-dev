@@ -53,8 +53,8 @@ internal fun rankSymbols(
         val candidate = scores.getValue(symbol)
         if (candidate.passage == null) candidate.passage = rank + 1
     }
-    anchorQuery(query)?.let { anchor ->
-        rankPassages(passages, anchor).forEachIndexed { rank, symbol ->
+    anchorPhrases(query)?.let { anchor ->
+        rankAnchorPassages(passages, anchor.first, anchor.second).forEachIndexed { rank, symbol ->
             val candidate = scores.getValue(symbol)
             if (candidate.anchor == null) candidate.anchor = rank + 1
         }
@@ -199,7 +199,7 @@ private fun bm25Plain(docs: List<List<String>>, queryTerms: List<String>): Doubl
     return scores
 }
 
-private fun anchorQuery(task: String): List<String>? {
+private fun anchorPhrases(task: String): Pair<List<List<String>>, Boolean>? {
     val mixed = task.any(::isHan)
     val words = mutableListOf<String>()
     val phrases = linkedSetOf<String>()
@@ -217,8 +217,10 @@ private fun anchorQuery(task: String): List<String>? {
         if (c.code < 128 && (c.isLetterOrDigit() || c == '_' || c == '.')) token.append(c) else flush()
     }
     flush()
-    val content = if (mixed) words.filter { it !in FUNCTION_WORDS_FOR_ANCHOR }.distinct().sorted() else words
-    if (mixed && content.size > 1) return content.map { porter(it) }
+    val content = if (mixed) words.filter { phrase -> phrase.split(' ').none { it in FUNCTION_WORDS_FOR_ANCHOR } }.distinct().sorted() else words
+    if (mixed && content.size > 1) {
+        return listOf(content.flatMap { it.split(' ') }.map { porter(it) }) to true
+    }
     if (!mixed) {
         for (i in 0 until content.size - 1) {
             val left = content[i]
@@ -229,7 +231,31 @@ private fun anchorQuery(task: String): List<String>? {
         }
     }
     if (phrases.isEmpty()) return null
-    return phrases.flatMap { phrase -> phrase.split(' ').map { porter(it) } }.distinct()
+    return phrases.map { phrase -> phrase.split(' ').map { porter(it) } } to false
+}
+
+private fun rankAnchorPassages(passages: List<Pair<SymbolSpan, String>>, phrases: List<List<String>>, requireAll: Boolean): List<SymbolSpan> {
+    val matched = passages.mapNotNull { (symbol, text) ->
+        val tokens = stemmed(memoraTokens(text))
+        val hit = if (requireAll) phrases.flatten().all { it in tokens } else phrases.any { phrase -> containsPhrase(tokens, phrase) }
+        if (!hit) null else symbol to tokens
+    }
+    if (matched.isEmpty()) return emptyList()
+    val terms = phrases.flatten().distinct()
+    val scores = bm25Plain(matched.map { it.second }, terms)
+    val order = matched.indices.filter { scores[it] > 0.0 }.sortedByDescending { scores[it] }
+    val seen = linkedSetOf<SymbolSpan>()
+    for (i in order) seen += matched[i].first
+    return seen.toList()
+}
+
+private fun containsPhrase(tokens: List<String>, phrase: List<String>): Boolean {
+    if (phrase.isEmpty() || tokens.size < phrase.size) return phrase.isNotEmpty() && phrase.all { it in tokens }
+    if (phrase.size == 1) return phrase[0] in tokens
+    for (start in 0..tokens.size - phrase.size) {
+        if (phrase.indices.all { tokens[start + it] == phrase[it] }) return true
+    }
+    return false
 }
 
 private val FUNCTION_WORDS_FOR_ANCHOR = setOf(
@@ -249,7 +275,7 @@ private fun fieldVotes(
     val columns = listOf<(SymbolSpan) -> String>(
         { it.signature },
         { bodyOf(index, it, index.byPath[it.path]) },
-        { callsIn(bodyOf(index, it, index.byPath[it.path])).joinToString(" ") },
+        { callNames(bodyOf(index, it, index.byPath[it.path])).joinToString(" ") },
         { "" },
     )
     columns.forEachIndexed { field, text ->
@@ -317,21 +343,29 @@ private fun supportEnclosing(docs: List<SymbolSpan>, scores: Map<SymbolSpan, Can
 
 private data class CallEdge(val from: SymbolSpan, val to: SymbolSpan, val confidence: Double)
 
+private data class CallSite(val name: String, val qualifier: String?, val method: Boolean)
+
 private fun callGraph(index: CodeIndex, docs: List<SymbolSpan>): List<CallEdge> {
-    val byBare = docs.filter { it.kind == "function" || it.kind == "macro" }.groupBy { it.bare }
+    val functions = docs.filter { it.kind == "function" || it.kind == "macro" }
+    val byBare = functions.groupBy { it.bare }
     val edges = mutableListOf<CallEdge>()
     for (symbol in docs) {
         val body = bodyOf(index, symbol, index.byPath[symbol.path]).substringAfter('\n', "")
-        for (name in callsIn(body)) {
-            if (name == symbol.bare) continue
-            val options = byBare[name].orEmpty().filter { it != symbol }
+        for (site in callSites(body)) {
+            if (site.method || site.name == symbol.bare) continue
+            val options = byBare[site.name].orEmpty().filter { it != symbol }
+            val qualified = site.qualifier?.let { qualifier ->
+                options.filter { candidate ->
+                    candidate.name == "$qualifier::${site.name}" ||
+                        candidate.name.endsWith("::$qualifier::${site.name}") ||
+                        candidate.path.substringAfterLast('/').substringBeforeLast('.') == qualifier
+                }
+            }.orEmpty()
             val local = options.filter { it.path == symbol.path }
-            val sameDir = options.filter { it.path.substringBeforeLast('/') == symbol.path.substringBeforeLast('/') }
             val target = when {
-                local.size == 1 -> local.first() to 0.9
-                sameDir.size == 1 -> sameDir.first() to 0.9
-                options.size == 1 -> options.first() to 0.35
-                local.isNotEmpty() -> local.minBy { kotlin.math.abs(it.start - symbol.start) } to 0.68
+                qualified.size == 1 -> qualified.first() to 1.0
+                site.qualifier == null && local.size == 1 -> local.first() to 0.9
+                site.qualifier == null && options.size == 1 -> options.first() to 0.35
                 else -> null
             } ?: continue
             edges += CallEdge(symbol, target.first, target.second)
@@ -340,16 +374,34 @@ private fun callGraph(index: CodeIndex, docs: List<SymbolSpan>): List<CallEdge> 
     return edges.distinctBy { Triple(it.from, it.to, it.confidence) }
 }
 
-private fun callsIn(body: String): List<String> {
-    val found = mutableListOf<String>()
+private fun callNames(body: String): List<String> = callSites(body).map { it.name }
+
+private fun callSites(body: String): List<CallSite> {
+    val found = mutableListOf<CallSite>()
     val token = StringBuilder()
-    for (i in body.indices) {
-        val c = body[i]
-        if (c.isLetterOrDigit() || c == '_') token.append(c)
-        else {
-            if (token.length >= 2 && c == '(') found += token.toString()
+    var qualifier: String? = null
+    var method = false
+    var index = 0
+    while (index < body.length) {
+        val c = body[index]
+        if (c.isLetterOrDigit() || c == '_') {
+            token.append(c)
+        } else {
+            if (token.length >= 2 && c == '(') {
+                found += CallSite(token.toString(), qualifier, method)
+            }
+            if (c == ':' && body.getOrNull(index + 1) == ':' && token.isNotEmpty()) {
+                qualifier = token.toString()
+                method = false
+                token.clear()
+                index += 2
+                continue
+            }
+            method = c == '.'
+            if (c != ':' && c != '.') qualifier = null
             token.clear()
         }
+        index++
     }
     return found
 }

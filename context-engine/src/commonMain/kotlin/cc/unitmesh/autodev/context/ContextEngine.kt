@@ -37,8 +37,8 @@ class ContextEngine(
         if (limit !in 1..50) throw ContextEngineException("limit 须在 1..50")
         val index = ensureIndex()
         val extra = expandQuantities(query)
-        val hits = rankSymbols(index, query, extra)
-            .filter { index.byPath[it.symbol.path]?.kind != FileKind.DOCUMENT }
+        val code = index.copy(symbols = index.symbols.filter { index.byPath[it.path]?.kind != FileKind.DOCUMENT })
+        val hits = rankSymbols(code, query, extra)
             .take(limit)
             .map { it.toHit(index) }
         return SearchResult(query, hits)
