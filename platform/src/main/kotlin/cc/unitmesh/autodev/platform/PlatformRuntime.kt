@@ -2005,15 +2005,40 @@ class PlatformRuntime(
         )
         var pending = busy(agent)
         inputs.forEach { input ->
-            val state = input.data.str("state")
-            val pendingInput = state == "queued" || state == "scheduled"
-            val delivered = state == "delivered" && input.data.str("run_status") !in terminalRunStatuses
-            if (!pendingInput && !delivered) return@forEach
+            if (!inputBlocksConfigChange(agent, input)) return@forEach
             pending = true
             RunSnapshot.from(input.data)?.let { snapshots += it }
         }
         if (pending) RunSnapshot.from(agent.data)?.let { snapshots += it }
         return snapshots.distinct()
+    }
+
+    /**
+     * Queued and scheduled inputs stay pending. A delivered input is pending only while
+     * it is still in flight: reconciled UNKNOWN/FAILED heads and terminal supervisor
+     * states such as DENIED or TIMED_OUT must not keep blocking changeConfig.
+     */
+    private suspend fun inputBlocksConfigChange(agent: Record, input: Record): Boolean {
+        val state = input.data.str("state")
+        if (state == "queued" || state == "scheduled") return true
+        if (state != "delivered") return false
+        if (inputWasReconciled(agent, input)) return false
+        val live = supervisorRunStatus(agent, input)
+        val persisted = input.data.str("run_status")
+        // Prefer the supervisor checkpoint when it exists; the persisted snapshot can lag.
+        val status = live ?: persisted
+        return status !in terminalRunStatuses
+    }
+
+    private suspend fun supervisorRunStatus(agent: Record, input: Record): String? {
+        val principal = agent.data.str("principal") ?: return null
+        return supervisor.status(agent.id, principal, input.id)?.status
+    }
+
+    private suspend fun inputWasReconciled(agent: Record, input: Record): Boolean {
+        if (input.data.str("audit_outcome") != null) return true
+        val principal = agent.data.str("principal") ?: return false
+        return supervisor.audit(agent.id, principal, input.id) != null
     }
 
     internal fun requireRunCompatible(agent: Record, input: Record? = null) {

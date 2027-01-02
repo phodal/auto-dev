@@ -3,7 +3,10 @@ package cc.unitmesh.autodev.platform
 import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.Model
 import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.StopReason
 import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.durable.workflow.Decision
+import cc.unitmesh.autodev.host.jvm.supervisor.SessionSpec
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -14,8 +17,12 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.TimeUnit
@@ -156,6 +163,119 @@ class PlatformPartDBlockerTest {
         assertEquals(config.str("id"), fixture.store.get("agent", agentId)!!.data.str("config_id"))
         assertEquals("delivered", fixture.store.get("input", "req-running")!!.data.str("state"))
         fixture.close()
+    }
+
+    @Test fun deniedAndTimedOutRunsDoNotBlockConfigChange() = testApplication {
+        val fixture = fixture("part-d-config-terminal")
+        application { platformApi(fixture.service, fixture.runtime) }
+        val boot = bootstrap()
+        val principal = fixture.service.authenticate("Bearer ${boot.token}")
+        val config = createConfig(boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        val incompatible = createConfig(
+            boot,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"enabled":true}}}""",
+        )
+
+        val deniedAgent = provisionGatedAgent(fixture, boot, principal, config, "agt-denied", approvalTimeoutMillis = 60_000)
+        runBlocking {
+            fixture.runtime.supervisor.submit(deniedAgent, principal.userId!!, "req-denied", "needs approval")
+            fixture.store.put(
+                "input", "req-denied",
+                jsonOf(
+                    "id" to "req-denied", "agent_id" to deniedAgent, "text" to "needs approval",
+                    "mode" to "queued", "state" to "delivered", "run_status" to "RUNNING",
+                    "agent_version" to fixture.store.get("agent", deniedAgent)!!.data.str("agent_version"),
+                    "runtime_schema_version" to fixture.store.get("agent", deniedAgent)!!.data.int("runtime_schema_version"),
+                    "tool_manifest_hash" to fixture.store.get("agent", deniedAgent)!!.data.str("tool_manifest_hash"),
+                ),
+                boot.org, boot.project,
+            )
+            fixture.runtime.drainOnce()
+            assertEquals("WAITING", fixture.runtime.supervisor.status(deniedAgent, principal.userId!!, "req-denied")?.status)
+            fixture.runtime.supervisor.decide(deniedAgent, principal.userId!!, "req-denied", Decision("deny-1", false))
+            assertEquals("DENIED", fixture.runtime.supervisor.status(deniedAgent, principal.userId!!, "req-denied")?.status)
+            fixture.runtime.changeConfig(principal, boot.project, deniedAgent, incompatible.str("id")!!)
+        }
+        assertEquals(incompatible.str("id"), fixture.store.get("agent", deniedAgent)!!.data.str("config_id"))
+
+        val timedAgent = provisionGatedAgent(fixture, boot, principal, config, "agt-timeout", approvalTimeoutMillis = 80)
+        runBlocking {
+            fixture.runtime.supervisor.submit(timedAgent, principal.userId!!, "req-timeout", "wait too long")
+            fixture.store.put(
+                "input", "req-timeout",
+                jsonOf(
+                    "id" to "req-timeout", "agent_id" to timedAgent, "text" to "wait too long",
+                    "mode" to "queued", "state" to "delivered", "run_status" to "RUNNING",
+                    "agent_version" to fixture.store.get("agent", timedAgent)!!.data.str("agent_version"),
+                    "runtime_schema_version" to fixture.store.get("agent", timedAgent)!!.data.int("runtime_schema_version"),
+                    "tool_manifest_hash" to fixture.store.get("agent", timedAgent)!!.data.str("tool_manifest_hash"),
+                ),
+                boot.org, boot.project,
+            )
+            fixture.runtime.drainOnce()
+            assertEquals("WAITING", fixture.runtime.supervisor.status(timedAgent, principal.userId!!, "req-timeout")?.status)
+            delay(160)
+            fixture.runtime.drainOnce()
+            assertEquals("TIMED_OUT", fixture.runtime.supervisor.status(timedAgent, principal.userId!!, "req-timeout")?.status)
+            fixture.runtime.changeConfig(principal, boot.project, timedAgent, incompatible.str("id")!!)
+        }
+        assertEquals(incompatible.str("id"), fixture.store.get("agent", timedAgent)!!.data.str("config_id"))
+
+        fixture.close()
+    }
+
+    @Test fun reconciledUnknownDoesNotBlockConfigChange() = testApplication {
+        val dir = Files.createTempDirectory("part-d-config-unknown")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val model = Model("faux-1", "local", "openai-completions")
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { request, _ ->
+            if (request.messages.none { it.role == "toolResult" }) {
+                Message.assistant(model, listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "w1"); put("name", "write")
+                    put("arguments", buildJsonObject { put("path", "note.txt"); put("content", "once") })
+                }), StopReason.TOOL_USE)
+            } else {
+                Message.assistant(model, listOf(textBlock("wrote")))
+            }
+        })
+        runtime.containerRunner = { FakeContainerRunner() }
+        application { platformApi(service, runtime) }
+        val boot = bootstrap()
+        val config = createConfig(
+            boot,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"enabled":true,"permission":{"mode":"always_allow"}}}}""",
+        )
+        val launched = client.post("/api/v1/orgs/${boot.org}/projects/${boot.project}/agents") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.token}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config":"${config.str("id")}"}""")
+        }
+        val agent = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject
+        val agentId = agent.str("id")!!
+        val principal = service.authenticate("Bearer ${boot.token}")
+        val incompatible = createConfig(
+            boot,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"enabled":true,"permission":{"mode":"always_allow"}},"run_command":{"enabled":true}}}""",
+        )
+        runtime.loseWriteReceipt = true
+        runBlocking {
+            runtime.submit(principal, boot.project, agentId, "req-unknown", "write it", "enqueue")
+            runCatching { runtime.drainOnce() }
+            assertEquals("UNKNOWN", runtime.supervisor.status(agentId, principal.userId!!, "req-unknown")?.status)
+            val blocked = assertFailsWith<PlatformException> {
+                runtime.changeConfig(principal, boot.project, agentId, incompatible.str("id")!!)
+            }
+            assertEquals(409, blocked.status)
+            runtime.reconcileUnknown(principal, boot.project, agentId, "req-unknown", "failed", "checked disk")
+            assertEquals("UNKNOWN", runtime.supervisor.status(agentId, principal.userId!!, "req-unknown")?.status)
+            runtime.changeConfig(principal, boot.project, agentId, incompatible.str("id")!!)
+        }
+        assertEquals(incompatible.str("id"), store.get("agent", agentId)!!.data.str("config_id"))
+        runtime.close()
+        store.close()
+        dir.toFile().deleteRecursively()
     }
 
     @Test fun projectScopedOperatorCannotWriteOrgWideSkills() = testApplication {
@@ -313,6 +433,40 @@ class PlatformPartDBlockerTest {
         val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply())
         runtime.containerRunner = { FakeContainerRunner() }
         return Fixture(dir, store, sessions, service, runtime)
+    }
+
+    private fun provisionGatedAgent(
+        fixture: Fixture,
+        boot: Boot,
+        principal: Principal,
+        config: JsonObject,
+        agentId: String,
+        approvalTimeoutMillis: Long,
+    ): String {
+        val stored = fixture.store.get("config", config.str("id")!!)!!
+        val compiled = compileAgentConfig(parseConfigSource(stored.data.str("source")!!, stored.data.str("source_format") ?: "json"))
+        val snapshot = snapshotOf(stored.id, compiled)
+        val workspace = fixture.dir.resolve(agentId).also { Files.createDirectories(it) }
+        fixture.store.put(
+            "agent", agentId,
+            JsonObject(
+                jsonOf(
+                    "id" to agentId, "project_id" to boot.project, "config_id" to stored.id,
+                    "principal" to (principal.userId ?: principal.id), "state" to "idle",
+                    "workspace" to workspace.toString(), "instruction" to compiled.instruction,
+                ) + snapshot.toJson(),
+            ),
+            boot.org, boot.project,
+        )
+        runBlocking {
+            fixture.runtime.supervisor.provision(
+                SessionSpec(
+                    agentId, principal.userId ?: principal.id, "machine", workspace.toString(), "1",
+                    compiled.provider, stored.id, approvalTimeoutMillis = approvalTimeoutMillis,
+                ),
+            )
+        }
+        return agentId
     }
 
     private suspend fun io.ktor.server.testing.ApplicationTestBuilder.bootstrap(): Boot {
