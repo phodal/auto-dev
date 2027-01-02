@@ -424,6 +424,27 @@ class PlatformOutboundIntegrationTest {
         assertEquals(false, ordinary.thread?.bool("interaction"))
     }
 
+    @Test fun discordSlashCommandInputKeepsOptionsAndOmitsToken() {
+        val slash = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement(
+                """{"id":"interaction-3","type":2,"token":"super-secret-interaction-token","channel_id":"999","data":{"name":"ask","options":[{"name":"question","type":3,"value":"帮我分析这个错误"}]},"member":{"user":{"id":"U1","username":"dee"}}}""",
+            ).jsonObject,
+        )
+        assertEquals("/ask question=帮我分析这个错误", slash.text)
+        assertFalse(slash.text.contains("super-secret-interaction-token"), slash.text)
+        assertFalse(slash.text.contains("token"), slash.text)
+
+        val nested = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement(
+                """{"id":"interaction-4","type":2,"token":"nested-secret-token","channel_id":"999","data":{"name":"admin","options":[{"name":"user","type":2,"options":[{"name":"promote","type":1,"options":[{"name":"id","type":3,"value":"42"},{"name":"reason","type":3,"value":"oncall"}]}]}]},"message":{"id":"msg-2","content":"please review"}}""",
+            ).jsonObject,
+        )
+        assertEquals("/admin user promote id=42 reason=oncall please review", nested.text)
+        assertFalse(nested.text.contains("nested-secret-token"), nested.text)
+    }
+
     @Test fun threadContextIsBoundToSourceIntegration() {
         FakeProvider().use { fake ->
             withRuntime("outbound-cross-int", allowPrivate = true) { fixture ->

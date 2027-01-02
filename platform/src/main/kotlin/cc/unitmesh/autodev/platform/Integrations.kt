@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.platform
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
 data class IntegrationEvent(
@@ -28,11 +29,7 @@ object Integrations {
         "discord_thread", "discord" -> {
             val interaction = isDiscordInteraction(body)
             IntegrationEvent(
-                text = body.str("content")
-                    ?: body.obj("d")?.str("content")
-                    ?: body.obj("data")?.str("name")
-                    ?: body.str("text")
-                    ?: body.toString(),
+                text = discordInboundText(body, interaction),
                 actor = jsonOf(
                     "provider" to "discord",
                     "provider_user_id" to (
@@ -98,6 +95,25 @@ object Integrations {
         else -> IntegrationEvent(body.str("text") ?: body.str("message") ?: body.toString(), body.obj("actor"), "custom")
     }
 
+    fun discordInboundText(body: JsonObject, interaction: Boolean = isDiscordInteraction(body)): String {
+        if (interaction) {
+            val parts = mutableListOf<String>()
+            val data = body.obj("data")
+            data?.str("name")?.takeIf { it.isNotBlank() }?.let { parts += "/$it" }
+            data?.str("custom_id")?.takeIf { it.isNotBlank() }?.let { parts += it }
+            data?.arr("options")?.let { options ->
+                formatDiscordOptions(options).takeIf { it.isNotBlank() }?.let { parts += it }
+            }
+            body.str("content")?.takeIf { it.isNotBlank() }?.let { parts += it }
+            body.obj("message")?.str("content")?.takeIf { it.isNotBlank() }?.let { parts += it }
+            // Never fall back to the raw interaction body: it contains the interaction token.
+            return parts.joinToString(" ").ifBlank { "discord interaction" }
+        }
+        body.str("content")?.takeIf { it.isNotBlank() }?.let { return it }
+        body.obj("d")?.str("content")?.takeIf { it.isNotBlank() }?.let { return it }
+        return body.str("text") ?: body.toString()
+    }
+
     fun isDiscordInteraction(body: JsonObject): Boolean {
         if (body.str("token").isNullOrBlank() && body.obj("data") == null) return false
         val type = body.int("type") ?: body.str("type")?.toIntOrNull()
@@ -128,6 +144,19 @@ object Integrations {
         }
     }
 }
+
+private fun formatDiscordOptions(options: JsonArray): String =
+    options.mapNotNull { element ->
+        val option = element as? JsonObject ?: return@mapNotNull null
+        val name = option.str("name") ?: return@mapNotNull null
+        val nested = option.arr("options")
+        val value = option.str("value")
+        when {
+            nested.isNotEmpty() -> listOf(name, formatDiscordOptions(nested)).filter { it.isNotBlank() }.joinToString(" ")
+            !value.isNullOrBlank() -> "$name=$value"
+            else -> name
+        }
+    }.joinToString(" ")
 
 private fun decodeHex(value: String): ByteArray {
     val clean = value.trim()
