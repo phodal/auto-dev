@@ -207,6 +207,15 @@ class DurableWorkflowTest {
         assertEquals(RunStatus.CANCELLED, run.abandonUnknown().status)
     }
 
+    @Test fun abandoningAnInFlightSafeDeliveryRecordsUnknown() = runTest {
+        val run = workflow(open(), plan.copy(phases = listOf(read)))
+        run.start(input)
+        val late = run.claim()!!
+        assertEquals(RunStatus.UNKNOWN, run.abandonUnknown().status)
+        assertFails { run.complete(late, input) }
+        assertNull(run.claim())
+    }
+
     @Test fun cancellingAnInFlightWritePreservesUncertainty() = runTest {
         val run = workflow(open(), plan.copy(phases = listOf(write)))
         run.start(input)

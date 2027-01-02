@@ -91,7 +91,7 @@ class SessionSupervisor(
 
     /**
      * Cancel the observed request. A late completion cannot overwrite the terminal checkpoint.
-     * In-flight AT_MOST_ONCE work stays UNKNOWN instead of being treated as a clean cancel.
+     * An unconfirmed write stays UNKNOWN instead of being treated as a clean cancel.
      */
     suspend fun cancel(sessionId: String, principal: String, requestId: String): SubmissionView? {
         val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
