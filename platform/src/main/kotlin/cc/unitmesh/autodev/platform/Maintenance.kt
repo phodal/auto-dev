@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.platform
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -166,6 +167,7 @@ class Maintenance(
         } catch (_: Exception) {
             "pending"
         }
+        coroutineContext.ensureActive()
         service.store.put("webhook_delivery", delivery.id, jsonOf(
             "id" to delivery.id, "webhook_id" to webhook.id, "payload" to body,
             "state" to if (attempts >= 8 && state != "delivered") "gave_up" else state, "attempts" to attempts,

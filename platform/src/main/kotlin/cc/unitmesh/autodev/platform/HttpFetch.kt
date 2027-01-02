@@ -1,6 +1,9 @@
 package cc.unitmesh.autodev.platform
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
@@ -34,7 +37,7 @@ private fun rejectCleartextCredentials(url: String, headers: Map<String, String>
 }
 
 /** Connect to an address that already passed the private-network check, keeping Host and TLS SNI. */
-internal fun pinnedExchange(
+private suspend fun pinnedExchange(
     method: String,
     url: String,
     headers: Map<String, String>,
@@ -51,7 +54,8 @@ internal fun pinnedExchange(
     var last: Exception? = null
     for (address in addresses) {
         try {
-            Socket().use { raw ->
+            currentCoroutineContext().ensureActive()
+            return withCancellableSocket { raw ->
                 raw.connect(InetSocketAddress(address, port), 10_000)
                 raw.soTimeout = 30_000
                 val socket = if (uri.scheme == "https") {
@@ -78,13 +82,21 @@ internal fun pinnedExchange(
                 socket.getOutputStream().write(request.toByteArray())
                 if (payload.isNotEmpty()) socket.getOutputStream().write(payload)
                 socket.getOutputStream().flush()
-                return readHttpResponse(readBounded(socket.getInputStream(), 1_048_576))
+                readHttpResponse(readBounded(socket.getInputStream(), 1_048_576))
             }
         } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
             last = failure
         }
     }
     throw last ?: IllegalStateException("No reachable address for $url")
+}
+
+// Closing the underlying socket also interrupts a blocking TLS handshake or response read.
+private suspend fun <T> withCancellableSocket(exchange: (Socket) -> T): T = suspendCancellableCoroutine { continuation ->
+    val socket = Socket()
+    continuation.invokeOnCancellation { runCatching { socket.close() } }
+    if (continuation.isActive) continuation.resumeWith(runCatching { socket.use(exchange) })
 }
 
 private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray {
