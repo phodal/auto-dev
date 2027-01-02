@@ -73,7 +73,9 @@ private suspend fun pinnedExchange(
         uri.rawQuery?.let { append('?').append(it) }
     }
     var last: Exception? = null
+    val retryAfterWrite = method.equals("GET", true) || method.equals("HEAD", true)
     for (address in addresses) {
+        val transmitted = java.util.concurrent.atomic.AtomicBoolean(false)
         try {
             currentCoroutineContext().ensureActive()
             return withCancellableSocket { raw ->
@@ -100,6 +102,8 @@ private suspend fun pinnedExchange(
                     if (body != null) append("Content-Length: ${payload.size}\r\n")
                     append("\r\n")
                 }
+                // Mark transmission before the first write so a later read timeout cannot replay a POST.
+                transmitted.set(true)
                 socket.getOutputStream().write(request.toByteArray())
                 if (payload.isNotEmpty()) socket.getOutputStream().write(payload)
                 socket.getOutputStream().flush()
@@ -107,6 +111,7 @@ private suspend fun pinnedExchange(
             }
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
+            if (transmitted.get() && !retryAfterWrite) throw failure
             last = failure
         }
     }

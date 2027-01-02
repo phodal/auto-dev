@@ -49,7 +49,13 @@ class PlatformContractTest {
         }
 
         assertEquals(HttpStatusCode.OK, client.get("/console").status)
-        assertTrue(client.get("/api/openapi.json").bodyAsText().contains("Launch an agent"))
+        val openApi = client.get("/api/openapi.json").bodyAsText()
+        assertTrue(openApi.contains("/api/v1/login"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/projects/{project}/agents"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/machines"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/secrets"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/projects/{project}/integrations"))
+        assertTrue(openApi.contains("LaunchAgentRequest"))
         assertTrue(client.get("/healthz").bodyAsText().contains("ok"))
 
         val orgKey = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/api-keys", """{"name":"svc"}""").bodyAsText()).jsonObject
@@ -161,6 +167,22 @@ class PlatformContractTest {
             setBody(discordBody)
         }
         assertEquals(HttpStatusCode.OK, discordLaunch.status)
+        val agentsAfterUser = store.list("agent", projectId = project).size
+        val botBody = """{"config":"${config2.str("id")}","content":"bot echo","author":{"id":"BOT","username":"discordbot","bot":true}}"""
+        val botTimestamp = "1710000001"
+        val botSigner = java.security.Signature.getInstance("Ed25519")
+        botSigner.initSign(discordKeys.private)
+        botSigner.update((botTimestamp + botBody).toByteArray())
+        val botSignature = botSigner.sign().joinToString("") { "%02x".format(it) }
+        val botLaunch = client.post("/api/v1/orgs/$org/projects/$project/integrations/${discord.str("id")}/events") {
+            header("X-Signature-Ed25519", botSignature)
+            header("X-Signature-Timestamp", botTimestamp)
+            contentType(ContentType.Application.Json)
+            setBody(botBody)
+        }
+        assertEquals(HttpStatusCode.OK, botLaunch.status)
+        assertTrue(botLaunch.bodyAsText().contains("self_authored"))
+        assertEquals(agentsAfterUser, store.list("agent", projectId = project).size)
 
         val parsed = Integrations.parse("discord_thread", platformJson.parseToJsonElement("""{"content":"hi","author":{"id":"1","username":"a"}}""").jsonObject)
         assertEquals("hi", parsed.text)

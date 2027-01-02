@@ -108,6 +108,7 @@ class PlatformRuntime(
         profileId: String?,
         message: String,
         actor: JsonObject? = null,
+        integrationThread: JsonObject? = null,
         parentAgentId: String? = null,
         spawnDepth: Int = 0,
         spawnedAt: Long? = null,
@@ -135,6 +136,7 @@ class PlatformRuntime(
             spawnedAt?.let { put("spawned_at", it) }
             timeoutAt?.let { put("timeout_at", it) }
             actor?.let { put("actor", it) }
+            integrationThread?.let { put("integration_thread", it) }
             snapshotOf(config.id, compiled, runtimeSchemaVersion).toJson().forEach { (key, value) -> put(key, value) }
         }
         val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
@@ -1238,10 +1240,20 @@ class PlatformRuntime(
         return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config), compiled).second
     }
 
-    fun postIntegration(integration: Record, text: String): String {
-        val kind = integration.data.str("kind") ?: "custom"
-        throw PlatformException(501, "Integration outbound delivery is unavailable for $kind")
-    }
+    suspend fun postIntegration(
+        integration: Record,
+        text: String,
+        agent: Record? = null,
+        target: JsonObject? = null,
+    ): String = deliverIntegration(
+        service,
+        http,
+        integration,
+        text,
+        agent?.let(::compiledOf),
+        agent?.data?.obj("integration_thread"),
+        target,
+    )
 
     fun event(projectId: String, agentId: String, kind: String, payload: JsonObject) {
         val agent = service.store.get("agent", agentId)
