@@ -44,6 +44,7 @@ class Maintenance(
                 try {
                     val agent = service.store.get("agent", schedule.data.str("agent_id")!!)
                         ?: throw PlatformException(404, "Agent not found")
+                    if (agent.data.str("state") == "stopped") throw PlatformException(409, "Agent is stopped")
                     val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
                     runtime.submit(principal, agent.projectId!!, agent.id, newId("req"), schedule.data.str("message").orEmpty(), "queued")
                     service.store.put("schedule", schedule.id, kotlinx.serialization.json.JsonObject(schedule.data + ("state" to JsonPrimitive("delivered"))), schedule.orgId, schedule.projectId)
@@ -51,7 +52,7 @@ class Maintenance(
                     throw cancelled
                 } catch (failure: Exception) {
                     val next = schedule.data + ("last_error" to JsonPrimitive(failure.message ?: "Scheduled message failed"))
-                    val updated = if (permanentCronFailure(failure)) {
+                    val updated = if (permanentCronFailure(failure) || failure.message.orEmpty().contains("stopped")) {
                         next + ("state" to JsonPrimitive("failed"))
                     } else {
                         // Transient errors such as an offline machine stay scheduled for the next tick.

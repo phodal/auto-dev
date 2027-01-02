@@ -178,7 +178,7 @@ class PlatformRuntime(
         }
         if (input.data.str("state") != "delivered") throw PlatformException(409, "Input cannot be canceled")
         val currentAgent = agent(principal, projectId, agentId)
-        val executing = inputIsActivelyExecuting(currentAgent, input)
+        val executing = inputIsCurrentActiveTurn(currentAgent, input)
         val canceled = supervisor.cancel(agentId, currentAgent.data.str("principal")!!, requestId)
             ?: throw PlatformException(404, "Input not found")
         val terminal = canceled.status == "CANCELLED"
@@ -770,6 +770,15 @@ class PlatformRuntime(
                     runtimeLog.warning("Failed to cancel input ${input.id} while stopping ${target.id}: ${failure.message}")
                 }
             }
+        service.store.list("schedule", projectId = target.projectId)
+            .filter { it.data.str("agent_id") == target.id && it.data.str("state") == "scheduled" }
+            .forEach { schedule ->
+                service.store.put(
+                    "schedule", schedule.id,
+                    JsonObject(schedule.data + ("state" to JsonPrimitive("canceled"))),
+                    schedule.orgId, schedule.projectId,
+                )
+            }
         service.store.put("agent", target.id, JsonObject(target.data + ("state" to JsonPrimitive("stopped"))), target.orgId, target.projectId)
         event(target.projectId!!, eventParent.id, "subagent_stopped", jsonOf("agent_id" to target.id))
     }
@@ -1146,6 +1155,21 @@ class PlatformRuntime(
             return false
         }
         return true
+    }
+
+    /** Cascade only when this delivered input is the agent's current turn, not a later steer still waiting. */
+    private suspend fun inputIsCurrentActiveTurn(agent: Record, input: Record): Boolean {
+        if (!inputIsActivelyExecuting(agent, input)) return false
+        val principal = agent.data.str("principal") ?: return false
+        val delivered = service.store.list("input", projectId = agent.projectId)
+            .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
+            .sortedBy { it.updatedAt }
+        val running = delivered.firstOrNull { candidate ->
+            supervisor.status(agent.id, principal, candidate.id)?.status in setOf("RUNNING", "VERIFYING")
+        }
+        if (running != null) return running.id == input.id
+        val head = delivered.firstOrNull { inputIsActivelyExecuting(agent, it) }
+        return head?.id == input.id
     }
 
     private suspend fun cancelActiveSubagentInputs(parent: Record) {

@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.util.Base64
@@ -99,6 +100,8 @@ class DaemonMachineEnv(
         withContext(NonCancellable) {
             try {
                 call("process.cancel", buildJsonObject { put("invocationId", invocationId); put("callId", invocationId) }, 5_000)
+            } catch (timeout: TimeoutCancellationException) {
+                remoteLog.warning("Remote process cancel timed out for $invocationId: ${timeout.message}")
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

@@ -331,6 +331,103 @@ class PlatformP2FixTest {
         }
     }
 
+    @Test fun cancellingDeliveredSteerThatHasNotStartedDoesNotCancelRunningSubagent() {
+        withRuntime("autodev-p2-steer-cancel", hang = true) { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            runBlocking {
+                val parent = fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "parent-work")
+                val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+                val draining = launch {
+                    while (true) {
+                        fixture.runtime.drainOnce()
+                        delay(20)
+                    }
+                }
+                try {
+                    withTimeout(3_000) {
+                        while (fixture.runtime.supervisor.status(parent.str("id")!!, parentRecord.data.str("principal")!!, fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == parent.str("id") }.id)?.status != "RUNNING") {
+                            delay(20)
+                        }
+                    }
+                    val child = fixture.runtime.spawn(parentRecord, compiled, "fork", "child-work")
+                    val steer = fixture.runtime.submit(
+                        fixture.owner, fixture.project, parent.str("id")!!, "req-steer", "steer-later", "steer",
+                    )
+                    assertEquals("delivered", fixture.store.get("input", "req-steer")!!.data.str("state"))
+                    val childInput = fixture.store.list("input", projectId = fixture.project).first { it.data.str("agent_id") == child }
+                    fixture.runtime.cancelInput(fixture.owner, fixture.project, parent.str("id")!!, "req-steer")
+                    val childAfter = fixture.store.get("input", childInput.id)!!.data
+                    assertTrue(childAfter.str("state") in setOf("queued", "delivered"))
+                    assertTrue(childAfter.str("cancel_requested") != "true")
+                    assertTrue(steer.str("request_id") == "req-steer")
+                } finally {
+                    draining.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    @Test fun negativeChunkSizeIsRejected() {
+        val server = ServerSocket(0)
+        val worker = thread(isDaemon = true) {
+            server.accept().use { socket ->
+                val input = socket.getInputStream()
+                val buffer = ByteArray(1024)
+                var seen = ByteArray(0)
+                while (!seen.decodeToString().contains("\r\n\r\n")) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    seen += buffer.copyOf(n)
+                }
+                socket.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n".toByteArray(),
+                )
+                socket.getOutputStream().flush()
+            }
+        }
+        try {
+            val failure = assertFailsWith<Exception> {
+                runBlocking {
+                    withTimeout(2_000) { HttpFetch(true).get("http://127.0.0.1:${server.localPort}/neg") }
+                }
+            }
+            assertTrue(failure.message.orEmpty().contains("chunk", ignoreCase = true) || failure.cause?.message.orEmpty().contains("chunk", ignoreCase = true))
+        } finally {
+            server.close()
+            worker.join(1_000)
+        }
+    }
+
+    @Test fun stoppedAgentScheduleIsFailedInsteadOfRetried() {
+        withRuntime("autodev-p2-stopped-schedule") { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            val parent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "") }
+            val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+            val child = runBlocking { fixture.runtime.spawn(parentRecord, compiled, "fork", "child-work") }
+            val childRecord = fixture.store.get("agent", child)!!
+            val scheduleId = fixture.runtime.schedule(childRecord, "later", 0)
+            runBlocking { fixture.runtime.stopAgent(parentRecord, child) }
+            assertEquals("canceled", fixture.store.get("schedule", scheduleId)!!.data.str("state"))
+            fixture.store.put(
+                "schedule", scheduleId,
+                JsonObject(fixture.store.get("schedule", scheduleId)!!.data + ("state" to JsonPrimitive("scheduled"))),
+                fixture.owner.orgId, fixture.project,
+            )
+            runBlocking { Maintenance(fixture.service, fixture.runtime, HttpFetch(true)).runOnce() }
+            assertEquals("failed", fixture.store.get("schedule", scheduleId)!!.data.str("state"))
+        }
+    }
+
     @Test fun cancelPollAuthenticationDoesNotWriteMachineRow() {
         val dir = Files.createTempDirectory("autodev-p2-cancel-auth")
         val store = PlatformStore.open(dir.resolve("platform.db"))

@@ -120,7 +120,9 @@ private fun decodeChunked(body: ByteArray): ByteArray {
         val lineEnd = indexOfCrlf(body, offset)
         if (lineEnd < 0) break
         val sizeLine = body.copyOfRange(offset, lineEnd).decodeToString()
-        val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+        val size = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+            ?: throw IllegalArgumentException("Invalid chunk size")
+        require(size >= 0) { "Invalid chunk size" }
         if (size == 0) break
         val start = lineEnd + 2
         val end = (start + size).coerceAtMost(body.size)
