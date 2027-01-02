@@ -138,6 +138,7 @@ class PlatformStore private constructor(private val connection: Connection) : Au
     private val eventQueryCount = java.util.concurrent.atomic.AtomicLong()
     val eventQueries: Long get() = eventQueryCount.get()
 
+    @Synchronized
     fun events(agentId: String, after: Long = 0, limit: Int = 100): List<Pair<Long, JsonObject>> {
         eventQueryCount.incrementAndGet()
         return connection.prepareStatement(

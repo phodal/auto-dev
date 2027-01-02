@@ -86,12 +86,14 @@ class RecordingExecutionEnv(
         )
         return try {
             val recorded = block()
+            val failed = recorded.exitCode != null && recorded.exitCode != 0
             store.finish(
                 invocationId,
-                InvocationState.COMPLETED,
+                if (failed) InvocationState.FAILED else InvocationState.COMPLETED,
                 System.currentTimeMillis(),
                 exitCode = recorded.exitCode,
                 outputSummary = summarizeInvocationText(recorded.output),
+                error = if (failed) "process exited with code ${recorded.exitCode}" else null,
             )
             recorded.value
         } catch (cancelled: CancellationException) {
