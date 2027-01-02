@@ -9,6 +9,7 @@ import java.nio.file.Path
 fun main(args: Array<String>): Unit = runBlocking {
     val options = parseWorkerOptions(args.toList())
     val token = requireNotNull(System.getenv("AUTODEV4_WORKER_TOKEN")) { "AUTODEV4_WORKER_TOKEN is required" }
+    val journalLock = InvocationDbLock(options.stateDir)
     val invocations = cc.unitmesh.autodev.storage.sqlite.SqliteInvocationStore.open(options.stateDir.resolve("invocations.db"))
     val server = embeddedServer(CIO, host = options.host, port = options.port) {
         worker(options.workspace, token, options.allowShell, invocations)
@@ -20,6 +21,7 @@ fun main(args: Array<String>): Unit = runBlocking {
     Runtime.getRuntime().addShutdownHook(Thread {
         server.stop(500, 3_000)
         invocations.close()
+        journalLock.close()
     })
     kotlinx.coroutines.awaitCancellation()
 }
@@ -57,6 +59,6 @@ internal fun parseWorkerOptions(args: List<String>): WorkerOptions {
         }
     }
     val root = requireNotNull(workspace) { "--workspace is required" }
-    val resolvedState = stateDir ?: root.parent.resolve(".autodev4-worker").resolve(root.fileName.toString())
+    val resolvedState = stateDir ?: defaultInvocationStateDir(root, "worker")
     return WorkerOptions(root, host, port, allowShell, resolvedState)
 }

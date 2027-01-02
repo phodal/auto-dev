@@ -135,9 +135,12 @@ class PlatformStore private constructor(private val connection: Connection) : Au
         }
     }
 
-    @Synchronized
-    fun events(agentId: String, after: Long = 0, limit: Int = 100): List<Pair<Long, JsonObject>> =
-        connection.prepareStatement(
+    private val eventQueryCount = java.util.concurrent.atomic.AtomicLong()
+    val eventQueries: Long get() = eventQueryCount.get()
+
+    fun events(agentId: String, after: Long = 0, limit: Int = 100): List<Pair<Long, JsonObject>> {
+        eventQueryCount.incrementAndGet()
+        return connection.prepareStatement(
             "SELECT seq, payload FROM events WHERE agent_id=? AND seq>? ORDER BY seq LIMIT ?"
         ).use { statement ->
             statement.setString(1, agentId)
@@ -149,6 +152,7 @@ class PlatformStore private constructor(private val connection: Connection) : Au
                 }
             }
         }
+    }
 
     override fun close() = connection.close()
 

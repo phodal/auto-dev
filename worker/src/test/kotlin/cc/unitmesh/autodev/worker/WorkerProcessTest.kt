@@ -127,6 +127,20 @@ class WorkerProcessTest {
         }
     }
 
+    @Test fun remoteProcessRecordsSessionAndAgentIds() = runBlocking {
+        fixture(allowShell = true) { worker ->
+            val env = RemoteExecutionEnv("worker", worker.url, worker.client, worker.token, "sess-proc", "agt-proc")
+            env.process.run("echo recorded", 5.0, OperationContext("run-session", AbortSignal())) {}
+            val listed = worker.client.get("${worker.url}/v1/invocations?sessionId=sess-proc") {
+                header(HttpHeaders.Authorization, "Bearer ${worker.token}")
+            }
+            assertEquals(HttpStatusCode.OK, listed.status, listed.bodyAsText())
+            assertTrue(listed.bodyAsText().contains("sess-proc"), listed.bodyAsText())
+            assertTrue(listed.bodyAsText().contains("agt-proc"), listed.bodyAsText())
+            assertTrue(listed.bodyAsText().contains("process.run"), listed.bodyAsText())
+        }
+    }
+
     @Test fun cancellingTheHostCoroutineStopsTheRemoteShellAndItsChild() = runBlocking {
         fixture(allowShell = true) { worker ->
             val invocation = async {

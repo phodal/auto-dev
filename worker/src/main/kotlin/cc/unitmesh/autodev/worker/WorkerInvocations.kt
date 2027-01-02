@@ -47,22 +47,21 @@ internal suspend fun <T> InvocationStore.record(
     block: suspend () -> Pair<T, Finish>,
 ): T {
     val existing = get(invocationId)
-    if (existing == null) {
-        start(
-            WorkerInvocation(
-                invocationId = invocationId,
-                sessionId = sessionId,
-                agentId = agentId,
-                callId = callId,
-                kind = kind,
-                state = InvocationState.RUNNING,
-                inputSummary = summarizeInvocationText(inputSummary) ?: "",
-                startedAtMillis = System.currentTimeMillis(),
-            )
-        )
-    } else if (existing.state != InvocationState.RUNNING) {
+    if (existing != null) {
         error("Invocation $invocationId is ${existing.state}")
     }
+    start(
+        WorkerInvocation(
+            invocationId = invocationId,
+            sessionId = sessionId,
+            agentId = agentId,
+            callId = callId,
+            kind = kind,
+            state = InvocationState.RUNNING,
+            inputSummary = summarizeInvocationText(inputSummary) ?: "",
+            startedAtMillis = System.currentTimeMillis(),
+        )
+    )
     return try {
         val (value, finish) = block()
         finish(
@@ -83,9 +82,10 @@ internal suspend fun <T> InvocationStore.record(
         )
         throw cancelled
     } catch (failure: Exception) {
+        val cancelled = failure.message == "Operation aborted"
         finish(
             invocationId,
-            InvocationState.FAILED,
+            if (cancelled) InvocationState.CANCELLED else InvocationState.FAILED,
             System.currentTimeMillis(),
             error = failure.message ?: "invocation failed",
         )

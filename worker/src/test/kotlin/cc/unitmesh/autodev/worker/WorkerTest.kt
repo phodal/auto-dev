@@ -24,6 +24,7 @@ import cc.unitmesh.autodev.host.Registration
 import cc.unitmesh.autodev.host.STABLE_OPERATION_ATTEMPT
 import cc.unitmesh.autodev.host.jvm.toolsFrom
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
@@ -229,5 +230,71 @@ class WorkerTest {
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
             assertTrue(response.bodyAsText().contains("first"))
         }
+    }
+
+    @Test fun commandOnlyProcessRequestsGetDistinctJournalIds() = testApplication {
+        val root = Files.createTempDirectory("worker-command-only")
+        val store = cc.unitmesh.autodev.durable.MemoryInvocationStore()
+        application { worker(root, allowShell = true, invocations = store) }
+        val first = client.post("/v1/process/run") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"command":"echo one","sessionId":"sess-cmd","agentId":"agt-cmd"}""")
+        }
+        val second = client.post("/v1/process/run") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"command":"echo two","sessionId":"sess-cmd","agentId":"agt-cmd"}""")
+        }
+        assertEquals(HttpStatusCode.OK, first.status, first.bodyAsText())
+        assertEquals(HttpStatusCode.OK, second.status, second.bodyAsText())
+        val rows = store.listBySession("sess-cmd")
+        assertEquals(2, rows.size, rows.toString())
+        assertEquals(2, rows.map { it.invocationId }.toSet().size)
+        assertTrue(rows.none { it.invocationId == "worker" })
+    }
+
+    @Test fun cancelledProcessIsRecordedAsCancelled() = testApplication {
+        val root = Files.createTempDirectory("worker-cancel-state")
+        val store = cc.unitmesh.autodev.durable.MemoryInvocationStore()
+        application { worker(root, allowShell = true, invocations = store) }
+        kotlinx.coroutines.coroutineScope {
+            val running = async {
+                client.post("/v1/process/run") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"command":"sleep 20","callId":"call-cancel","invocationId":"inv-cancel"}""")
+                }
+            }
+            delay(200)
+            client.post("/v1/process/cancel") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"callId":"call-cancel","invocationId":"inv-cancel"}""")
+            }
+            running.await()
+        }
+        val row = store.get("inv-cancel")
+        assertEquals(cc.unitmesh.autodev.durable.InvocationState.CANCELLED, row?.state)
+    }
+
+    @Test fun secondOperationCannotFinishAnotherRunningInvocation() = testApplication {
+        val root = Files.createTempDirectory("worker-id-owner")
+        Files.writeString(root.resolve("note.txt"), "from-worker")
+        val store = cc.unitmesh.autodev.durable.MemoryInvocationStore()
+        application { worker(root, allowShell = true, invocations = store) }
+        kotlinx.coroutines.coroutineScope {
+            val running = async {
+                client.post("/v1/process/run") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"command":"sleep 2","callId":"call-owner","invocationId":"inv-owner"}""")
+                }
+            }
+            delay(150)
+            val stolen = client.post("/v1/files/read") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"path":"note.txt","callId":"read-owner","invocationId":"inv-owner"}""")
+            }
+            assertTrue(stolen.status != HttpStatusCode.OK, stolen.bodyAsText())
+            running.await()
+        }
+        assertEquals(cc.unitmesh.autodev.durable.InvocationState.COMPLETED, store.get("inv-owner")?.state)
+        assertEquals("process.run", store.get("inv-owner")?.kind)
     }
 }

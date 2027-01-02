@@ -172,7 +172,11 @@ internal suspend fun executeDaemonJob(
         val result = executeDaemonJobBody(kind, payload, files, search, process, running, invocationId, context)
         val ok = result["ok"]?.jsonPrimitive?.content != "false"
         result to Finish(
-            if (ok) InvocationState.COMPLETED else InvocationState.FAILED,
+            when {
+                kind == "process.run" && context.signal.aborted -> InvocationState.CANCELLED
+                ok -> InvocationState.COMPLETED
+                else -> InvocationState.FAILED
+            },
             exitCode = result.str("exitCode")?.toIntOrNull(),
             outputSummary = result.str("output") ?: result.str("content"),
             error = result.str("error"),

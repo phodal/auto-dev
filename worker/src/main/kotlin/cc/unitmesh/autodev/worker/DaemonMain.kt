@@ -21,12 +21,13 @@ fun main(args: Array<String>) = runBlocking {
     }
     val token = requireNotNull(System.getenv("AUTODEV4_MACHINE_TOKEN")) { "AUTODEV4_MACHINE_TOKEN is required" }
     val root = requireNotNull(workspace) { "--workspace is required" }
-    val invocations = cc.unitmesh.autodev.storage.sqlite.SqliteInvocationStore.open(
-        (stateDir ?: root.parent.resolve(".autodev4-daemon").resolve(root.fileName.toString())).resolve("invocations.db")
-    )
+    val resolvedState = stateDir ?: defaultInvocationStateDir(root, "daemon")
+    val journalLock = InvocationDbLock(resolvedState)
+    val invocations = cc.unitmesh.autodev.storage.sqlite.SqliteInvocationStore.open(resolvedState.resolve("invocations.db"))
     try {
         runDaemon(base.trimEnd('/'), token, root, allowShell, invocations)
     } finally {
         invocations.close()
+        journalLock.close()
     }
 }

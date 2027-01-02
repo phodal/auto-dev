@@ -21,6 +21,7 @@ import io.ktor.serialization.kotlinx.json.json
 import cc.unitmesh.autodev.gateway.DEFAULT_SSE_QUEUE_CAPACITY
 import cc.unitmesh.autodev.gateway.SseQueueOverflow
 import cc.unitmesh.autodev.gateway.sendBounded
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -35,6 +36,7 @@ fun Application.platformApi(
 ) {
     install(ContentNegotiation) { json(platformJson) }
     install(SSE)
+    install(io.ktor.server.http.HttpRequestLifecycle) { cancelCallOnClose = true }
     intercept(ApplicationCallPipeline.Monitoring) {
         try {
             proceed()
@@ -333,7 +335,11 @@ fun Application.platformApi(
                         replayed++
                         if (catchingUp && replayed % sseQueueCapacity == 0) kotlinx.coroutines.delay(5)
                     }
-                    if (page.isEmpty()) catchingUp = false
+                    if (page.isEmpty()) {
+                        catchingUp = false
+                        if (!offer(ServerSentEvent(comments = "keepalive"))) throw SseQueueOverflow()
+                    }
+                    kotlin.coroutines.coroutineContext.ensureActive()
                     kotlinx.coroutines.delay(50)
                 }
             }

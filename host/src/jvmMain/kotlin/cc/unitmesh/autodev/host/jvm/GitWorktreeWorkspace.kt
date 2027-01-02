@@ -51,12 +51,23 @@ class GitWorktreeWorkspace(
         require(sessionId.isNotBlank()) { "sessionId is required" }
         val path = worktreePath(sessionId)
         if (Files.exists(path)) {
-            val marker = readMarker(sessionId) ?: throw WorkspaceConflict("Refusing to reuse a worktree this platform did not create")
+            val marker = readMarker(sessionId)
+            if (marker == null) {
+                recoverPartial(sessionId, branch, path)
+                return status(sessionId)
+            }
             require(marker.sessionId == sessionId) { "Worktree belongs to another session" }
             requireRecordedRepo(marker)
             return status(sessionId)
         }
-        git(source, sourceGitDir, "worktree", "add", "-b", branch, path.toString())
+        try {
+            git(source, sourceGitDir, "worktree", "add", "-b", branch, path.toString())
+        } catch (failure: Exception) {
+            if (Files.isDirectory(path) && recoverable(path, branch)) {
+                writeMarker(WorkspaceMarker(sessionId, branch, source.toString(), recordedGitDir(path).toString()))
+            }
+            throw failure
+        }
         val gitDir = recordedGitDir(path)
         writeMarker(WorkspaceMarker(sessionId, branch, source.toString(), gitDir.toString()))
         return status(sessionId)
@@ -81,6 +92,9 @@ class GitWorktreeWorkspace(
     }
 
     fun destroy(sessionId: String, force: Boolean = false) {
+        if (readMarker(sessionId) == null && Files.isDirectory(worktreePath(sessionId))) {
+            recoverPartial(sessionId, "autodev/$sessionId", worktreePath(sessionId))
+        }
         val path = ownedPath(sessionId)
         val marker = readMarker(sessionId)!!
         if (!force) {
@@ -112,6 +126,20 @@ class GitWorktreeWorkspace(
             throw WorkspaceConflict("当前工作区有未提交改动，切换前需要确认暂停")
         }
         return enter(toSession, acknowledgeDirty)
+    }
+
+    private fun recoverPartial(sessionId: String, branch: String, path: Path) {
+        if (!recoverable(path, branch)) {
+            throw WorkspaceConflict("Refusing to reuse a worktree this platform did not create")
+        }
+        writeMarker(WorkspaceMarker(sessionId, branch, source.toString(), recordedGitDir(path).toString()))
+    }
+
+    private fun recoverable(path: Path, branch: String): Boolean = try {
+        val gitDir = recordedGitDir(path)
+        git(path, gitDir, "rev-parse", "--abbrev-ref", "HEAD") == branch
+    } catch (_: Exception) {
+        false
     }
 
     private fun unmergedCommits(branch: String): Int {

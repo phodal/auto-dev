@@ -98,6 +98,49 @@ class GitWorktreeWorkspaceTest {
         trees.toFile().deleteRecursively()
     }
 
+    @Test fun partialWorktreeWithoutMarkerCanBeRecoveredAndDestroyed() {
+        val repo = Files.createTempDirectory("autodev-repo-partial")
+        val trees = Files.createTempDirectory("autodev-trees-partial")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val path = trees.resolve("sess-partial")
+        git(repo, "worktree", "add", "-b", "autodev/sess-partial", path.toString())
+        val workspaces = GitWorktreeWorkspace(repo, trees)
+        val recovered = workspaces.create("sess-partial")
+        assertEquals(path.toAbsolutePath().normalize(), recovered.path)
+        workspaces.destroy("sess-partial", force = true)
+        assertTrue(Files.notExists(path))
+        repo.toFile().deleteRecursively()
+        trees.toFile().deleteRecursively()
+    }
+
+    @Test fun markerMustMatchRecordedRepository() {
+        val repo = Files.createTempDirectory("autodev-repo-marker")
+        val other = Files.createTempDirectory("autodev-repo-other")
+        val trees = Files.createTempDirectory("autodev-trees-marker")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        git(other, "init", "-q")
+        val workspaces = GitWorktreeWorkspace(repo, trees)
+        workspaces.create("sess-marker")
+        Files.writeString(
+            trees.resolve(".owners").resolve("sess-marker.json"),
+            """{"sessionId":"sess-marker","branch":"autodev/sess-marker","repo":"$other","gitDir":"${repo.resolve(".git")}","createdBy":"autodev4"}""",
+        )
+        assertFailsWith<WorkspaceConflict> { workspaces.status("sess-marker") }
+        repo.toFile().deleteRecursively()
+        other.toFile().deleteRecursively()
+        trees.toFile().deleteRecursively()
+    }
+
     private fun git(cwd: java.nio.file.Path, vararg args: String) {
         val process = ProcessBuilder(listOf("git", "-C", cwd.toString()) + args).redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader().readText()

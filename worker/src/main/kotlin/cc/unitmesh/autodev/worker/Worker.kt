@@ -213,7 +213,7 @@ fun Application.worker(
         post("/v1/process/run") {
             if (!allowShell) return@post call.respond(HttpStatusCode.Forbidden)
             val body = call.receive<ProcessRequest>()
-            val key = body.invocationId.ifBlank { body.callId }
+            val key = resolveInvocationId(body.invocationId.takeUnless { it == body.callId && it == "worker" }, body.callId)
             val signal = AbortSignal()
             val registered = synchronized(processLock) {
                 purgeExpiredCancellations(cancelled)
