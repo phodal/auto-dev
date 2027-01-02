@@ -237,7 +237,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            service.project(principal, call.parameters["project"]!!)
+            runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
             val after = call.request.queryParameters["after_sequence"]?.toLongOrNull() ?: 0
             call.respond(JsonArray(service.store.events(call.parameters["agent"]!!, after).map { (seq, event) ->
                 JsonObject(event + ("sequence" to JsonPrimitive(seq)))
@@ -245,7 +245,8 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         }
         sse("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream") {
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization) ?: call.request.queryParameters["access_token"]?.let { "Bearer $it" })
-            service.project(principal, call.parameters["project"]!!)
+            if (principal.orgId != call.parameters["org"]) throw PlatformException(404, "Organization not found")
+            runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
             var after = call.request.queryParameters["after_sequence"]?.toLongOrNull() ?: 0
             repeat(50) {
                 service.store.events(call.parameters["agent"]!!, after).forEach { (seq, event) ->
@@ -256,20 +257,21 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             }
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace") {
-            org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
             call.respond(JsonArray(runtime.trace(call.parameters["agent"]!!)))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/attachments") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            val agent = service.store.get("agent", call.parameters["agent"]!!) ?: throw PlatformException(404, "Agent not found")
-            service.project(principal, call.parameters["project"]!!)
+            val agent = runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
             val body = call.receive<JsonObject>()
             val bytes = java.util.Base64.getDecoder().decode(body.str("content_base64")!!)
             val id = runtime.putArtifact(agent, body.str("name") ?: "attachment", bytes, body.str("content_type") ?: "application/octet-stream")
             call.respond(jsonOf("artifact_id" to id))
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/artifacts/{artifact}") {
-            org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            runtime.requireArtifact(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["artifact"]!!)
             val blob = service.store.getBlob("artifact", call.parameters["artifact"]!!) ?: return@get call.respond(HttpStatusCode.NotFound)
             call.respondBytes(blob.second, ContentType.parse(blob.first))
         }

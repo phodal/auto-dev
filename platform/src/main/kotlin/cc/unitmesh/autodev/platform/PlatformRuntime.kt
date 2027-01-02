@@ -142,7 +142,23 @@ class PlatformRuntime(
         var handled = supervisor.drainOnce()
         handled += deliverReadyInputs()
         handled += supervisor.drainOnce()
+        publishCompletedAnswers()
         return handled
+    }
+
+    suspend fun publishCompletedAnswers() {
+        service.store.list("input").filter { it.data.str("state") == "delivered" }.forEach { input ->
+            val agent = service.store.get("agent", input.data.str("agent_id") ?: return@forEach) ?: return@forEach
+            val principal = agent.data.str("principal") ?: return@forEach
+            val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
+            if (status.status != "COMPLETED" || status.answer.isNullOrBlank()) return@forEach
+            val already = service.store.events(agent.id).any { (_, event) ->
+                event.str("event_kind") == "assistant_message" && event.obj("data")?.str("request_id") == input.id
+            }
+            if (!already) {
+                event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
+            }
+        }
     }
 
     suspend fun deliverReadyInputs(now: Long = System.currentTimeMillis()): Int {
@@ -219,7 +235,19 @@ class PlatformRuntime(
         val stream = streamOverride ?: resolveStream(agent.orgId!!, model)
         return HostCapabilities(
             model, stream, registrations, authorizer(agent, compiled), env, compiled.instruction,
+            options = providerOptions(agent.orgId!!, compiled),
         )
+    }
+
+    fun requireAgent(principal: Principal, projectId: String, agentId: String): Record = agent(principal, projectId, agentId)
+
+    fun requireArtifact(principal: Principal, projectId: String, agentId: String, artifactId: String): Record {
+        requireAgent(principal, projectId, agentId)
+        val artifact = service.store.get("artifact", artifactId) ?: throw PlatformException(404, "Artifact not found")
+        if (artifact.projectId != projectId || artifact.data.str("agent_id") != agentId) {
+            throw PlatformException(404, "Artifact not found")
+        }
+        return artifact
     }
 
     private fun authorizer(agent: Record, compiled: CompiledAgentConfig) = Authorizer { operation ->
@@ -430,9 +458,10 @@ class PlatformRuntime(
     fun completeCustomTool(principal: Principal, projectId: String, toolCallId: String, result: String): JsonObject {
         service.project(principal, projectId)
         val call = service.store.get("tool_call", toolCallId) ?: throw PlatformException(404, "Tool call not found")
+        if (call.projectId != projectId) throw PlatformException(404, "Tool call not found")
         if (call.data.str("state") == "completed") throw PlatformException(409, "Result already submitted")
         val data = JsonObject(call.data + mapOf("state" to JsonPrimitive("completed"), "result" to JsonPrimitive(result)))
-        service.store.put("tool_call", toolCallId, data, call.orgId, projectId)
+        service.store.put("tool_call", toolCallId, data, call.orgId, call.projectId)
         return data
     }
 
@@ -639,6 +668,13 @@ class PlatformRuntime(
             put("api", api)
             if (baseUrl != null) put("baseUrl", baseUrl)
         })
+    }
+
+    private fun providerOptions(orgId: String, compiled: CompiledAgentConfig): JsonObject {
+        val provider = service.store.list("provider", orgId).firstOrNull { it.data.str("name") == compiled.provider }
+            ?: return JsonObject(emptyMap())
+        val secretId = provider.data.str("secret_id") ?: return JsonObject(emptyMap())
+        return buildJsonObject { put("apiKey", service.secretValue(orgId, secretId)) }
     }
 
     private fun resolveStream(orgId: String, model: Model): ModelStream {
