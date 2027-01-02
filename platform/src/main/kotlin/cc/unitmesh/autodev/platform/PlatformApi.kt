@@ -359,6 +359,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
                 val expected = "sha256=" + hmacSha256Hex(secret, raw)
                 if (signature != expected && signature != hmacSha256Hex(secret, raw)) throw PlatformException(401, "Invalid integration signature")
             }
+            if (body.str("type") == "url_verification") {
+                call.respond(jsonOf("challenge" to (body.str("challenge") ?: "")))
+                return@post
+            }
             val parsed = Integrations.parse(integration.data.str("kind") ?: "custom", body)
             val principal = Principal("org", integration.orgId!!, integration.orgId, null, "admin")
             val launched = runtime.launch(principal, integration.projectId!!, body.str("config"), body.str("profile") ?: integration.data.obj("settings")?.str("profile_id"), parsed.text, parsed.actor)

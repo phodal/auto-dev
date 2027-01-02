@@ -178,6 +178,7 @@ class PlatformRuntime(
     suspend fun promoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
         if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be promoted")
         service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("steer"))), input.orgId, projectId)
         return deliverInput(agent, requestId)
@@ -186,6 +187,7 @@ class PlatformRuntime(
     suspend fun demoteInput(principal: Principal, projectId: String, agentId: String, requestId: String): JsonObject {
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
+        if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
         if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be demoted")
         val data = JsonObject(input.data + ("mode" to JsonPrimitive("enqueue")))
         service.store.put("input", requestId, data, input.orgId, projectId)
@@ -280,6 +282,7 @@ class PlatformRuntime(
         service.ownedProject(projectId, "config", configId)
         val config = service.store.get("config", configId) ?: throw PlatformException(404, "Config not found")
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
+        enforceGrants(principal, projectId, compiled)
         val data = JsonObject(agent.data + mapOf(
             "config_id" to JsonPrimitive(configId),
             "instruction" to JsonPrimitive(compiled.instruction),
@@ -542,6 +545,10 @@ class PlatformRuntime(
             return service.readMemory(agent.projectId!!, parts[0], parts.getOrElse(1) { "" })
         }
         val id = path.removePrefix("/artifacts/")
+        val artifact = service.store.get("artifact", id) ?: throw PlatformException(404, "Artifact not found")
+        if (artifact.projectId != agent.projectId || artifact.data.str("agent_id") != agent.id) {
+            throw PlatformException(404, "Artifact not found")
+        }
         return service.store.getBlob("artifact", id)?.second?.decodeToString() ?: throw PlatformException(404, "Artifact not found")
     }
 
@@ -581,6 +588,7 @@ class PlatformRuntime(
     fun createPoolMachine(agent: Record, poolId: String?): JsonObject {
         val pool = if (poolId != null) service.store.get("pool", poolId) else service.store.list("pool", agent.orgId).firstOrNull()
         pool ?: throw PlatformException(404, "Machine pool not found")
+        if (pool.orgId != agent.orgId) throw PlatformException(404, "Machine pool not found")
         val machineId = newId("mch")
         val workspace = Path.of(pool.data.str("workspace_root")!!).resolve(machineId)
         Files.createDirectories(workspace)
@@ -592,6 +600,9 @@ class PlatformRuntime(
 
     fun deletePoolMachine(agent: Record, machineId: String) {
         val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
+        if (machine.orgId != agent.orgId) throw PlatformException(404, "Machine not found")
+        val bound = listMachines(agent).any { it.str("machine_id") == machineId }
+        if (!bound) throw PlatformException(404, "Machine is not bound")
         require(machine.data.str("source_kind") == "local") { "Only pool machines can be deleted" }
         service.store.delete("machine", machineId)
         service.store.list("binding", projectId = agent.projectId).filter { it.data.str("machine_id") == machineId }
@@ -623,14 +634,28 @@ class PlatformRuntime(
         return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString().take(16_384), "agent_id" to agent.id).toString()
     }
 
-    fun processState(processId: String) = processes.snapshot(processes.get(processId)).toString()
-    fun writeProcess(processId: String, data: String): String {
+    fun processState(processId: String, agent: Record? = null): String {
+        val live = processes.get(processId)
+        if (agent != null && live.agentId != agent.id) throw PlatformException(404, "Process not found")
+        return processes.snapshot(live).toString()
+    }
+    fun writeProcess(processId: String, data: String, agent: Record? = null): String {
+        val live = processes.get(processId)
+        if (agent != null && live.agentId != agent.id) throw PlatformException(404, "Process not found")
         processes.write(processId, data)
         return "accepted ${data.length} bytes"
     }
-    fun stopProcess(processId: String) { processes.stop(processId, terminate = true) }
+    fun stopProcess(processId: String, agent: Record? = null) {
+        val live = processes.get(processId)
+        if (agent != null && live.agentId != agent.id) throw PlatformException(404, "Process not found")
+        processes.stop(processId, terminate = true)
+    }
     fun listProcesses(agent: Record) = processes.list(agent.id)
-    fun watchProcess(processId: String, pattern: String) = processes.watch(processId, pattern).toString()
+    fun watchProcess(processId: String, pattern: String, agent: Record? = null): String {
+        val live = processes.get(processId)
+        if (agent != null && live.agentId != agent.id) throw PlatformException(404, "Process not found")
+        return processes.watch(processId, pattern).toString()
+    }
 
     suspend fun spawn(parent: Record, compiled: CompiledAgentConfig, key: String, task: String): String {
         val spec = compiled.subagents[key]?.jsonObject ?: throw PlatformException(400, "Unknown subagent $key")
@@ -861,6 +886,10 @@ class PlatformRuntime(
     }
 
     private fun bind(agent: Record, machineId: String) {
+        val existing = service.store.list("binding", projectId = agent.projectId).any {
+            it.data.str("agent_id") == agent.id && it.data.str("machine_id") == machineId
+        }
+        if (existing) return
         val id = newId("bnd")
         service.store.put("binding", id, jsonOf("id" to id, "agent_id" to agent.id, "machine_id" to machineId, "state" to "attached"), agent.orgId, agent.projectId)
     }
