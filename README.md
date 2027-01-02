@@ -1,12 +1,26 @@
 # AutoDev 4
 
-AutoDev 4 是独立的 Kotlin Multiplatform Coding Agent Runtime，提供 JVM CLI、ACP stdio、Node SDK、Durable 存储、Gateway 和远程 Worker。Android、iOS、JS 和 Wasm 目标保留，编辑器与应用通过宿主端口或协议接入。
+> **Work in Progress (WIP)** — CLI options, SDK APIs, and platform support may change before the stable release.
 
-[English](README.en.md)
+AutoDev is a coding agent that works directly in a local project. Ask it to trace a feature through the code, find the tests that cover it, and propose a change. The CLI starts with read-only tools. You decide when to let it edit files or run commands.
 
-## 快速开始
+Use the JVM CLI from a terminal, connect an editor through the Agent Client Protocol (ACP), or embed the Kotlin Multiplatform runtime with the Node.js SDK.
 
-使用 JDK 21，在仓库根目录运行 Gradle Wrapper。JVM 入口无需 Android SDK、Node、Xcode 或 IDE。
+[Usage guide](docs/usage.en.md) · [中文使用说明](docs/usage.md) · [Documentation index](docs/README.md)
+
+## Try a repair without an API key
+
+From the repository root on macOS or Linux, use JDK 21, Git, [Node.js 26](.node-version), and npm. The first build downloads dependencies.
+
+```sh
+./gradlew :gateway:recoverableChecks --args='--scenario normal'
+```
+
+The demo creates a separate Git repository under `build/recoverable-checks/`. Two tests fail because an addition function subtracts its arguments. A simulated model asks AutoDev to change `-` to `+`, then both tests pass. The edit and test runs are real. See [recoverable checks](examples/recoverable-checks/README.md) to try a crash, cancellation, or reconnect.
+
+## Build the CLI
+
+Run these commands from the repository root with JDK 21, Node.js, and npm. Gradle uses npm to install the QuickJS dependency for [Code Mode](docs/CODEMODE.md).
 
 ```sh
 ./gradlew :cli:installDist
@@ -14,23 +28,51 @@ export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
 "$AUTODEV3_BIN" --help
 ```
 
-CLI 可执行文件名 `autodev3` 和环境变量前缀 `AUTODEV3_` 暂时保留兼容性。密钥通过进程环境或显式 `--env-file` 提供。DeepSeek 示例见 [`.env.example`](.env.example)，默认模型为 `deepseek-flash`。
+The help output starts with `AutoDev 4` and is currently in Chinese. The executable keeps the name `autodev3` and the configuration variables keep the `AUTODEV3_` prefix for compatibility.
 
-配置模型后即可对本地项目提问：
+## Explore a project
+
+Choose a model that supports tool calls and streaming over server-sent events (SSE). The example assumes an OpenAI-compatible Chat Completions server running locally. Replace the model ID and base URL with yours. For a remote service, use HTTPS and supply `AUTODEV3_API_KEY` through your environment if required. The provider can receive source code and tool output.
 
 ```sh
 export AUTODEV3_MODEL='your-model-id'
-export AUTODEV3_BASE_URL='https://api.example.com/v1'
-"$AUTODEV3_BIN" --workspace /absolute/path/to/repo -- '读取 README 并说明项目结构'
+export AUTODEV3_BASE_URL='http://127.0.0.1:8000/v1'
+export AUTODEV3_API='openai-completions'
 ```
 
-默认只开放只读工具。写入、Shell、会话、ACP 和 Node SDK 见[使用说明](docs/usage.md)。
+Try AutoDev on its own source. Run both commands from the repository root in the same shell. The second command reopens the first conversation.
 
-## 架构
+```sh
+"$AUTODEV3_BIN" --workspace "$PWD" --session cli-review -- \
+  'Trace --allow-write from the CLI argument parser to the file tools. Cite the files.'
+
+"$AUTODEV3_BIN" --workspace "$PWD" --session cli-review -- \
+  'Which tests cover that behavior? Show me the smallest test command I can run.'
+```
+
+To explore another project, pass its absolute path to `--workspace` and choose a new session name. The CLI stores session history under `~/.autodev3/sessions` by default. See [model configuration](docs/usage.en.md#http-and-acp) for other protocols and the [DeepSeek example](.env.example).
+
+## Control what the agent can do
+
+| CLI option | Access granted for this invocation |
+| --- | --- |
+| Default | List, search, and read files in the workspace. |
+| `--allow-write` | Edit existing files and write new ones in the workspace. |
+| `--allow-shell` | Run Bash as your OS user. Commands can write files outside the workspace and access the network. |
+
+Reopening a session restores the conversation. You must grant write or shell access again for each run. In ACP mode, the editor must also approve each edit, write, or shell command.
+
+## Integrate AutoDev
+
+- **Editors** can launch `"$AUTODEV3_BIN" acp --workspace "$PWD"` over standard input and output. The client's working directory must match the workspace. See the [ACP setup guide](docs/IDE-INDEPENDENCE.md).
+- **Node.js applications** can [create an agent session](docs/usage.en.md#node-sdk-and-trusted-extensions) and choose which tools to expose. The [plugin guide](docs/PLUGINS.md) covers Java and JavaScript extensions.
+- **Runtime contributors** can start with the [architecture](docs/ARCHITECTURE.md), [build and test instructions](docs/usage.en.md#build-and-test), and [Pi compatibility tests](docs/CONFORMANCE.md). Android, iOS, and Wasm are [library targets](docs/usage.en.md#platforms) that require a host application.
+
+## Architecture
 
 ```mermaid
 flowchart TD
-    Client[CLI / ACP / 嵌入式宿主] --> Host[host]
+    Client[CLI / ACP / embedded host] --> Host[host]
     Host --> Session[coding-agent]
     Host --> Code[codemode]
     Code --> Session
@@ -38,26 +80,15 @@ flowchart TD
     Agent --> AI[ai]
     Agent --> Schema[schema]
     Host --> Durable[durable]
+    Host --> Context[context-engine]
     SQLite[storage-sqlite] --> Durable
     Postgres[storage-postgres] --> Durable
     Gateway[gateway] --> Host
     Worker[worker] --> Host
 ```
 
-Host 绑定工作区、权限、执行目标和会话生命周期。Agent Loop 负责模型与工具循环，协议适配和平台 I/O 留在各自边界。完整依赖图、可扩展端口和当前平台限制见[架构设计](docs/ARCHITECTURE.md)。
+The host controls workspace access and records the outcome of each authorized action. The [gateway and workers](docs/CLOUD-RUNTIME.md) support remote execution. See [durable storage](docs/DURABLE-GUARANTEES.md) for how sessions recover after an interruption.
 
-## 文档
+## License
 
-| 主题 | 说明 |
-|---|---|
-| [使用说明](docs/usage.md) | CLI、ACP、DeepSeek、Node SDK 与离线示例 |
-| [架构设计](docs/ARCHITECTURE.md) | 模块边界、执行顺序与授权回执 |
-| [插件指南](docs/PLUGINS.md) | JVM JAR、JS ESM 与内置扩展 |
-| [编辑器接入](docs/IDE-INDEPENDENCE.md) | ACP 配置、能力与限制 |
-| [Code Mode](docs/CODEMODE.md) | 只读 guest 脚本调用宿主工具 |
-| [文档目录](docs/README.md) | 验收范围、检查命令、Durable 保证与构建记录 |
-| [可恢复检查示例](examples/recoverable-checks/README.md) | 修改、失败、硬退出、取消和重连 |
-
-## 许可
-
-项目采用 [MPL 2.0](LICENSE)。Pi 相关许可见 [NOTICE](NOTICE.md)。
+AutoDev is licensed under the [Mozilla Public License 2.0](LICENSE). The [third-party notices](NOTICE.md) include the MIT license for the Pi runtime adaptations.

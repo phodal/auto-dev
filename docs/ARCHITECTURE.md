@@ -19,6 +19,8 @@ flowchart TD
   Agent --> AI["ai · Model / Transcript / Stream"]
   Agent --> Schema["schema · 参数校验和类型转换"]
   Host --> Ports["Workspace / Process / ReceiptStore"]
+  Host --> Context["context-engine · 任务上下文"]
+  CLI --> Context
   Session --> Ports
   Transport["注入的 ChatHttpTransport / ModelStream"] --> AI
   Plugins["JVM JAR / JS ESM / 内置工厂"] --> Host
@@ -29,7 +31,7 @@ flowchart TD
 
 ## KMP 边界
 
-七个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。六个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`platform`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
+八个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`context-engine`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。六个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`platform`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
 
 | 层 | 共享实现 | 平台实现 | 当前缺口 |
 |---|---|---|---|
@@ -38,6 +40,7 @@ flowchart TD
 | `agent` | 无状态循环、工具批次、有状态 Agent | JS 适配 Promise、异步迭代器和默认可选流函数 | 原生宿主必须显式注入 `ModelStream` |
 | `coding-agent` | 会话树、压缩、工具端口、系统提示 | JS 提供 Node 文件与进程、会话文件宿主和 Pi 风格扩展 | Wasm / Android / iOS 没有本机工作区实现 |
 | `codemode` | 代码执行端口与工具桥接 | JVM 注入 QuickJS WASM sidecar | 其他平台显式报告当前引擎不可用 |
+| `context-engine` | 工作区索引、词法检索、预算组装与已批准记忆召回 | JVM 读取本机工作区和 Git 历史 | 其他平台由宿主注入文件、历史和记忆端口 |
 | `durable` | 日志、租约、回执、工作流与收件箱契约 | JDBC 后端独立置于 JVM 模块 | 原生和浏览器持久化后端需由宿主实现 |
 | `host` | 绑定、授权、回执、插件图 | JVM 提供磁盘工作区、会话锁和 JAR，JS 提供 ESM 装载 | Android / iOS / Wasm 只能装内置插件，也没有本地 CLI |
 | `cli` | 无 | JVM 终端与 ACP stdio | 协议类型留在这一层 |
@@ -55,6 +58,7 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 | `agent` | 无状态循环、工具批次、钩子和有状态 Agent | Agent 持有队列和正在运行的状态。工具执行只认结构化 toolCall。任意文本不触发工具或结束任务 |
 | `coding-agent` | AgentSession、会话树、压缩、项目资源、内置工具端口 | 工作区和进程操作通过可替换端口执行。按父节点恢复分支。从磁盘恢复的历史不重新执行写入 |
 | `codemode` | 代码执行契约、工具桥接与 QuickJS WASM 引擎适配 | 代码调用工具仍经过会话与宿主授权，未实现的平台显式失败 |
+| `context-engine` | 本地任务上下文：索引、检索、预算组装、意图识别和记忆审核 | 未批准记忆不进入召回。试算不能改变实际召回。返回内容一律标为不可信证据。预算计入完整 JSON |
 | `durable` | 单写者租约、fencing token 和原子提交接口 | 过期或被接管的 writer 不能提交。一次提交中的日志、分支选择和回执要么全部可见，要么全部不可见 |
 | `storage-sqlite` | JVM SQLite 实现的 DurableStore | 使用 WAL 与 `BEGIN IMMEDIATE`。驱动不进入 commonMain 或其他平台 |
 | `storage-postgres` | JVM PostgreSQL 实现的 DurableStore | 事务 SQL 与 fencing token。无数据库时只跑 schema/contract 测试 |
@@ -82,6 +86,7 @@ flowchart TD
   Platform --> SQLite
   Host --> Coding[coding-agent]
   Host --> Code[codemode]
+  Host --> Context[context-engine]
   Host --> Durable
   Host --> SQLite[storage-sqlite · jvmMain]
   SQLite --> Durable
@@ -104,6 +109,7 @@ flowchart TD
 - 编辑器通过 CLI 的 ACP stdio 接入。多客户端提交和状态订阅通过 Gateway。新 UI 无需继承旧 Renderer 或 DevIns 类型。
 - 远程目标通过执行环境工厂选择 Worker。授权、稳定操作键和回执由 Host 管理。
 - 工具与插件显式注册。插件和 Code Mode 共用会话工具路径，不能绕过宿主授权。
+- 任务上下文通过 `ContextWorkspace`、`GitHistory` 和 `MemoryStore` 注入。JVM 由 `openLocalContext` 绑定本机目录。详见[上下文引擎](CONTEXT-ENGINE.md)。
 
 `conformance/architecture.test.mjs` 校验模块集合、直接依赖图、无环性、平台划分、ACP SDK 位置以及旧产品构建入口已移除。该检查随 CI 运行。Gradle 解析依赖时继续拒绝 IntelliJ、PSI 和 Jewel 相关依赖组。
 

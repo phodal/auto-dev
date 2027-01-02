@@ -9,8 +9,8 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const read = file => readFileSync(path.join(root, file), "utf8");
 const graph = {
   schema: [], ai: [], agent: ["ai", "schema"], "coding-agent": ["agent"],
-  codemode: ["coding-agent"], durable: [], "storage-sqlite": ["durable"],
-  "storage-postgres": ["durable"], host: ["coding-agent", "codemode", "durable", "storage-sqlite"],
+  codemode: ["coding-agent"], "context-engine": [], durable: [], "storage-sqlite": ["durable"],
+  "storage-postgres": ["durable"], host: ["coding-agent", "codemode", "context-engine", "durable", "storage-sqlite"],
   gateway: ["durable", "host"], worker: ["host"], cli: ["host"],
   platform: ["gateway", "host", "durable", "storage-sqlite"], "js-sdk": ["host"],
 };

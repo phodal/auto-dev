@@ -7,6 +7,7 @@ kotlin.sourceSets.commonMain.get().dependencies {
     api(project(":coding-agent"))
     api(project(":durable"))
     api(project(":codemode"))
+    api(project(":context-engine"))
 }
 kotlin.sourceSets.jvmMain.get().dependencies {
     api(project(":storage-sqlite"))

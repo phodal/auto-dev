@@ -67,6 +67,8 @@ CLI 和 ACP 只会读取显式指定的配置文件。传入 `--env-file` 时，
 - `--context-window` 声明真实窗口后才启用自动压缩。小窗口需一并调低 `--reserve-tokens` 和 `--keep-recent-tokens`。也可用 `AUTODEV3_CONTEXT_WINDOW`、`AUTODEV3_RESERVE_TOKENS` 和 `AUTODEV3_KEEP_RECENT_TOKENS`。
 - `--plugins` 仅加载清单里明确授权的受信插件。JAR 与本机进程权限相同。
 
+本地任务上下文不调用模型。`task-context` 按预算返回代码、测试、历史和已批准记忆，用法见[上下文引擎](CONTEXT-ENGINE.md)。
+
 ## 本地离线示例
 
 下列命令不访问模型服务。先完成 `:cli:installDist`。Node 示例还需要 `./gradlew jsNodeDevelopmentLibraryDistribution`，以及 [`.node-version`](../.node-version) 指定的 Node。
