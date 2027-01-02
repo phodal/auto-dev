@@ -480,54 +480,109 @@ private fun String.withoutInjectedSecrets(secrets: Collection<String>, replaceme
 }
 
 internal fun redactSecret(text: String, secret: String, replacement: String): String {
-    if (secret.isEmpty()) return text
-    var next = text.replace(secret, replacement)
-    next = secretMatchRegex(secret, plusAsSpace = false).replace(next, replacement)
-    next = secretMatchRegex(secret, plusAsSpace = true).replace(next, replacement)
+    if (secret.isEmpty() || text.isEmpty()) return text
+    val secretBytes = secret.toByteArray(StandardCharsets.UTF_8)
+    var next = replaceSecretMatches(text, secretBytes, replacement, plusAsSpace = false)
+    next = replaceSecretMatches(next, secretBytes, replacement, plusAsSpace = true)
     return next
 }
 
-internal fun containsEncodedSecret(text: String, secret: String): Boolean =
-    secretMatchRegex(secret, plusAsSpace = false).containsMatchIn(text) ||
-        secretMatchRegex(secret, plusAsSpace = true).containsMatchIn(text)
-
-private fun secretMatchRegex(secret: String, plusAsSpace: Boolean): Regex {
-    val pattern = buildString {
-        secret.forEach { ch ->
-            append("(?:")
-            append(Regex.escape(ch.toString()))
-            val encoded = encodeUrlComponent(ch.toString())
-            if (encoded != ch.toString()) {
-                append('|')
-                append(encodedSecretRegex(encoded).pattern)
-            }
-            if (plusAsSpace && ch == ' ') append("|\\+")
-            append(')')
-        }
-    }
-    return Regex(pattern)
+internal fun containsEncodedSecret(text: String, secret: String): Boolean {
+    if (secret.isEmpty() || text.isEmpty()) return false
+    val secretBytes = secret.toByteArray(StandardCharsets.UTF_8)
+    return containsSecretMatch(text, secretBytes, plusAsSpace = false) ||
+        containsSecretMatch(text, secretBytes, plusAsSpace = true)
 }
 
-private fun encodedSecretRegex(encoded: String): Regex {
-    val pattern = buildString {
-        var i = 0
-        while (i < encoded.length) {
-            if (encoded[i] == '%' && i + 2 < encoded.length) {
-                append('%')
-                append('[')
-                append(encoded[i + 1].lowercaseChar()).append(encoded[i + 1].uppercaseChar())
-                append(']')
-                append('[')
-                append(encoded[i + 2].lowercaseChar()).append(encoded[i + 2].uppercaseChar())
-                append(']')
-                i += 3
-            } else {
-                append(Regex.escape(encoded[i].toString()))
-                i++
-            }
+/**
+ * Linear scan over UTF-8 secret bytes. Each byte may appear as a raw character,
+ * a case-insensitive `%XX` escape, or, when [plusAsSpace] is set, `+` for space.
+ * Literal `+` still matches a plus byte. No regex is built from the secret.
+ */
+private fun replaceSecretMatches(
+    text: String,
+    secretBytes: ByteArray,
+    replacement: String,
+    plusAsSpace: Boolean,
+): String {
+    if (secretBytes.isEmpty()) return text
+    val out = StringBuilder(text.length)
+    var index = 0
+    var copied = 0
+    while (index < text.length) {
+        val end = matchSecretAt(text, index, secretBytes, plusAsSpace)
+        if (end > index) {
+            out.append(text, copied, index)
+            out.append(replacement)
+            index = end
+            copied = end
+        } else {
+            index++
         }
     }
-    return Regex(pattern)
+    if (copied == 0) return text
+    out.append(text, copied, text.length)
+    return out.toString()
+}
+
+private fun containsSecretMatch(text: String, secretBytes: ByteArray, plusAsSpace: Boolean): Boolean {
+    if (secretBytes.isEmpty()) return false
+    var index = 0
+    while (index < text.length) {
+        if (matchSecretAt(text, index, secretBytes, plusAsSpace) > index) return true
+        index++
+    }
+    return false
+}
+
+private fun matchSecretAt(text: String, start: Int, secretBytes: ByteArray, plusAsSpace: Boolean): Int {
+    var textIndex = start
+    var secretIndex = 0
+    while (secretIndex < secretBytes.size) {
+        if (textIndex >= text.length) return -1
+        val secretByte = secretBytes[secretIndex].toInt() and 0xFF
+        val percent = percentEncodedByte(text, textIndex)
+        if (percent != null && percent.first == secretByte) {
+            textIndex = percent.second
+            secretIndex++
+            continue
+        }
+        if (plusAsSpace && secretByte == 0x20 && text[textIndex] == '+') {
+            textIndex++
+            secretIndex++
+            continue
+        }
+        // A low surrogate is the second half of a supplementary character; never match from it.
+        if (Character.isLowSurrogate(text[textIndex])) return -1
+        val codePoint = Character.codePointAt(text, textIndex)
+        val consumed = Character.charCount(codePoint)
+        if (consumed == 1 && Character.isSurrogate(text[textIndex])) return -1
+        val literal = String(Character.toChars(codePoint)).toByteArray(StandardCharsets.UTF_8)
+        if (secretIndex + literal.size > secretBytes.size) return -1
+        for (offset in literal.indices) {
+            if ((secretBytes[secretIndex + offset].toInt() and 0xFF) != (literal[offset].toInt() and 0xFF)) {
+                return -1
+            }
+        }
+        textIndex += consumed
+        secretIndex += literal.size
+    }
+    return textIndex
+}
+
+private fun percentEncodedByte(text: String, index: Int): Pair<Int, Int>? {
+    if (index + 2 >= text.length || text[index] != '%') return null
+    val high = hexValue(text[index + 1])
+    val low = hexValue(text[index + 2])
+    if (high < 0 || low < 0) return null
+    return ((high shl 4) or low) to (index + 3)
+}
+
+private fun hexValue(ch: Char): Int = when (ch) {
+    in '0'..'9' -> ch - '0'
+    in 'a'..'f' -> ch - 'a' + 10
+    in 'A'..'F' -> ch - 'A' + 10
+    else -> -1
 }
 
 private fun rejectCleartextSecretTransport(url: String, allowPrivate: Boolean) {

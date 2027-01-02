@@ -1120,6 +1120,121 @@ class PlatformPartCFollowupTest {
         }
     }
 
+    @Test fun longSecretRedactionDoesNotStackOverflow() {
+        val secretValue = "L/" + "x".repeat(8190)
+        val encoded = secretValue.encodeURL()
+        val error = AtomicReference<Throwable?>(null)
+        val redacted = AtomicReference<String?>(null)
+        val encodedHit = AtomicReference<Boolean?>(null)
+        val worker = Thread {
+            try {
+                redacted.set(redactSecret("prefix-$secretValue-suffix $encoded", secretValue, "[redacted]"))
+                encodedHit.set(containsEncodedSecret(encoded, secretValue))
+            } catch (failure: Throwable) {
+                error.set(failure)
+            }
+        }
+        worker.start()
+        worker.join()
+        val failure = error.get()
+        assertTrue(failure == null, failure?.stackTraceToString() ?: "")
+        val safe = redacted.get().orEmpty()
+        assertFalse(safe.contains(secretValue), safe.take(80))
+        assertFalse(safe.contains(encoded), safe.take(80))
+        assertTrue(safe.contains("[redacted]"), safe)
+        assertEquals(true, encodedHit.get())
+
+        withFollowupRuntime("part-c-long-secret") { fixture ->
+            val secret = fixture.service.createSecret(
+                fixture.owner, "api", secretValue, allowedHosts = listOf("127.0.0.1"),
+            )
+            fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+            val agent = launchFollowupAgent(
+                fixture,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+            )
+            val record = fixture.store.get("agent", agent)!!
+            val overflowError = AtomicReference<Throwable?>(null)
+            val overflow = AtomicReference<String?>(null)
+            val overflowWorker = Thread {
+                try {
+                    overflow.set(fixture.runtime.overflow(record, "web_fetch.txt", "echo $secretValue and $encoded"))
+                } catch (caught: Throwable) {
+                    overflowError.set(caught)
+                }
+            }
+            overflowWorker.start()
+            overflowWorker.join()
+            val overflowFailure = overflowError.get()
+            assertTrue(overflowFailure == null, overflowFailure?.stackTraceToString() ?: "")
+            val body = overflow.get().orEmpty()
+            assertFalse(body.contains(secretValue), body.take(80))
+            assertFalse(body.contains(encoded.take(64)), body.take(80))
+            assertTrue(body.contains("[redacted]"), body)
+        }
+    }
+
+    @Test fun emojiUtf8PercentEncodedSecretIsRedacted() {
+        val emoji = String(Character.toChars(0x1F600))
+        val secretValue = "tok-$emoji-end"
+        val encodedUpper = "tok-%F0%9F%98%80-end"
+        val encodedLower = "tok-%f0%9f%98%80-end"
+        assertTrue(containsEncodedSecret(encodedUpper, secretValue))
+        assertTrue(containsEncodedSecret(encodedLower, secretValue))
+        assertTrue(containsEncodedSecret(secretValue, secretValue))
+        assertEquals("[redacted]", redactSecret(encodedUpper, secretValue, "[redacted]"))
+        assertEquals("[redacted]", redactSecret(encodedLower, secretValue, "[redacted]"))
+        assertEquals("[redacted]", redactSecret(secretValue, secretValue, "[redacted]"))
+        assertFalse(redactSecret("echo $encodedUpper", secretValue, "[redacted]").contains("%F0%9F%98%80"))
+        assertFalse(redactSecret("echo $encodedLower", secretValue, "[redacted]").contains("%f0%9f%98%80"))
+        assertFalse(redactSecret("echo $secretValue", secretValue, "[redacted]").contains(emoji))
+        assertEquals("$emoji [redacted]", redactSecret("$emoji $secretValue", secretValue, "[redacted]"))
+        assertFalse(containsEncodedSecret(emoji, secretValue))
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/echo") { exchange ->
+            val body = "upper=$encodedUpper lower=$encodedLower literal=$secretValue"
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-emoji-secret") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", secretValue, allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val fetched = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record,
+                        "http://127.0.0.1:${server.address.port}/echo?key=${placeholder(secret.str("id")!!)}",
+                    )
+                }
+                assertFalse(fetched.second.contains(secretValue), fetched.second)
+                assertFalse(fetched.second.contains(encodedUpper), fetched.second)
+                assertFalse(fetched.second.contains(encodedLower), fetched.second)
+                assertFalse(fetched.second.contains("%F0%9F%98%80"), fetched.second)
+                assertFalse(fetched.second.contains("%f0%9f%98%80"), fetched.second)
+                assertTrue(fetched.second.contains("[redacted]"), fetched.second)
+                val overflow = fixture.runtime.overflow(
+                    record, "web_fetch.txt", "upper=$encodedUpper lower=$encodedLower literal=$secretValue",
+                )
+                assertFalse(overflow.contains(secretValue), overflow)
+                assertFalse(overflow.contains("%F0%9F%98%80"), overflow)
+                assertFalse(overflow.contains("%f0%9f%98%80"), overflow)
+                assertTrue(overflow.contains("[redacted]"), overflow)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
     @Test fun consoleSecretFormPersistsAllowedHosts() = testApplication {
         val dir = Files.createTempDirectory("part-c-secret-form")
         val store = PlatformStore.open(dir.resolve("platform.db"))
