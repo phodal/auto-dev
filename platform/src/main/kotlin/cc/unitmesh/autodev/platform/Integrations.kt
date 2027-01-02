@@ -104,6 +104,12 @@ object Integrations {
             data?.arr("options")?.let { options ->
                 formatDiscordOptions(options).takeIf { it.isNotBlank() }?.let { parts += it }
             }
+            // MESSAGE commands put the selected message under data.resolved.messages[target_id].
+            data?.str("target_id")?.let { targetId ->
+                data.obj("resolved")?.obj("messages")?.obj(targetId)?.str("content")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { parts += it }
+            }
             body.str("content")?.takeIf { it.isNotBlank() }?.let { parts += it }
             body.obj("message")?.str("content")?.takeIf { it.isNotBlank() }?.let { parts += it }
             // Never fall back to the raw interaction body: it contains the interaction token.

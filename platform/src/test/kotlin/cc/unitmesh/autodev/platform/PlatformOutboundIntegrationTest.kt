@@ -443,6 +443,16 @@ class PlatformOutboundIntegrationTest {
         )
         assertEquals("/admin user promote id=42 reason=oncall please review", nested.text)
         assertFalse(nested.text.contains("nested-secret-token"), nested.text)
+
+        val messageCommand = Integrations.parse(
+            "discord_thread",
+            platformJson.parseToJsonElement(
+                """{"id":"interaction-5","type":2,"token":"message-command-secret-token","channel_id":"999","data":{"name":"Analyze","type":3,"target_id":"msg-77","resolved":{"messages":{"msg-77":{"id":"msg-77","content":"stack trace here"}}}},"member":{"user":{"id":"U1","username":"dee"}}}""",
+            ).jsonObject,
+        )
+        assertEquals("/Analyze stack trace here", messageCommand.text)
+        assertFalse(messageCommand.text.contains("message-command-secret-token"), messageCommand.text)
+        assertFalse(messageCommand.text.contains("token"), messageCommand.text)
     }
 
     @Test fun threadContextIsBoundToSourceIntegration() {
