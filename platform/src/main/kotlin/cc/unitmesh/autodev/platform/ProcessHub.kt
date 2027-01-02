@@ -31,17 +31,21 @@ class ProcessHub {
         val process = builder.start()
         val live = LiveProcess(newId("prc"), agentId, command, process)
         processes[live.id] = live
-        thread(name = "autodev-proc-out-${live.id}", isDaemon = true) {
+        val reader = thread(name = "autodev-proc-out-${live.id}", isDaemon = true) {
             drainOutput(live)
         }
         thread(name = "autodev-proc-${live.id}", isDaemon = true) {
             try {
                 val code = process.waitFor()
+                // Give the reader a bounded chance to finish the pipe. A descendant that
+                // keeps stdout open must not block the terminal state.
+                reader.join(OUTPUT_DRAIN_JOIN_MILLIS)
                 synchronized(live) {
                     live.exitCode = code
                     if (live.state != "killed") live.state = if (code == 0) "exited" else "failed"
                 }
             } catch (_: Exception) {
+                reader.join(OUTPUT_DRAIN_JOIN_MILLIS)
                 synchronized(live) {
                     if (live.state == "running") live.state = "failed"
                 }
@@ -89,7 +93,6 @@ class ProcessHub {
         val live = get(processId)
         destroyProcessTree(live.process, terminate)
         synchronized(live) { live.state = "killed" }
-        notifyExit(live)
     }
 
     private fun drainOutput(live: LiveProcess) {
@@ -138,4 +141,5 @@ class ProcessHub {
 }
 
 private const val MAX_PROCESS_OUTPUT = 1_048_576
+private const val OUTPUT_DRAIN_JOIN_MILLIS = 300L
 internal val PROCESS_ENVIRONMENT_ALLOWLIST = setOf("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")

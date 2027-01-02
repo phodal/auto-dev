@@ -69,6 +69,7 @@ class PlatformPartBCloseoutTest {
             assertTrue(finished.state != InvocationState.RUNNING, finished.state.name)
             assertEquals(InvocationState.COMPLETED, finished.state)
             assertEquals(0, finished.exitCode)
+            assertTrue(finished.outputSummary.orEmpty().contains("started"), finished.outputSummary)
             runCatching { fixture.runtime.stopProcess(processId, record) }
         }
     }
