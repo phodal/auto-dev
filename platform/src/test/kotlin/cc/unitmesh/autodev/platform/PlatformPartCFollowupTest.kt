@@ -1291,6 +1291,21 @@ class PlatformPartCFollowupTest {
         }
     }
 
+    @Test fun largeNonMatchingTextRedactionStaysFast() {
+        val secretValue = "S/" + "x".repeat(4094)
+        val text = "n".repeat(100 * 1024)
+        val started = System.nanoTime()
+        val redacted = redactSecret(text, secretValue, "[redacted]")
+        val encodedHit = containsEncodedSecret(text, secretValue)
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(text, redacted)
+        assertFalse(encodedHit)
+        assertTrue(elapsedMs <= 250, "redacting 100KB of non-matching text with a 4096-byte secret took ${elapsedMs}ms")
+        val withSecret = redactSecret("$text$secretValue", secretValue, "[redacted]")
+        assertEquals("$text[redacted]", withSecret)
+        println("largeNonMatchingTextRedactionStaysFast elapsedMs=$elapsedMs")
+    }
+
     @Test fun consoleSecretFormPersistsAllowedHosts() = testApplication {
         val dir = Files.createTempDirectory("part-c-secret-form")
         val store = PlatformStore.open(dir.resolve("platform.db"))

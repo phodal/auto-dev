@@ -541,45 +541,130 @@ private fun containsSecretMatch(text: String, secretBytes: ByteArray, plusAsSpac
 
 private fun matchSecretAt(text: String, start: Int, secretBytes: ByteArray, plusAsSpace: Boolean): Int {
     if (start >= text.length || secretBytes.isEmpty()) return -1
-    val reachable = Array(secretBytes.size + 1) { HashSet<Int>() }
-    reachable[0].add(start)
+    // Reject positions whose first byte cannot start a match before allocating matcher state.
+    if (!matchesSecretFirstByte(text, start, secretBytes, plusAsSpace)) return -1
+    var current = HashSet<Long>()
+    var next = HashSet<Long>()
+    current.add(packMatchState(start, 0))
     for (secretIndex in secretBytes.indices) {
-        if (reachable[secretIndex].isEmpty()) continue
+        if (current.isEmpty()) return -1
+        next.clear()
         val secretByte = secretBytes[secretIndex].toInt() and 0xFF
-        for (textIndex in reachable[secretIndex]) {
+        for (state in current) {
+            val textIndex = unpackMatchIndex(state)
+            val consumedUtf8 = unpackMatchConsumed(state)
             if (textIndex >= text.length) continue
-            val percent = percentEncodedByte(text, textIndex)
-            if (percent != null && percent.first == secretByte) {
-                reachable[secretIndex + 1].add(percent.second)
+            if (consumedUtf8 > 0) {
+                continueLiteralUtf8(text, textIndex, consumedUtf8, secretByte, next)
+                continue
             }
-            if (plusAsSpace && secretByte == 0x20 && text[textIndex] == '+') {
-                reachable[secretIndex + 1].add(textIndex + 1)
+            if (percentByteEquals(text, textIndex, secretByte)) {
+                next.add(packMatchState(textIndex + 3, 0))
             }
-            if (Character.isLowSurrogate(text[textIndex])) continue
-            val codePoint = Character.codePointAt(text, textIndex)
-            val consumed = Character.charCount(codePoint)
-            if (consumed == 1 && Character.isSurrogate(text[textIndex])) continue
-            val literal = String(Character.toChars(codePoint)).toByteArray(StandardCharsets.UTF_8)
-            if (secretIndex + literal.size > secretBytes.size) continue
-            var matches = true
-            for (offset in literal.indices) {
-                if ((secretBytes[secretIndex + offset].toInt() and 0xFF) != (literal[offset].toInt() and 0xFF)) {
-                    matches = false
-                    break
-                }
+            if (plusAsSpace && secretByte == ' '.code && text[textIndex] == '+') {
+                next.add(packMatchState(textIndex + 1, 0))
             }
-            if (matches) reachable[secretIndex + literal.size].add(textIndex + consumed)
+            val codePoint = literalCodePointAt(text, textIndex)
+            if (codePoint < 0) continue
+            if (utf8ByteAt(codePoint, 0) != secretByte) continue
+            val utf8Length = utf8ByteLength(codePoint)
+            if (utf8Length == 1) {
+                next.add(packMatchState(textIndex + Character.charCount(codePoint), 0))
+            } else {
+                next.add(packMatchState(textIndex, 1))
+            }
         }
+        val spare = current
+        current = next
+        next = spare
     }
-    return reachable[secretBytes.size].maxOrNull() ?: -1
+    if (current.isEmpty()) return -1
+    var best = -1
+    for (state in current) {
+        if (unpackMatchConsumed(state) != 0) continue
+        val textIndex = unpackMatchIndex(state)
+        if (textIndex > best) best = textIndex
+    }
+    return best
 }
 
-private fun percentEncodedByte(text: String, index: Int): Pair<Int, Int>? {
-    if (index + 2 >= text.length || text[index] != '%') return null
+/**
+ * O(1) first-byte filter: a match can start only as a literal UTF-8 first byte,
+ * a `%XX` encoding of that byte, or `+` when form decoding maps plus to space.
+ */
+private fun matchesSecretFirstByte(text: String, start: Int, secretBytes: ByteArray, plusAsSpace: Boolean): Boolean {
+    val secretByte = secretBytes[0].toInt() and 0xFF
+    if (percentByteEquals(text, start, secretByte)) return true
+    if (plusAsSpace && secretBytes[0] == ' '.code.toByte() && text[start] == '+') return true
+    val codePoint = literalCodePointAt(text, start)
+    return codePoint >= 0 && utf8ByteAt(codePoint, 0) == secretByte
+}
+
+private fun continueLiteralUtf8(
+    text: String,
+    textIndex: Int,
+    consumedUtf8: Int,
+    secretByte: Int,
+    next: HashSet<Long>,
+) {
+    val codePoint = literalCodePointAt(text, textIndex)
+    if (codePoint < 0) return
+    val utf8Length = utf8ByteLength(codePoint)
+    if (consumedUtf8 >= utf8Length) return
+    if (utf8ByteAt(codePoint, consumedUtf8) != secretByte) return
+    val nextConsumed = consumedUtf8 + 1
+    if (nextConsumed == utf8Length) {
+        next.add(packMatchState(textIndex + Character.charCount(codePoint), 0))
+    } else {
+        next.add(packMatchState(textIndex, nextConsumed))
+    }
+}
+
+private fun literalCodePointAt(text: String, index: Int): Int {
+    if (index >= text.length) return -1
+    val ch = text[index]
+    if (Character.isLowSurrogate(ch)) return -1
+    val codePoint = Character.codePointAt(text, index)
+    if (Character.charCount(codePoint) == 1 && Character.isSurrogate(ch)) return -1
+    return codePoint
+}
+
+private fun utf8ByteLength(codePoint: Int): Int = when {
+    codePoint <= 0x7F -> 1
+    codePoint <= 0x7FF -> 2
+    codePoint <= 0xFFFF -> 3
+    else -> 4
+}
+
+private fun utf8ByteAt(codePoint: Int, index: Int): Int = when (utf8ByteLength(codePoint)) {
+    1 -> codePoint
+    2 -> if (index == 0) 0xC0 or (codePoint shr 6) else 0x80 or (codePoint and 0x3F)
+    3 -> when (index) {
+        0 -> 0xE0 or (codePoint shr 12)
+        1 -> 0x80 or ((codePoint shr 6) and 0x3F)
+        else -> 0x80 or (codePoint and 0x3F)
+    }
+    else -> when (index) {
+        0 -> 0xF0 or (codePoint shr 18)
+        1 -> 0x80 or ((codePoint shr 12) and 0x3F)
+        2 -> 0x80 or ((codePoint shr 6) and 0x3F)
+        else -> 0x80 or (codePoint and 0x3F)
+    }
+}
+
+private fun packMatchState(textIndex: Int, consumedUtf8: Int): Long =
+    (textIndex.toLong() shl 3) or consumedUtf8.toLong()
+
+private fun unpackMatchIndex(state: Long): Int = (state ushr 3).toInt()
+
+private fun unpackMatchConsumed(state: Long): Int = (state and 7L).toInt()
+
+private fun percentByteEquals(text: String, index: Int, secretByte: Int): Boolean {
+    if (index + 2 >= text.length || text[index] != '%') return false
     val high = hexValue(text[index + 1])
     val low = hexValue(text[index + 2])
-    if (high < 0 || low < 0) return null
-    return ((high shl 4) or low) to (index + 3)
+    if (high < 0 || low < 0) return false
+    return ((high shl 4) or low) == secretByte
 }
 
 private fun hexValue(ch: Char): Int = when (ch) {
