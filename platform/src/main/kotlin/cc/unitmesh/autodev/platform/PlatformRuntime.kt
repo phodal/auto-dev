@@ -45,6 +45,9 @@ class PlatformRuntime(
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
+    /** Test seam: crash a later write before any receipt is stored. */
+    internal var crashBeforeWriteReceipt: Boolean = false
+    internal var writeEntered: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     /** Test seam: fail artifact persistence without exposing a public API switch. */
     internal var persistArtifact: ((Record, String, ByteArray, String) -> String)? = null
 
@@ -103,6 +106,7 @@ class PlatformRuntime(
         val agent = agent(principal, projectId, agentId)
         val modeName = normalizeBusyMode(mode)
         requireCapabilities(agent, requiredCapabilities)
+        enforceBudget(agent.orgId!!, projectId)
         if (requestId.isBlank() || requestId.length > 128) throw PlatformException(400, "request_id is invalid")
         if (text.isBlank() && attachments.isEmpty()) throw PlatformException(400, "text is required")
         service.store.get("input", requestId)?.let { existing ->
@@ -222,7 +226,7 @@ class PlatformRuntime(
                 )
             }
             if (status.status != "COMPLETED" || status.answer.isNullOrBlank()) return@forEach
-            val already = service.store.events(agent.id).any { (_, event) ->
+            val already = allEvents(agent.id).any { (_, event) ->
                 event.str("event_kind") == "assistant_message" && event.obj("data")?.str("request_id") == input.id
             }
             if (!already) {
@@ -298,22 +302,33 @@ class PlatformRuntime(
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
         val env = environment(spec, agent, compiled)
         val registrations = mutableListOf<Registration>()
-        if (compiled.tools["read"]?.enabled != false) registrations += Registration(createReadTool(env.files), Effect.READ, "1")
-        registrations += Registration(createLsTool(env.search), Effect.READ, "1")
-        registrations += Registration(createFindTool(env.search), Effect.READ, "1")
-        registrations += Registration(createGrepTool(env.search), Effect.READ, "1")
+        if (toolEnabled(compiled, "read", default = true)) registrations += Registration(createReadTool(env.files), Effect.READ, "1")
+        if (toolEnabled(compiled, "ls", default = true)) registrations += Registration(createLsTool(env.search), Effect.READ, "1")
+        if (toolEnabled(compiled, "find", default = true)) registrations += Registration(createFindTool(env.search), Effect.READ, "1")
+        if (toolEnabled(compiled, "grep", default = true)) registrations += Registration(createGrepTool(env.search), Effect.READ, "1")
         if (compiled.tools["write"]?.enabled == true) {
-            val files = if (!loseWriteReceipt) env.files else object : FileOperations by env.files {
-                override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
-                    env.files.write(path, content, expectedContent, context)
-                    error("Write receipt lost after the file change")
+            val files = when {
+                crashBeforeWriteReceipt -> object : FileOperations by env.files {
+                    override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
+                        writeEntered?.complete(Unit)
+                        kotlinx.coroutines.awaitCancellation()
+                    }
                 }
+                loseWriteReceipt -> object : FileOperations by env.files {
+                    override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
+                        env.files.write(path, content, expectedContent, context)
+                        error("Write receipt lost after the file change")
+                    }
+                }
+                else -> env.files
             }
             registrations += Registration(createWriteTool(files), Effect.WRITE, "1")
         }
+        val activated = activatedTools(agent)
         registrations += tools.registrations(agent, compiled).filter { registration ->
             val policy = compiled.tools[registration.tool.name]
-            registration.tool.name.startsWith("mcp__") || policy?.deferred != true || registration.tool.name == "tool_search"
+            registration.tool.name.startsWith("mcp__") || policy?.deferred != true ||
+                registration.tool.name == "tool_search" || registration.tool.name in activated
         }
         val model = resolveModel(agent.orgId!!, compiled)
         val stream = streamOverride ?: resolveStream(agent.orgId!!, model)
@@ -539,6 +554,26 @@ class PlatformRuntime(
             .joinToString("\n") { it.id }
     }
 
+    fun storageSearch(agent: Record, query: String, path: String?): String {
+        val hits = mutableListOf<String>()
+        if (path.isNullOrBlank() || path.startsWith("/memory")) {
+            service.store.list("memory", projectId = agent.projectId).forEach { memory ->
+                val name = memory.data.str("name").orEmpty()
+                if (query.isBlank() || name.contains(query)) hits += "/memory/$name"
+            }
+        }
+        if (path.isNullOrBlank() || path.startsWith("/artifacts")) {
+            service.store.list("artifact", projectId = agent.projectId)
+                .filter { it.data.str("agent_id") == agent.id }
+                .forEach { artifact ->
+                    val body = service.store.getBlob("artifact", artifact.id)?.second?.decodeToString().orEmpty()
+                    val label = artifact.data.str("name") ?: artifact.id
+                    if (query.isBlank() || label.contains(query) || body.contains(query)) hits += artifact.id
+                }
+        }
+        return hits.joinToString("\n")
+    }
+
     fun storageRead(agent: Record, path: String): String {
         if (path.startsWith("/memory/")) {
             val parts = path.removePrefix("/memory/").split('/', limit = 2)
@@ -673,7 +708,7 @@ class PlatformRuntime(
     fun readAgent(viewer: Record, agentId: String): String {
         val target = service.store.get("agent", agentId) ?: throw PlatformException(404, "Agent not found")
         if (target.projectId != viewer.projectId) throw PlatformException(404, "Agent not found")
-        return service.store.events(agentId).joinToString("\n") { it.second.toString() }
+        return allEvents(agentId).joinToString("\n") { it.second.toString() }
     }
 
     suspend fun messageAgent(sender: Record, agentId: String, message: String): String {
@@ -684,10 +719,23 @@ class PlatformRuntime(
         return "delivered"
     }
 
-    fun stopAgent(parent: Record, agentId: String) {
+    suspend fun stopAgent(parent: Record, agentId: String) {
         val target = service.store.get("agent", agentId) ?: throw PlatformException(404, "Agent not found")
         if (target.data.str("parent_agent_id") != parent.id) throw PlatformException(403, "Only direct subagents can be stopped")
-        service.store.put("agent", agentId, JsonObject(target.data + ("state" to JsonPrimitive("idle"))), target.orgId, target.projectId)
+        val principal = Principal("user", target.data.str("principal")!!, target.orgId, target.data.str("principal"), "admin")
+        service.store.list("input", projectId = target.projectId)
+            .filter { it.data.str("agent_id") == agentId && it.data.str("state") in setOf("queued", "scheduled", "delivered") }
+            .forEach { input ->
+                try {
+                    cancelInput(principal, target.projectId!!, agentId, input.id)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A terminal child input cannot be canceled again.
+                }
+            }
+        service.store.put("agent", agentId, JsonObject(target.data + ("state" to JsonPrimitive("stopped"))), target.orgId, target.projectId)
+        event(target.projectId!!, parent.id, "subagent_stopped", jsonOf("agent_id" to agentId))
     }
 
     fun listAgents(agent: Record) = service.store.list("agent", projectId = agent.projectId).map {
@@ -879,7 +927,9 @@ class PlatformRuntime(
         val id = "usage-$agentId"
         val current = service.store.get("usage", id)?.data?.str("amount")?.toDoubleOrNull() ?: 0.0
         service.store.put("usage", id, jsonOf("id" to id, "agent_id" to agentId, "project_id" to projectId, "amount" to (current + amount).toString()), orgId, projectId)
-        service.store.list("budget", orgId).forEach { budget ->
+        service.store.list("budget", orgId).filter { budget ->
+            budget.data.str("scope") == "org" || budget.data.str("scope_id") == projectId
+        }.forEach { budget ->
             val usage = (budget.data.str("usage")?.toDoubleOrNull() ?: 0.0) + amount
             service.store.put("budget", budget.id, JsonObject(budget.data + ("usage" to JsonPrimitive(usage.toString()))), orgId)
         }
@@ -1018,11 +1068,44 @@ class PlatformRuntime(
     }
 
     private fun enforceBudget(orgId: String, projectId: String) {
-        val budget = service.store.list("budget", orgId).firstOrNull { it.data.str("scope_id") == projectId || it.data.str("scope") == "org" }
-            ?: return
-        val amount = budget.data.str("amount_usd")?.toDoubleOrNull() ?: return
-        val usage = budget.data.str("usage")?.toDoubleOrNull() ?: 0.0
-        if (usage >= amount) throw PlatformException(402, "Budget exhausted")
+        service.store.list("budget", orgId)
+            .filter { it.data.str("scope") == "org" || it.data.str("scope_id") == projectId }
+            .forEach { budget ->
+                val amount = budget.data.str("amount_usd")?.toDoubleOrNull() ?: return@forEach
+                val usage = budget.data.str("usage")?.toDoubleOrNull() ?: 0.0
+                if (usage >= amount) throw PlatformException(402, "Budget exhausted")
+            }
+    }
+
+    private fun toolEnabled(compiled: CompiledAgentConfig, name: String, default: Boolean): Boolean =
+        compiled.tools[name]?.enabled ?: default
+
+    private fun activatedTools(agent: Record): Set<String> =
+        service.store.get("agent", agent.id)?.data?.arr("activated_tools")?.mapNotNull { (it as? JsonPrimitive)?.content }?.toSet()
+            ?: emptySet()
+
+    internal fun activateDeferredTools(agent: Record, names: Collection<String>) {
+        if (names.isEmpty()) return
+        val current = service.store.get("agent", agent.id) ?: return
+        val merged = (activatedTools(current) + names).distinct()
+        service.store.put(
+            "agent", agent.id,
+            JsonObject(current.data + ("activated_tools" to kotlinx.serialization.json.JsonArray(merged.map { JsonPrimitive(it) }))),
+            current.orgId, current.projectId,
+        )
+    }
+
+    private fun allEvents(agentId: String): List<Pair<Long, JsonObject>> {
+        val all = mutableListOf<Pair<Long, JsonObject>>()
+        var after = 0L
+        while (true) {
+            val page = service.store.events(agentId, after)
+            if (page.isEmpty()) break
+            all += page
+            after = page.last().first
+            if (page.size < 100) break
+        }
+        return all
     }
 
     override fun close() {

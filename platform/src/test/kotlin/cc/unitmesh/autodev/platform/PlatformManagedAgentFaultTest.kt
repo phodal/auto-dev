@@ -139,6 +139,10 @@ class PlatformManagedAgentFaultTest {
             val lastUserText = request.messages.getOrNull(lastUser)?.text.orEmpty()
             val answered = lastUser >= 0 && request.messages.drop(lastUser + 1).any { it.role == "toolResult" }
             when {
+                lastUserText.contains("write later") && !answered -> Message.assistant(model, listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "w3"); put("name", "write")
+                    put("arguments", buildJsonObject { put("path", "note3.txt"); put("content", "later") })
+                }), StopReason.TOOL_USE)
                 lastUserText.contains("write again") && !answered -> Message.assistant(model, listOf(buildJsonObject {
                     put("type", "toolCall"); put("id", "w2"); put("name", "write")
                     put("arguments", buildJsonObject { put("path", "note2.txt"); put("content", "twice") })
@@ -178,6 +182,20 @@ class PlatformManagedAgentFaultTest {
             runtime.drainOnce()
             assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write-2")?.status)
             assertEquals("twice", Files.readString(workspace.resolve("note2.txt")))
+            runtime.reconcileUnknown(boot.principal, boot.project, agent, "req-write-2", "failed", "checked disk")
+            runtime.loseWriteReceipt = false
+            runtime.crashBeforeWriteReceipt = true
+            runtime.writeEntered = kotlinx.coroutines.CompletableDeferred()
+            runtime.submit(boot.principal, boot.project, agent, "req-write-3", "write later", "enqueue")
+            coroutineScope {
+                val running = async(Dispatchers.Default) { runCatching { runtime.drainOnce() } }
+                runtime.writeEntered!!.await()
+                running.cancel()
+                running.join()
+            }
+            runtime.crashBeforeWriteReceipt = false
+            runtime.drainOnce()
+            assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write-3")?.status)
         }
         runtime.close()
         store.close()
@@ -293,23 +311,26 @@ class PlatformManagedAgentFaultTest {
         val store = PlatformStore.open(dir.resolve("platform.db"))
         val boot = bootstrap(store, dir)
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
         val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
-            delay(80)
+            entered.complete(Unit)
+            release.await()
             Message.assistant(model, listOf(textBlock("done")))
         })
         val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
         kotlinx.coroutines.runBlocking {
             runtime.submit(boot.principal, boot.project, agent, "req-race", "hello", "enqueue")
-            val start = kotlinx.coroutines.CompletableDeferred<Unit>()
             coroutineScope {
-                val drain = async(Dispatchers.Default) { start.await(); runtime.drainOnce() }
+                val drain = async(Dispatchers.Default) { runtime.drainOnce() }
+                entered.await()
+                assertEquals("RUNNING", runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status)
                 val cancel = async(Dispatchers.Default) {
-                    start.await()
-                    runCatching { runtime.cancelInput(boot.principal, boot.project, agent, "req-race") }
+                    runtime.cancelInput(boot.principal, boot.project, agent, "req-race")
                 }
-                start.complete(Unit)
-                drain.await()
-                cancel.await()
+                kotlinx.coroutines.withTimeout(3_000) { cancel.await() }
+                release.complete(Unit)
+                kotlinx.coroutines.withTimeout(5_000) { drain.await() }
             }
             runtime.drainOnce()
             val status = runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status
