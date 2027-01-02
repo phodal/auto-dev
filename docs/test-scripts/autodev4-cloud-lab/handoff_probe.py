@@ -44,16 +44,22 @@ def main():
         # Ignore an incomplete last line while the subscriber is writing.
         return [json.loads(line) for line in log.read_text().splitlines(keepends=True) if line.endswith('\n')]
 
+    subscribers = []
+
     def watch(stack, client):
         log = client / 'events.jsonl'
         output = stack.enter_context(log.open('w'))
         process = stack.enter_context(subprocess.Popen([*cmd, 'watch'], cwd=client, stdout=output))
+        subscribers.append(process)
         stack.callback(process.terminate)
         return log
 
     def await_events(logs, ready):
         deadline = time.monotonic() + 10
-        while not all(ready(observed(log)) for log in logs):
+        while True:
+            check(all(child.poll() is None for child in subscribers), 'Subscriber terminated early')
+            if all(ready(observed(log)) for log in logs):
+                return
             check(time.monotonic() < deadline, 'Missing watch events')
             time.sleep(.05)
 
@@ -65,6 +71,7 @@ def main():
         for client in (a, b):
             client.mkdir(mode=0o700)
             shutil.copy(server / 'token', client / 'token')
+            stack.callback((client / 'token').unlink)
         invalid = work / 'invalid'
         invalid.mkdir(mode=0o700)
         token = invalid / 'token'

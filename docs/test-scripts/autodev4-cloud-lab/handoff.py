@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -47,7 +48,7 @@ def serve(args):
 
 
 def read_token(path):
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise RuntimeError(f'找不到令牌文件 {path}，请检查服务是否已启动和 --state-dir 指向的目录')
     if path.stat().st_mode & 0o077:
         raise RuntimeError('令牌文件仅应允许本人读取，请检查文件权限')
@@ -126,14 +127,20 @@ def client(args):
     else:
         deadline = time.monotonic() + args.timeout
         while True:
-            view = request(path)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError('客户端等待超时，服务端请求仍可查询')
+            try:
+                view = request(path, timeout=min(10, remaining))
+            except (socket.timeout, TimeoutError):
+                raise RuntimeError('客户端等待超时，服务端请求仍可查询') from None
             if view['status'] in TERMINAL or (args.waiting and view['status'] == 'WAITING'):
                 show(view)
                 return 0 if view['status'] == ('WAITING' if args.waiting else 'COMPLETED') else 1
             if time.monotonic() >= deadline:
                 show(view)
                 raise RuntimeError('客户端等待超时，服务端请求仍可查询')
-            time.sleep(.25)
+            time.sleep(min(.25, max(0, deadline - time.monotonic())))
 
 
 def main():
