@@ -401,4 +401,19 @@ class SessionSupervisorTest {
             }
         }
     }
+
+    @Test fun cancelKeepsATerminalStateAndDoesNotResurrectOnDrain() = runBlocking {
+        MemoryDurableStore().use { store ->
+            val calls = AtomicInteger()
+            val service = SessionSupervisor(store, HostFactory {
+                HostCapabilities(model, ModelStream { _, _ -> calls.incrementAndGet(); reply }, emptyList(), allow)
+            })
+            service.provision(spec)
+            service.submit("session", "alice", "cancel-me", "hello")
+            assertEquals("CANCELLED", service.cancel("session", "alice", "cancel-me")?.status)
+            assertEquals(0, service.drainOnce())
+            assertEquals("CANCELLED", service.status("session", "alice", "cancel-me")?.status)
+            assertEquals(0, calls.get())
+        }
+    }
 }

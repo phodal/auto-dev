@@ -88,6 +88,78 @@ class SessionSupervisor(
             submitted?.string("attemptId"), state?.untilMillis, answer)
     }
 
+    /**
+     * Cancel the observed request. A late completion cannot overwrite the terminal checkpoint.
+     * In-flight AT_MOST_ONCE work stays UNKNOWN instead of being treated as a clean cancel.
+     */
+    suspend fun cancel(sessionId: String, principal: String, requestId: String): SubmissionView? {
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        return withContext(Dispatchers.IO) {
+            open(spec).use { session ->
+                val workflow = workflow(spec, session.lease, entry)
+                if (checkpoint(entry) == null) {
+                    workflow.start(buildJsonObject {
+                        put("position", entry.position)
+                        put("requestId", entry.requestId)
+                        put("specVersion", spec.version)
+                    })
+                }
+                workflow.cancel()
+                view(checkNotNull(store.inboxEntry(sessionId, requestId)))
+            }
+        }
+    }
+
+    /**
+     * Human audit for a blocked UNKNOWN or FAILED head. This never re-executes the original work.
+     * Finishing the inbox is the only way later requests become schedulable.
+     */
+    suspend fun reconcile(
+        sessionId: String,
+        principal: String,
+        requestId: String,
+        outcome: String,
+        note: String,
+    ): SubmissionView? {
+        require(outcome in setOf("completed", "failed")) { "Reconcile outcome must be completed or failed" }
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        val state = checkpoint(entry) ?: return null
+        if (state.status != RunStatus.UNKNOWN && state.status != RunStatus.FAILED) {
+            throw IllegalStateException("Only UNKNOWN or FAILED heads can be reconciled")
+        }
+        return withContext(Dispatchers.IO) {
+            open(spec).use { session ->
+                store.commit(session.lease) {
+                    putDocument(
+                        DocumentRef("unknown-audit", sessionId, requestId),
+                        buildJsonObject {
+                            put("requestId", requestId)
+                            put("outcome", outcome)
+                            put("note", note)
+                            put("status", state.status.name)
+                        },
+                    )
+                    putDocument(
+                        DocumentRef("receipt-audit", sessionId, "session"),
+                        buildJsonObject {
+                            put("requestId", requestId)
+                            put("outcome", outcome)
+                        },
+                    )
+                    updateInbox(entry.position, finished = true)
+                }
+                view(checkNotNull(store.inboxEntry(sessionId, requestId)))
+            }
+        }
+    }
+
+    suspend fun audit(sessionId: String, principal: String, requestId: String): JsonObject? {
+        if (!owns(sessionId, principal)) return null
+        return store.readDocument(sessionId, DocumentRef("unknown-audit", sessionId, requestId))
+    }
+
     /** A gate covers this immutable request, never an arbitrary tool or a future request. */
     suspend fun decide(sessionId: String, principal: String, requestId: String, decision: Decision): Delivery? {
         val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
@@ -203,7 +275,8 @@ class SessionSupervisor(
         val request = entry.requestId
         val text = checkNotNull(entry.input.string("text"))
         val previous = store.findSubmission(id, request)
-        if (store.hasUnconfirmedReceipt(id)) {
+        val audited = store.readDocument(id, DocumentRef("receipt-audit", id, "session")) != null
+        if (store.hasUnconfirmedReceipt(id) && !audited) {
             workflow.unknown(work)
             return
         }
@@ -220,7 +293,7 @@ class SessionSupervisor(
             return
         }
         factory.resolve(spec).use { capabilities ->
-            if (!session.canRecover(previous, capabilities.tools)) {
+            if (!audited && !session.canRecover(previous, capabilities.tools)) {
                 workflow.unknown(work)
                 return
             }
@@ -236,13 +309,18 @@ class SessionSupervisor(
                 host.prompt(text, request)
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (store.hasUnconfirmedReceipt(id)) workflow.unknown(work) else workflow.fail(work)
+                if (store.hasUnconfirmedReceipt(id) && !audited) {
+                    workflow.unknown(work)
+                    throw failure
+                }
+                // A model or transport crash without an unconfirmed write stays recoverable.
+                // The SAFE delivery step retries under a new lease until maxAttempts is exhausted.
                 throw failure
             } finally {
                 host.close()
             }
         }
-        if (store.hasUnconfirmedReceipt(id)) {
+        if (store.hasUnconfirmedReceipt(id) && !audited) {
             workflow.unknown(work)
             return
         }

@@ -456,7 +456,8 @@ class ExecutionHost(
     private suspend fun refuseUnknownOutcome(tool: String, args: JsonObject) {
         val runtime = durable ?: return
         if (runtime.supervisedRequest != null) {
-            if (runtime.store.hasUnconfirmedReceipt(binding.sessionId)) {
+            if (runtime.store.hasUnconfirmedReceipt(binding.sessionId) &&
+                runtime.store.readDocument(binding.sessionId, DocumentRef("receipt-audit", binding.sessionId, "session")) == null) {
                 throw ToolExecutionRefused("Reconcile the outstanding operation before writing again.")
             }
             return
