@@ -127,9 +127,9 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 - `GET /api/v1/orgs/{org}/projects/{project}/sessions/{session}/invocations`
 - Worker：`GET /v1/invocations/{invocationId}`，以及 `GET /v1/invocations?sessionId=` / `agentId=`
 
-事件 SSE 为每个客户端维护独立有界队列。慢客户端只影响自己；队列溢出时发送 `event: gap` 与 `{"type":"resync","reason":"overflow"}`，然后断开该连接。每个事件带单调 `id`。重连使用 `Last-Event-ID`、`after_sequence` 或 `after_offset`，从该偏移之后精确重放。
+事件 SSE 为每个客户端维护独立有界队列。历史重放使用背压，不会因为超过队列容量而误判为慢客户端。慢客户端只影响自己；发送超时后发送 `event: gap` 与 `{"type":"resync","reason":"overflow"}`，然后断开该连接。每个事件带单调 `id`。重连时 `Last-Event-ID` 优先于 `after_sequence` 或 `after_offset`，从该偏移之后精确重放。
 
-项目可设置 `source_repo`。启动本地 Agent 时，平台为该会话创建独立 git worktree 和分支 `autodev/{agentId}`。两个会话可以同时改文件，互不共享工作树。查看状态：`GET .../agents/{agent}/workspace`。进入脏工作区需要 `POST .../workspace/enter` 且 `acknowledge_dirty=true`。销毁默认拒绝未提交改动，只有 `force=true` 才继续。平台不会改动或删除自己没有创建的 worktree 或分支。
+项目可设置 `source_repo`。默认拒绝任意主机路径；启动平台时用 `--allowed-repo-root` 声明允许的仓库根目录，路径会按真实路径规范化。启动本地 Agent 时，平台为该会话创建独立 git worktree 和分支 `autodev/{agentId}`，本地机器和机器池也在该 worktree 中执行。两个会话可以同时改文件，互不共享工作树。工作区文件接口拒绝改写 `.git`。平台执行 git 时固定记录的 git-dir，并关闭 hooks、fsmonitor 和外部 diff。查看状态：`GET .../agents/{agent}/workspace`。进入脏工作区需要 `POST .../workspace/enter` 且 `acknowledge_dirty=true`。销毁默认拒绝未提交改动、未跟踪文件和未合并提交，也拒绝仍在运行的会话；只有 `force=true` 才继续。平台不会改动或删除自己没有创建的 worktree 或分支。
 
 本阶段仍不覆盖真实多租户 microVM、Egress 凭据代理，以及原生 provider session 续接。
 

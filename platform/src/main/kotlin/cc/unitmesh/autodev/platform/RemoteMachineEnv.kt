@@ -39,6 +39,8 @@ class DaemonMachineEnv(
     private val machineId: String,
     private val hub: MachineHub,
     allowShell: Boolean,
+    private val sessionId: String? = null,
+    private val agentId: String? = null,
 ) : ExecutionEnv {
     override val files = object : FileOperations {
         override suspend fun read(path: String, context: OperationContext) =
@@ -112,7 +114,12 @@ class DaemonMachineEnv(
 
     private suspend fun call(kind: String, payload: JsonObject, timeout: Long = 60_000): JsonObject {
         if (!hub.isOnline(machineId)) throw IllegalStateException("Machine $machineId is offline")
-        val result = hub.call(machineId, kind, payload, timeout)
+        val body = buildJsonObject {
+            payload.forEach { (key, value) -> put(key, value) }
+            sessionId?.let { put("sessionId", it) }
+            agentId?.let { put("agentId", it) }
+        }
+        val result = hub.call(machineId, kind, body, timeout)
         if (result.bool("ok") == false) throw IllegalStateException(result.str("error") ?: "Machine call failed")
         return result
     }

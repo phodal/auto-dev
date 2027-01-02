@@ -176,7 +176,11 @@ class PlatformPartBTest {
         val dir = Files.createTempDirectory("autodev-platform-worktree")
         val store = PlatformStore.open(dir.resolve("platform.db"))
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
-        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val repo = Files.createTempDirectory("autodev-platform-repo")
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(repo),
+        )
         val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
             Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
         })
@@ -190,7 +194,6 @@ class PlatformPartBTest {
         val token = boot.str("token")!!
         val org = boot.str("org_id")!!
         val project = boot.str("project_id")!!
-        val repo = Files.createTempDirectory("autodev-platform-repo")
         git(repo, "init", "-q")
         git(repo, "config", "user.email", "dev@example.com")
         git(repo, "config", "user.name", "dev")
@@ -219,6 +222,7 @@ class PlatformPartBTest {
         ).jsonObject
         val first = launch()
         val second = launch()
+        runtime.drainOnce()
         val firstPath = java.nio.file.Path.of(first.str("workspace")!!)
         val secondPath = java.nio.file.Path.of(second.str("workspace")!!)
         assertTrue(firstPath != secondPath)
@@ -249,6 +253,252 @@ class PlatformPartBTest {
         store.close()
         repo.toFile().deleteRecursively()
         dir.toFile().deleteRecursively()
+    }
+
+    @Test fun sourceRepoOutsideAllowlistIsRejected() = testApplication {
+        val dir = Files.createTempDirectory("autodev-platform-allow")
+        val allowed = Files.createTempDirectory("autodev-allowed-root")
+        val outside = Files.createTempDirectory("autodev-outside-repo")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(allowed),
+        )
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        application { platformApi(service, runtime) }
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val denied = client.post("/api/v1/orgs/${boot.str("org_id")}/projects/${boot.str("project_id")}/repo") {
+            header(HttpHeaders.Authorization, "Bearer ${boot.str("token")}")
+            contentType(ContentType.Application.Json)
+            setBody("""{"source_repo":"$outside"}""")
+        }
+        assertEquals(HttpStatusCode.Forbidden, denied.status, denied.bodyAsText())
+        runtime.close(); store.close(); sessions.close()
+        dir.toFile().deleteRecursively(); allowed.toFile().deleteRecursively(); outside.toFile().deleteRecursively()
+    }
+
+    @Test fun runCommandPersistsInvocationAndNamedMachineUsesSessionWorktree() = testApplication {
+        val dir = Files.createTempDirectory("autodev-platform-cmd")
+        val repo = Files.createTempDirectory("autodev-platform-cmd-repo")
+        val machineDir = Files.createTempDirectory("autodev-platform-machine")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(repo),
+        )
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        application { platformApi(service, runtime) }
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val token = boot.str("token")!!
+        val org = boot.str("org_id")!!
+        val project = boot.str("project_id")!!
+        client.post("/api/v1/orgs/$org/projects/$project/repo") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"source_repo":"$repo"}""")
+        }
+        service.store.put(
+            "machine", "mch-local",
+            jsonOf("id" to "mch-local", "name" to "shared-local", "source_kind" to "local", "workspace" to machineDir.toString(), "lifecycle_state" to "active"),
+            org,
+        )
+        client.post("/api/v1/orgs/$org/projects/$project/grants") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"kind":"machine","resource_id":"mch-local"}""")
+        }
+        val configId = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/$org/projects/$project/agent-configs") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"source":"{\"instruction\":\"help\",\"model\":{\"provider_config\":\"local\",\"name\":\"faux-1\"},\"machine_sources\":[{\"machine_name\":\"shared-local\"}],\"tools\":{\"run_command\":{\"permission\":{\"mode\":\"always_allow\"}}}}","source_format":"json"}""")
+            }.bodyAsText()
+        ).jsonObject.str("id")!!
+        val launched = client.post("/api/v1/orgs/$org/projects/$project/agents") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"config":"$configId"}""")
+        }
+        assertEquals(HttpStatusCode.OK, launched.status, launched.bodyAsText())
+        val agent = platformJson.parseToJsonElement(launched.bodyAsText()).jsonObject
+        val workspace = java.nio.file.Path.of(agent.str("workspace")!!)
+        assertTrue(workspace != machineDir)
+        assertTrue(Files.exists(workspace.resolve("README.md")))
+        val record = service.store.get("agent", agent.str("id")!!)!!
+        val ran = runtime.runCommand(record, jsonOf("command" to "pwd", "wait_ms" to 5_000))
+        assertTrue(ran.contains(workspace.toString()), ran)
+        val invocations = platformJson.parseToJsonElement(
+            client.get("/api/v1/orgs/$org/projects/$project/agents/${agent.str("id")}/invocations") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+            }.bodyAsText()
+        ).jsonArray
+        assertTrue(invocations.any { it.jsonObject.str("kind") == "run_command" }, invocations.toString())
+        runtime.close(); store.close(); sessions.close()
+        repo.toFile().deleteRecursively(); machineDir.toFile().deleteRecursively(); dir.toFile().deleteRecursively()
+    }
+
+    @Test fun historicalReplayBeyondQueueCapacityDoesNotFalseDisconnect() = runBlocking {
+        val dir = Files.createTempDirectory("autodev-platform-replay")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            platformApi(service, runtime, sseQueueCapacity = 8)
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val client = io.ktor.client.HttpClient(io.ktor.client.engine.cio.CIO) { expectSuccess = false }
+        try {
+            val boot = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/bootstrap") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+                }.bodyAsText()
+            ).jsonObject
+            val token = boot.str("token")!!
+            val org = boot.str("org_id")!!
+            val project = boot.str("project_id")!!
+            val configId = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/orgs/$org/projects/$project/agent-configs") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"source":"{\"instruction\":\"help\",\"model\":{\"provider_config\":\"local\",\"name\":\"faux-1\"}}","source_format":"json"}""")
+                }.bodyAsText()
+            ).jsonObject.str("id")!!
+            val agentId = platformJson.parseToJsonElement(
+                client.post("http://127.0.0.1:$port/api/v1/orgs/$org/projects/$project/agents") {
+                    header(HttpHeaders.Authorization, "Bearer $token")
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"config":"$configId"}""")
+                }.bodyAsText()
+            ).jsonObject.str("id")!!
+            repeat(80) { index -> runtime.event(project, agentId, "hist", jsonOf("n" to index)) }
+            val streamPath = "/api/v1/orgs/$org/projects/$project/agents/$agentId/events/stream"
+            val seen = mutableListOf<String>()
+            client.prepareGet("http://127.0.0.1:$port$streamPath?after_offset=0") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+            }.execute { response ->
+                val channel = response.bodyAsChannel()
+                withTimeout(5_000) {
+                    while (seen.count { it.contains("\"n\"") } < 80) {
+                        val line = channel.readUTF8Line() ?: break
+                        seen += line
+                    }
+                }
+            }
+            assertTrue(seen.none { it.contains("gap") || it.contains("overflow") || it.contains("resync") }, seen.toString())
+            assertTrue(seen.count { it.contains("\"n\"") } >= 80, "replayed ${seen.count { it.contains("\"n\"") }}")
+            val last = store.events(agentId, 0).last().first
+            runtime.event(project, agentId, "after-header", jsonOf("ok" to true))
+            val headerWins = mutableListOf<String>()
+            client.prepareGet("http://127.0.0.1:$port$streamPath?after_offset=0") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                header("Last-Event-ID", last.toString())
+            }.execute { response ->
+                val channel = response.bodyAsChannel()
+                withTimeout(3_000) {
+                    while (headerWins.none { it.contains("after-header") }) {
+                        val line = channel.readUTF8Line() ?: break
+                        headerWins += line
+                    }
+                }
+            }
+            assertTrue(headerWins.any { it.contains("after-header") }, headerWins.toString())
+            assertTrue(headerWins.none { it.contains("\"n\":0") || it.contains("\"n\": 0") }, headerWins.toString())
+        } finally {
+            client.close(); server.stop(100, 500); runtime.close(); store.close(); sessions.close()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test fun destroyIsRefusedWhileAgentIsRunning() = testApplication {
+        val dir = Files.createTempDirectory("autodev-platform-busy")
+        val repo = Files.createTempDirectory("autodev-platform-busy-repo")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(
+            store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true,
+            allowedRepoRoots = listOf(repo),
+        )
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            started.complete(Unit)
+            delay(2_000)
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        application { platformApi(service, runtime) }
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val token = boot.str("token")!!
+        val org = boot.str("org_id")!!
+        val project = boot.str("project_id")!!
+        client.post("/api/v1/orgs/$org/projects/$project/repo") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody("""{"source_repo":"$repo"}""")
+        }
+        val configId = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/$org/projects/$project/agent-configs") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"source":"{\"instruction\":\"help\",\"model\":{\"provider_config\":\"local\",\"name\":\"faux-1\"}}","source_format":"json"}""")
+            }.bodyAsText()
+        ).jsonObject.str("id")!!
+        val agentId = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/$org/projects/$project/agents") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"config":"$configId","message":"hello"}""")
+            }.bodyAsText()
+        ).jsonObject.str("id")!!
+        coroutineScope {
+            val drain = async { runtime.drainOnce() }
+            started.await()
+            val destroy = client.post("/api/v1/orgs/$org/projects/$project/agents/$agentId/workspace/destroy") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("{}")
+            }
+            assertEquals(HttpStatusCode.Conflict, destroy.status, destroy.bodyAsText())
+            drain.await()
+        }
+        runtime.close(); store.close(); sessions.close()
+        repo.toFile().deleteRecursively(); dir.toFile().deleteRecursively()
     }
 
     private fun git(cwd: java.nio.file.Path, vararg args: String) {

@@ -44,6 +44,60 @@ class GitWorktreeWorkspaceTest {
         trees.toFile().deleteRecursively()
     }
 
+    @Test fun rewritingGitFileIsRejectedAndStatusDoesNotFollowForgedGitDir() {
+        val repo = Files.createTempDirectory("autodev-repo-pin")
+        val trees = Files.createTempDirectory("autodev-trees-pin")
+        val forged = Files.createTempDirectory("autodev-forged-repo")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        git(forged, "init", "-q")
+        git(forged, "config", "user.email", "dev@example.com")
+        git(forged, "config", "user.name", "dev")
+        Files.writeString(forged.resolve("README.md"), "forged\n")
+        git(forged, "add", ".")
+        git(forged, "commit", "-qm", "forged")
+        Files.writeString(forged.resolve("secret.txt"), "should-not-appear")
+        val workspaces = GitWorktreeWorkspace(repo, trees)
+        val created = workspaces.create("sess-pin")
+        val files = JvmFileOperations(created.path)
+        val context = cc.unitmesh.autodev.coding.tools.OperationContext("git-write", cc.unitmesh.autodev.ai.AbortSignal())
+        kotlinx.coroutines.runBlocking {
+            assertFailsWith<IllegalArgumentException> {
+                files.write(".git", "gitdir: ${forged.resolve(".git")}\n", null, context)
+            }
+        }
+        Files.writeString(created.path.resolve(".git"), "gitdir: ${forged.resolve(".git")}\n")
+        assertFailsWith<WorkspaceConflict> { workspaces.status("sess-pin") }
+        repo.toFile().deleteRecursively()
+        trees.toFile().deleteRecursively()
+        forged.toFile().deleteRecursively()
+    }
+
+    @Test fun defaultDestroyRefusesUnmergedCommits() {
+        val repo = Files.createTempDirectory("autodev-repo-unmerged")
+        val trees = Files.createTempDirectory("autodev-trees-unmerged")
+        git(repo, "init", "-q")
+        git(repo, "config", "user.email", "dev@example.com")
+        git(repo, "config", "user.name", "dev")
+        Files.writeString(repo.resolve("README.md"), "base\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "init")
+        val workspaces = GitWorktreeWorkspace(repo, trees)
+        val created = workspaces.create("sess-unmerged")
+        Files.writeString(created.path.resolve("feature.txt"), "work\n")
+        git(created.path, "add", ".")
+        git(created.path, "commit", "-qm", "feature")
+        assertFalse(workspaces.dirty("sess-unmerged"))
+        assertFailsWith<WorkspaceConflict> { workspaces.destroy("sess-unmerged") }
+        workspaces.destroy("sess-unmerged", force = true)
+        repo.toFile().deleteRecursively()
+        trees.toFile().deleteRecursively()
+    }
+
     private fun git(cwd: java.nio.file.Path, vararg args: String) {
         val process = ProcessBuilder(listOf("git", "-C", cwd.toString()) + args).redirectErrorStream(true).start()
         val output = process.inputStream.bufferedReader().readText()

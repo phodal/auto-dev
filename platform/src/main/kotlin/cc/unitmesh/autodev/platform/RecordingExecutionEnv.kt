@@ -29,38 +29,38 @@ class RecordingExecutionEnv(
         override suspend fun read(path: String, context: OperationContext) =
             record("files.read", path, context) {
                 val text = inner.files.read(path, context)
-                text to text
+                Recorded(text, text)
             }
         override suspend fun readBytes(path: String, context: OperationContext) =
-            record("files.readBytes", path, context) { inner.files.readBytes(path, context) to "bytes" }
+            record("files.readBytes", path, context) { Recorded(inner.files.readBytes(path, context), "bytes") }
         override suspend fun write(path: String, content: String, expectedContent: String?, context: OperationContext) {
             record("files.write", "$path bytes=${content.length}", context) {
                 inner.files.write(path, content, expectedContent, context)
-                Unit to "wrote $path"
+                Recorded(Unit, "wrote $path")
             }
         }
     }
     override val search: SearchOperations = object : SearchOperations {
         override suspend fun list(path: String, context: OperationContext): List<DirectoryEntry> =
-            record("search.list", path, context) { inner.search.list(path, context).let { it to "entries=${it.size}" } }
+            record("search.list", path, context) { inner.search.list(path, context).let { Recorded(it, "entries=${it.size}") } }
         override suspend fun find(path: String, pattern: String, maxResults: Int, context: OperationContext) =
             record("search.find", "$path $pattern", context) {
-                inner.search.find(path, pattern, maxResults, context).let { it to "paths=${it.size}" }
+                inner.search.find(path, pattern, maxResults, context).let { Recorded(it, "paths=${it.size}") }
             }
         override suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext): List<GrepLine> =
             record("search.grep", "$path ${query.pattern}", context) {
-                inner.search.grep(path, query, maxResults, context).let { it to "hits=${it.size}" }
+                inner.search.grep(path, query, maxResults, context).let { Recorded(it, "hits=${it.size}") }
             }
     }
     override val process: ProcessOperations? = inner.process?.let { process ->
         ProcessOperations { command, timeout, context, emit ->
             record("process.run", command, context) {
-                val output = StringBuilder()
+                val summary = StringBuilder()
                 val code = process.run(command, timeout, context) { chunk ->
-                    output.append(chunk)
+                    if (summary.length < 512) summary.append(chunk.take(512 - summary.length))
                     emit(chunk)
                 }
-                code to output.toString()
+                Recorded(code, summary.toString(), code)
             }
         }
     }
@@ -69,7 +69,7 @@ class RecordingExecutionEnv(
         kind: String,
         input: String,
         context: OperationContext,
-        block: suspend () -> Pair<T, String>,
+        block: suspend () -> Recorded<T>,
     ): T {
         val invocationId = UUID.randomUUID().toString()
         store.start(
@@ -85,9 +85,15 @@ class RecordingExecutionEnv(
             )
         )
         return try {
-            val (value, output) = block()
-            store.finish(invocationId, InvocationState.COMPLETED, System.currentTimeMillis(), outputSummary = summarizeInvocationText(output))
-            value
+            val recorded = block()
+            store.finish(
+                invocationId,
+                InvocationState.COMPLETED,
+                System.currentTimeMillis(),
+                exitCode = recorded.exitCode,
+                outputSummary = summarizeInvocationText(recorded.output),
+            )
+            recorded.value
         } catch (cancelled: CancellationException) {
             store.finish(
                 invocationId, InvocationState.UNKNOWN, System.currentTimeMillis(),
@@ -102,4 +108,6 @@ class RecordingExecutionEnv(
             throw failure
         }
     }
+
+    private data class Recorded<T>(val value: T, val output: String, val exitCode: Int? = null)
 }

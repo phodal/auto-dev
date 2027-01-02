@@ -48,6 +48,9 @@ internal class JvmWorkspace(root: Path, private val access: Access = Access.RESO
         if (access != Access.RESOURCE) {
             require(relative.none(::isPrivateConfig)) { "Cannot access private environment files" }
         }
+        if (access == Access.FILE) {
+            require(relative.none { it.toString().equals(".git", ignoreCase = true) }) { "Cannot access .git" }
+        }
         var current = real
         for ((index, part) in relative.withIndex()) {
             current = current.resolve(part)

@@ -7,6 +7,7 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -110,6 +111,19 @@ class WorkerProcessTest {
             val env = RemoteExecutionEnvFactory(mapOf("worker" to worker.url), worker.client, mapOf("worker" to worker.token)).create(binding)
             assertEquals("worker", env.target)
             assertFails { RemoteExecutionEnvFactory(mapOf("worker" to worker.url), worker.client).create(binding) }
+        }
+    }
+
+    @Test fun remoteCallsRecordSessionAndAgentIds() = runBlocking {
+        fixture { worker ->
+            val env = RemoteExecutionEnv("worker", worker.url, worker.client, worker.token, "sess-remote", "agt-remote")
+            env.files.write("session.txt", "ok", null, OperationContext("write-session", AbortSignal()))
+            val listed = worker.client.get("${worker.url}/v1/invocations?sessionId=sess-remote") {
+                header(HttpHeaders.Authorization, "Bearer ${worker.token}")
+            }
+            assertEquals(HttpStatusCode.OK, listed.status, listed.bodyAsText())
+            assertTrue(listed.bodyAsText().contains("sess-remote"), listed.bodyAsText())
+            assertTrue(listed.bodyAsText().contains("agt-remote"), listed.bodyAsText())
         }
     }
 

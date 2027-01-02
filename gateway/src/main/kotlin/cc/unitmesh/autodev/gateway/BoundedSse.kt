@@ -14,6 +14,7 @@ private const val SSE_SEND_TIMEOUT_MILLIS = 1_000L
 /**
  * Give one SSE client a bounded buffer. A slow reader fills only this queue.
  * Overflow emits an explicit gap and closes that client without touching others.
+ * Callers that replay history should yield between batches no larger than capacity.
  */
 class SseQueueOverflow : RuntimeException("SSE client queue overflowed")
 
@@ -54,7 +55,7 @@ suspend fun ServerSSESession.sendBounded(
             }
         } catch (_: TimeoutCancellationException) {
             overflow = true
-            runCatching {
+            try {
                 withTimeout(200) {
                     send(
                         ServerSentEvent(
@@ -63,6 +64,8 @@ suspend fun ServerSSESession.sendBounded(
                         )
                     )
                 }
+            } catch (_: Exception) {
+                // The client is already gone; this connection still closes alone.
             }
         } finally {
             producer.cancel()

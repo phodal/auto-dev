@@ -190,13 +190,12 @@ internal fun Route.watchSession(store: DurableStore, sseQueueCapacity: Int = DEF
                 }
             }
             view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision).collect { delta ->
-                val accepted = offer(
+                if (!offer(
                     ServerSentEvent(
                         data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
                         id = "${delta.seq}:${delta.revision}",
                     )
-                )
-                if (!accepted) throw SseQueueOverflow()
+                )) throw SseQueueOverflow()
             }
         }
     }

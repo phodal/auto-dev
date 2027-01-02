@@ -92,7 +92,9 @@ fun Application.platformApi(
         }
         post("/api/v1/orgs/{org}/projects/{project}/repo") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
-            call.respond(service.setProjectRepo(principal, call.parameters["project"]!!, call.receive<JsonObject>().str("source_repo")!!))
+            val updated = service.setProjectRepo(principal, call.parameters["project"]!!, call.receive<JsonObject>().str("source_repo")!!)
+            runtime.invalidateWorktrees(call.parameters["project"]!!)
+            call.respond(updated)
         }
         get("/api/v1/orgs/{org}/projects") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -298,6 +300,7 @@ fun Application.platformApi(
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = runCatching { call.receive<JsonObject>() }.getOrNull()
             call.respond(runtime.destroyWorkspace(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body?.bool("force") == true))
+
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -313,19 +316,24 @@ fun Application.platformApi(
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization) ?: call.request.queryParameters["access_token"]?.let { "Bearer $it" })
             if (principal.orgId != call.parameters["org"]) throw PlatformException(404, "Organization not found")
             runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
-            var after = call.request.queryParameters["after_offset"]?.toLongOrNull()
+            val last = call.request.header("Last-Event-ID") ?: call.request.header(HttpHeaders.LastEventID)
+            var after = last?.toLongOrNull()
+                ?: call.request.queryParameters["after_offset"]?.toLongOrNull()
                 ?: call.request.queryParameters["after_sequence"]?.toLongOrNull()
-                ?: call.request.header("Last-Event-ID")?.toLongOrNull()
-                ?: call.request.header(HttpHeaders.LastEventID)?.toLongOrNull()
                 ?: 0
             sendBounded(sseQueueCapacity) { offer ->
+                var replayed = 0
+                var catchingUp = true
                 while (true) {
-                    service.store.events(call.parameters["agent"]!!, after).forEach { (seq, event) ->
+                    val page = service.store.events(call.parameters["agent"]!!, after)
+                    page.forEach { (seq, event) ->
                         val payload = JsonObject(event + ("sequence" to JsonPrimitive(seq)))
-                        val accepted = offer(ServerSentEvent(data = payload.toString(), id = seq.toString()))
-                        if (!accepted) throw SseQueueOverflow()
+                        if (!offer(ServerSentEvent(data = payload.toString(), id = seq.toString()))) throw SseQueueOverflow()
                         after = seq
+                        replayed++
+                        if (catchingUp && replayed % sseQueueCapacity == 0) kotlinx.coroutines.delay(5)
                     }
+                    if (page.isEmpty()) catchingUp = false
                     kotlinx.coroutines.delay(50)
                 }
             }

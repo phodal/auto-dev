@@ -62,6 +62,10 @@ class PlatformRuntime(
     }
     private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
 
+    fun invalidateWorktrees(projectId: String) {
+        workspaces.keys.filter { it == projectId || it.startsWith("$projectId:") }.forEach { workspaces.remove(it) }
+    }
+
     suspend fun launch(principal: Principal, projectId: String, configId: String?, profileId: String?, message: String, actor: JsonObject? = null): JsonObject {
         service.project(principal, projectId)
         val config = resolveConfig(projectId, configId, profileId)
@@ -695,15 +699,45 @@ class PlatformRuntime(
         val waitMs = args.long("wait_ms") ?: 5_000
         if (machine.data.str("source_kind") != "byo") {
             if (!service.allowLocalShell) throw PlatformException(403, "Local shell is disabled")
-            val live = processes.start(agent.id, command, Path.of(machine.data.str("workspace")!!))
+            val invocationId = newId("inv")
+            invocations.start(
+                cc.unitmesh.autodev.durable.WorkerInvocation(
+                    invocationId = invocationId,
+                    sessionId = agent.id,
+                    agentId = agent.id,
+                    callId = invocationId,
+                    kind = "run_command",
+                    state = cc.unitmesh.autodev.durable.InvocationState.RUNNING,
+                    inputSummary = cc.unitmesh.autodev.durable.summarizeInvocationText(command) ?: command,
+                    startedAtMillis = System.currentTimeMillis(),
+                )
+            )
+            val live = processes.start(agent.id, command, localWorkspace(machine, agent))
             if (waitMs > 0) waitUntil(waitMs, 50) { live.state != "running" }
-            return processes.snapshot(live).toString()
+            val snapshot = processes.snapshot(live)
+            if (live.state != "running") {
+                invocations.finish(
+                    invocationId,
+                    if (live.exitCode == 0) cc.unitmesh.autodev.durable.InvocationState.COMPLETED else cc.unitmesh.autodev.durable.InvocationState.FAILED,
+                    System.currentTimeMillis(),
+                    exitCode = live.exitCode,
+                    outputSummary = cc.unitmesh.autodev.durable.summarizeInvocationText(synchronized(live.output) { live.output.toString() }),
+                )
+            }
+            return snapshot.toString()
         }
-        val env = machineEnv(machine.id, machine, true)
+        val env = RecordingExecutionEnv(machineEnv(machine.id, machine, true, fresh), invocations, agent.id, agent.id)
         val processId = newId("prc")
         val output = StringBuilder()
-        val code = env.process?.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal()), { output.append(it) })
-        return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString().take(16_384), "agent_id" to agent.id).toString()
+        val code = env.process?.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal())) { chunk ->
+            if (output.length < 512) output.append(chunk.take(512 - output.length))
+        }
+        return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString(), "agent_id" to agent.id).toString()
+    }
+
+    private fun localWorkspace(machine: Record, agent: Record? = null): Path {
+        val sessionWorkspace = agent?.data?.str("workspace")
+        return Path.of(sessionWorkspace ?: machine.data.str("workspace")!!)
     }
 
     fun processState(processId: String, agent: Record? = null): String {
@@ -912,7 +946,11 @@ class PlatformRuntime(
     fun workspaceStatus(principal: Principal, projectId: String, agentId: String): JsonObject {
         val agent = agent(principal, projectId, agentId)
         val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo，当前工作区不是 git worktree")
-        val status = manager.status(agentId)
+        val status = try {
+            manager.status(agentId)
+        } catch (conflict: WorkspaceConflict) {
+            throw PlatformException(409, conflict.message ?: "工作区冲突")
+        }
         return jsonOf(
             "agent_id" to agent.id,
             "path" to status.path.toString(),
@@ -933,8 +971,11 @@ class PlatformRuntime(
         }
     }
 
-    fun destroyWorkspace(principal: Principal, projectId: String, agentId: String, force: Boolean): JsonObject {
-        agent(principal, projectId, agentId)
+    suspend fun destroyWorkspace(principal: Principal, projectId: String, agentId: String, force: Boolean): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        if (busy(agent) || processes.list(agentId).any { it.str("state") == "running" }) {
+            throw PlatformException(409, "Agent is still running; refuse to destroy the workspace")
+        }
         val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo")
         return try {
             manager.destroy(agentId, force)
@@ -965,8 +1006,9 @@ class PlatformRuntime(
 
     private fun worktreeManager(projectId: String): GitWorktreeWorkspace? {
         val repo = service.store.get("project", projectId)?.data?.str("source_repo") ?: return null
-        return workspaces.computeIfAbsent(projectId) {
-            GitWorktreeWorkspace(Path.of(repo), service.dataDir.resolve("worktrees").resolve(projectId))
+        val normalized = Path.of(repo).toRealPath().toString()
+        return workspaces.computeIfAbsent("$projectId:$normalized") {
+            GitWorktreeWorkspace(Path.of(normalized), service.dataDir.resolve("worktrees").resolve(projectId))
         }
     }
 
@@ -1006,14 +1048,11 @@ class PlatformRuntime(
         }
         bound.forEach { bind(agent, it.id) }
         service.store.put("agent", agentId, jsonOf("id" to agentId, "current_machine_id" to current.id), principal.orgId, projectId)
-        val fallback = if (current.data.str("source_kind") != "byo") {
-            worktree?.create(agentId)?.path ?: service.dataDir.resolve("workspaces").resolve(agentId)
-        } else {
-            service.dataDir.resolve("workspaces").resolve(agentId)
+        if (current.data.str("source_kind") != "byo" && worktree != null) {
+            return worktree.create(agentId).path
         }
-        return Path.of(current.data.str("workspace") ?: fallback.toString()).also {
-            if (current.data.str("source_kind") == "byo" || worktree == null) Files.createDirectories(it)
-        }
+        val fallback = service.dataDir.resolve("workspaces").resolve(agentId)
+        return Path.of(current.data.str("workspace") ?: fallback.toString()).also { Files.createDirectories(it) }
     }
 
     fun switchMachine(agent: Record, machineId: String): JsonObject {
@@ -1090,10 +1129,10 @@ class PlatformRuntime(
             val machineId = boundMachineId(fresh)
                 ?: throw IllegalStateException("Agent ${agent.id} has no bound machine")
             val machine = service.store.get("machine", machineId) ?: throw IllegalStateException("Machine $machineId not found")
-            machineEnv(spec.target, machine, compiled.tools["run_command"]?.enabled == true || compiled.tools["bash"]?.enabled == true)
+            machineEnv(spec.target, machine, compiled.tools["run_command"]?.enabled == true || compiled.tools["bash"]?.enabled == true, fresh)
         }
 
-    private fun machineEnv(target: String, machine: Record, allowShell: Boolean): ExecutionEnv {
+    private fun machineEnv(target: String, machine: Record, allowShell: Boolean, agent: Record? = null): ExecutionEnv {
         if (machine.data.str("lifecycle_state") == "disabled") {
             throw IllegalStateException("Machine ${machine.id} is disabled")
         }
@@ -1103,9 +1142,9 @@ class PlatformRuntime(
                     "Machine ${machine.id} is offline; live state cannot be recovered on another machine",
                 )
             }
-            DaemonMachineEnv(target, machine.id, service.machines, allowShell)
+            DaemonMachineEnv(target, machine.id, service.machines, allowShell, agent?.id, agent?.id)
         } else {
-            LocalMachineEnv(target, Path.of(machine.data.str("workspace")!!), allowShell && service.allowLocalShell)
+            LocalMachineEnv(target, localWorkspace(machine, agent), allowShell && service.allowLocalShell)
         }
     }
 
