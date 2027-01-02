@@ -61,6 +61,23 @@ class JvmContextEngineTest {
     }
 
     @Test
+    fun memoryCreatedAfterOpeningViaAnAliasStaysExcluded() {
+        val base = Files.createTempDirectory("context-alias")
+        try {
+            val repo = Files.createDirectory(base.resolve("repo"))
+            val alias = Files.createSymbolicLink(base.resolve("alias"), repo)
+            val file = alias.resolve("memory.json")
+            val temp = alias.resolve("memory.json.tmp")
+            val snapshot = JvmWorkspaceSnapshot(repo, setOf(file, temp))
+            repo.resolve("keep.kt").writeText("val keep = true")
+            assertEquals(listOf("keep.kt"), snapshot.files().map { it.path })
+            file.writeText("pending")
+            temp.writeText("pending replacement")
+            assertEquals(listOf("keep.kt"), snapshot.files().map { it.path })
+        } finally { base.toFile().deleteRecursively() }
+    }
+
+    @Test
     fun parseLogKeepsNumstatWithTheCommitThatProducedIt() {
         val raw = """
             COMMIT${'\u001f'}aaa${'\u001f'}bbb${'\u001f'}2026-12-18T00:00:00Z${'\u001f'}first${'\u001f'}body one

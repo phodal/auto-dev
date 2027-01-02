@@ -11,6 +11,11 @@ flowchart TD
   IDE["IDE / 编辑器"] -. ACP stdio .-> ACP["JVM ACP 适配器"]
   CLI["JVM CLI"] --> Local["LocalCodingAgent"]
   ACP --> Local
+  CLI --> Personal[个人会话服务]
+  Browser[桌面和手机浏览器] -. HTTP .-> Personal
+  Attach[attach 终端] -. HTTP .-> Personal
+  Personal --> Supervisor[SessionSupervisor]
+  Supervisor --> Host
   Local --> Host["host · ExecutionHost"]
   NodeHost["JS ExtensionHost"] --> Host
   NodeSDK["JS createAgentSession"] --> Session["coding-agent · AgentSession"]
@@ -27,7 +32,7 @@ flowchart TD
   Factories["JS SDK · 显式扩展工厂"] --> Session
 ```
 
-实线表示现有调用方向。JVM CLI 与 ACP 走 `LocalCodingAgent` 和 `ExecutionHost`。Node 基础 SDK 直接创建 `AgentSession`，由调用方提供工具、流和存储。`ExecutionHost` 在组装时注入能力。Agent 循环只接收已解析的模型、消息、工具和回调。工作目录、网络、凭据、审批和执行目标由外部提供。
+实线表示现有调用方向。个人会话服务由 CLI 启动，网页和远程终端通过带设备授权的网关接入，详见[多端接续](REMOTE-SESSIONS.md)。普通 JVM CLI 与 ACP 走 `LocalCodingAgent` 和 `ExecutionHost`。Node 基础 SDK 直接创建 `AgentSession`，由调用方提供工具、流和存储。`ExecutionHost` 在组装时注入能力。Agent 循环只接收已解析的模型、消息、工具和回调。工作目录、网络、凭据、审批和执行目标由外部提供。
 
 ## KMP 边界
 
@@ -77,7 +82,8 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 flowchart TD
   SDK[js-sdk · JS 发行包] --> Host[host]
   CLI[cli] --> Host
-  Gateway[gateway] --> Host
+  CLI --> Gateway[gateway]
+  Gateway --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
   Worker --> SQLite

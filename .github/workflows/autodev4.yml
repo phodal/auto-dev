@@ -92,4 +92,4 @@ jobs:
         run: |
           node --test conformance/acp.test.mjs conformance/cli-acp.test.mjs \
             conformance/cli-acp-signal.test.mjs conformance/acp-java-router.test.mjs \
-            conformance/plugins-acp.test.mjs conformance/cli-checks.test.mjs
+            conformance/plugins-acp.test.mjs conformance/cli-checks.test.mjs conformance/remote-sessions.test.mjs

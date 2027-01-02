@@ -154,6 +154,7 @@ internal suspend fun runCli(
             }
             return runContextCommand(args, out)
         }
+        if (args.firstOrNull() in remoteCommands) return runRemote(args, env, input, out, err)
         if (args.firstOrNull() == "checks" || args.firstOrNull() == "evidence") {
             if (args.drop(1) == listOf("--help")) {
                 out.println(label("help").substringBefore("\n\n"))

@@ -318,6 +318,45 @@ class SqliteDurableStore private constructor(
     override suspend fun inboxEntry(sessionId: String, requestId: String): InboxEntry? =
         exclusive { readInbox(sessionId, requestId) }
 
+    /** Read-only discovery for the single-owner SQLite server. Authorization is checked by the host. */
+    suspend fun sessionIds(principal: String? = null): List<String> = exclusive {
+        // An interrupted acquire can leave a lease-only row before bind. It has no session to discover.
+        val where = if (principal == null) "WHERE principal IS NOT NULL OR header_json IS NOT NULL OR seq <> 0"
+            else "WHERE principal = ?"
+        connection.prepareStatement("SELECT session_id FROM sessions $where ORDER BY session_id").use {
+            if (principal != null) it.setString(1, principal)
+            it.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }
+        }
+    }
+
+    /** The session directory needs only a handle, never a pending prompt. */
+    suspend fun unfinishedHead(sessionId: String): String? = exclusive {
+        connection.prepareStatement(
+            "SELECT request_id FROM session_inbox WHERE session_id = ? AND NOT finished ORDER BY position LIMIT 1"
+        ).use {
+            it.setString(1, sessionId)
+            it.executeQuery().use { rows -> if (rows.next()) rows.getString(1) else null }
+        }
+    }
+
+    /** The unfinished head (or last outcome when idle) and count behind it, from one read snapshot. */
+    suspend fun inboxOverview(sessionId: String): Pair<String?, Int> = exclusive {
+        connection.prepareStatement(
+            """
+            SELECT COALESCE(
+              (SELECT request_id FROM session_inbox WHERE session_id = ? AND NOT finished ORDER BY position LIMIT 1),
+              (SELECT request_id FROM session_inbox WHERE session_id = ? ORDER BY position DESC LIMIT 1)
+            ), (SELECT COUNT(*) FROM session_inbox WHERE session_id = ? AND NOT finished)
+            """.trimIndent()
+        ).use {
+            for (index in 1..3) it.setString(index, sessionId)
+            it.executeQuery().use { rows ->
+                check(rows.next())
+                rows.getString(1) to (rows.getInt(2) - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
     private fun readInbox(sessionId: String, requestId: String? = null): InboxEntry? {
         val filter = if (requestId == null) "NOT finished ORDER BY position LIMIT 1" else "request_id = ?"
         return connection.prepareStatement("SELECT * FROM session_inbox WHERE session_id = ? AND $filter").use {

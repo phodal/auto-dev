@@ -29,6 +29,13 @@ fun Application.cloudGateway(
     supervisor: SessionSupervisor,
     sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
     authenticate: suspend (ApplicationCall) -> String?,
+) = installCloudRoutes(supervisor, authenticate, sseQueueCapacity = sseQueueCapacity)
+
+internal fun Application.installCloudRoutes(
+    supervisor: SessionSupervisor,
+    authenticate: suspend (ApplicationCall) -> String?,
+    personal: PersonalSessions? = null,
+    sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
 ) {
     install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
     install(SSE)
@@ -44,11 +51,20 @@ fun Application.cloudGateway(
         }
     }
     routing {
+        if (personal != null) personalRoutes(personal)
         route("/v1/sessions/{id}") {
             install(access)
+            if (personal != null) {
+                get {
+                    val id = checkNotNull(call.parameters["id"])
+                    personal.conversation(id, call)
+                }
+            }
             post("/submissions") {
                 val id = checkNotNull(call.parameters["id"])
-                val body = call.receive<CloudInput>()
+                val body = if (personal == null) call.receive<CloudInput>()
+                    else call.personalInput<CloudInput>(256 * 1024) ?: return@post
+                if (personal != null && body.text.length > 32_000) return@post call.respond(HttpStatusCode.PayloadTooLarge)
                 val result = try {
                     supervisor.submit(id, call.attributes[principalKey], body.requestId, body.text)
                 } catch (_: InboxConflict) {
@@ -65,7 +81,8 @@ fun Application.cloudGateway(
                 call.respond(view)
             }
             post("/submissions/{request}/decision") {
-                val decision = call.receive<Decision>()
+                val decision = if (personal == null) call.receive<Decision>()
+                    else call.personalInput<Decision>() ?: return@post
                 val result = try {
                     supervisor.decide(checkNotNull(call.parameters["id"]), call.attributes[principalKey],
                         checkNotNull(call.parameters["request"]), decision)
@@ -82,12 +99,12 @@ fun Application.cloudGateway(
                     Delivery.ACCEPTED, Delivery.DUPLICATE -> call.respond(HttpStatusCode.OK, result.name)
                 }
             }
-            watchSession(supervisor.store, sseQueueCapacity)
+            watchSession(supervisor.store, sseQueueCapacity) { authenticate(it) == it.attributes[principalKey] }
         }
         // Preserve the original watch URL for reconnecting clients without exposing lease or takeover.
         route("/sessions/{id}") {
             install(access)
-            watchSession(supervisor.store, sseQueueCapacity)
+            watchSession(supervisor.store, sseQueueCapacity) { authenticate(it) == it.attributes[principalKey] }
         }
     }
 }

@@ -32,11 +32,16 @@ class JvmWorkspaceSnapshot(
     private val exclude: Set<Path> = emptySet(),
 ) : ContextWorkspace {
     private val real = root.toRealPath()
-    private val excluded = exclude.mapNotNull { path ->
-        runCatching { path.toRealPath() }.getOrElse { path.toAbsolutePath().normalize() }
-    }.toSet()
 
     override fun files(): List<SourceFile> {
+        // The memory file may be created after opening the engine or during a scan.
+        // Resolve its parent too, so directory aliases still match an absent leaf.
+        val excluded = exclude.mapTo(mutableSetOf()) { path ->
+            val full = path.toAbsolutePath()
+            runCatching { full.toRealPath() }.getOrElse {
+                runCatching { full.parent.toRealPath().resolve(full.fileName) }.getOrElse { full.normalize() }
+            }
+        }
         val collected = mutableListOf<SourceFile>()
         Files.walkFileTree(real, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {

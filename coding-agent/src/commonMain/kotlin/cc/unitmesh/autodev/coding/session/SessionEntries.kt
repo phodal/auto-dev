@@ -34,8 +34,10 @@ internal fun freshId(existing: Set<String>): String {
 
 private val sessionIdPattern = Regex("[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 
+fun isValidSessionId(id: String): Boolean = sessionIdPattern.matches(id)
+
 fun assertValidSessionId(id: String) {
-    require(sessionIdPattern.matches(id)) {
+    require(isValidSessionId(id)) {
         "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', " +
             "and start and end with an alphanumeric character"
     }

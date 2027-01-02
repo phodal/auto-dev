@@ -7,6 +7,7 @@
 | 文档 | 内容 |
 |---|---|
 | [使用说明](usage.md) | CLI、ACP、DeepSeek、授权、会话、Node SDK 与离线示例 |
+| [手机、桌面与终端接续](REMOTE-SESSIONS.md) | 个人服务、一次性配对、SSH 和 USB 转发、审批与断线恢复 |
 | [English usage guide](usage.en.md) | English CLI, ACP, SDK, and build notes |
 | [插件指南](PLUGINS.md) | JVM JAR、JS ESM、浏览器模块表与内置插件 |
 | [编辑器接入](IDE-INDEPENDENCE.md) | ACP 配置、能力与限制 |

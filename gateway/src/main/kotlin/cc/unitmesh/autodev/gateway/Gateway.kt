@@ -10,6 +10,7 @@ import cc.unitmesh.autodev.host.isManagedSession
 import io.ktor.sse.ServerSentEvent
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.application.createRouteScopedPlugin
@@ -24,6 +25,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.sse.SSE
 import io.ktor.server.sse.sse
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
@@ -168,7 +170,11 @@ private fun Route.localSessions(
     }
 }
 
-internal fun Route.watchSession(store: DurableStore, sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY) {
+internal fun Route.watchSession(
+    store: DurableStore,
+    sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
+    authorized: suspend (ApplicationCall) -> Boolean = { true },
+) {
     sse("/watch") {
         val id = call.parameters["id"] ?: return@sse
         val last = call.request.headers["Last-Event-ID"]
@@ -185,18 +191,20 @@ internal fun Route.watchSession(store: DurableStore, sseQueueCapacity: Int = DEF
         val snapshot = if (invalid) view.snapshot() else null
         sendBounded(sseQueueCapacity) { offer ->
             if (snapshot != null) {
+                if (!authorized(call)) return@sendBounded
                 if (!offer(ServerSentEvent(data = snapshot.view.toString(), id = "${snapshot.seq}:${snapshot.revision}"))) {
                     throw SseQueueOverflow()
                 }
             }
-            view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision).collect { delta ->
-                if (!offer(
-                    ServerSentEvent(
-                        data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
-                        id = "${delta.seq}:${delta.revision}",
-                    )
-                )) throw SseQueueOverflow()
-            }
+            view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision)
+                .takeWhile { authorized(call) }.collect { delta ->
+                    if (!offer(
+                        ServerSentEvent(
+                            data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
+                            id = "${delta.seq}:${delta.revision}",
+                        )
+                    )) throw SseQueueOverflow()
+                }
         }
     }
 }
