@@ -36,13 +36,16 @@ class PlatformTools(
         }
         add("web_fetch", Effect.READ, platformTool("web_fetch", "Fetch a public HTTP URL as text") { args ->
             val url = args.str("url") ?: error("url is required")
-            val (status, body) = http.get(url)
+            val headers = args.obj("headers")?.mapValues { (_, value) ->
+                (value as? JsonPrimitive)?.content ?: value.toString()
+            } ?: emptyMap()
+            val (status, body) = runtime.fetchForAgent(agent, url, headers, args.str("method") ?: "GET", args.str("body"))
             runtime.overflow(agent, "web_fetch.txt", "HTTP $status\n$body")
         })
         add("web_search", Effect.READ, platformTool("web_search", "Search the public web") { args ->
             val query = args.str("query") ?: error("query is required")
             val url = searchUrl.trimEnd('/') + "/?q=" + java.net.URLEncoder.encode(query, Charsets.UTF_8)
-            val (_, body) = http.get(url)
+            val (_, body) = runtime.fetchForAgent(agent, url)
             body.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").take(8_192)
         })
         add("ask_question", Effect.READ, platformTool("ask_question", "Ask a person a question and wait") { args ->

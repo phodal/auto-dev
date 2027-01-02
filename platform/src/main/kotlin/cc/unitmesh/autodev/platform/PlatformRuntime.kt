@@ -1,7 +1,11 @@
 package cc.unitmesh.autodev.platform
 
 import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelRequest
 import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.catalog.calculateCost
+import cc.unitmesh.autodev.ai.estimate.estimateMessageTokens
+import cc.unitmesh.autodev.ai.estimate.estimateTextTokens
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.tools.FileOperations
 import cc.unitmesh.autodev.coding.tools.OperationContext
@@ -48,11 +52,15 @@ class PlatformRuntime(
     leaseTtlMillis: Long = DEFAULT_LEASE_TTL_MILLIS,
     private val maxAttempts: Int = 3,
     leaseHeartbeat: Boolean = true,
+    private val maxSubagentConcurrency: Int = 4,
+    private val subagentTimeoutMillis: Long = 300_000,
 ) : HostFactory, AutoCloseable {
     val supervisor = SessionSupervisor(sessions, this, leaseTtlMillis, leaseHeartbeat)
+    internal val egress = EgressProxy(service, http)
     private val tools by lazy { PlatformTools(service, this, http) }
     private val processes = ProcessHub()
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
+    private val meteredUsage = ConcurrentHashMap<String, MutableList<JsonObject>>()
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -87,6 +95,7 @@ class PlatformRuntime(
             put("workspace", workspace.toString())
             put("instruction", compiled.instruction)
             put("parent_agent_id", null as String?)
+            put("spawn_depth", 0)
             actor?.let { put("actor", it) }
         }
         val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
@@ -105,7 +114,6 @@ class PlatformRuntime(
         )
         if (message.isNotBlank()) submit(principal, projectId, agentId, newId("req"), message, "queued")
         event(projectId, agentId, "agent_created", data)
-        recordUsage(principal.orgId!!, projectId, agentId, 0.001)
         return service.store.get("agent", agentId)!!.data
     }
 
@@ -170,7 +178,8 @@ class PlatformRuntime(
         if (!scheduled && modeName == "cancel") {
             cancelBusyHead(principal, projectId, agent)
         }
-        if (!scheduled && (modeName == "steer" || modeName == "cancel" || !busy(agent))) {
+        // next_turn is priority delivery for the following turn; it does not interrupt the current turn.
+        if (!scheduled && (isNextTurnMode(modeName) || modeName == "cancel" || !busy(agent))) {
             return deliverInput(agent, requestId)
         }
         return jsonOf("request_id" to requestId, "status" to state.uppercase(), "agent_id" to agentId, "mode" to modeName)
@@ -212,7 +221,7 @@ class PlatformRuntime(
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
         if (input.data.str("state") != "queued") throw PlatformException(409, "Only queued inputs can be promoted")
-        service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("steer"))), input.orgId, projectId)
+        service.store.put("input", requestId, JsonObject(input.data + ("mode" to JsonPrimitive("next_turn"))), input.orgId, projectId)
         return deliverInput(agent, requestId)
     }
 
@@ -229,44 +238,46 @@ class PlatformRuntime(
     suspend fun drainOnce(): Int {
         var handled = supervisor.drainOnce()
         handled += deliverReadyInputs()
+        enforceSubagentTimeouts()
         handled += supervisor.drainOnce()
         publishCompletedAnswers()
         return handled
     }
 
     suspend fun publishCompletedAnswers() {
-        service.store.list("input").filter { it.data.str("state") == "delivered" }.forEach { input ->
+        service.store.listWhere("input", states = setOf("delivered")).forEach { input ->
+            if (input.data.bool("answer_published") == true && input.data.str("run_status") in terminalRunStatuses) return@forEach
             val agent = service.store.get("agent", input.data.str("agent_id") ?: return@forEach) ?: return@forEach
             val principal = agent.data.str("principal") ?: return@forEach
             val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
             if (status.status == "COMPLETED") {
                 mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
+                settleUsage(agent, input.id, status.answer)
             } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
                 val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
                 mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
             }
-            if (status.status != "COMPLETED" || status.answer.isNullOrBlank()) return@forEach
-            val already = allEvents(agent.id).any { (_, event) ->
-                event.str("event_kind") == "assistant_message" && event.obj("data")?.str("request_id") == input.id
-            }
-            if (!already) {
+            if (status.status != "COMPLETED") return@forEach
+            if (input.data.bool("answer_published") == true) return@forEach
+            if (!status.answer.isNullOrBlank()) {
                 event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
             }
+            mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
         }
     }
 
     suspend fun deliverReadyInputs(now: Long = System.currentTimeMillis()): Int {
         var handled = 0
-        service.store.list("input").filter { it.data.str("state") == "scheduled" && (it.data.long("deliver_at") ?: Long.MAX_VALUE) <= now }
+        service.store.listWhere("input", states = setOf("scheduled"))
+            .filter { (it.data.long("deliver_at") ?: Long.MAX_VALUE) <= now }
             .forEach { input ->
                 service.store.put("input", input.id, JsonObject(input.data + ("state" to JsonPrimitive("queued"))), input.orgId, input.projectId)
             }
         service.store.list("agent").forEach { agent ->
-            val pending = service.store.list("input", projectId = agent.projectId)
-                .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "queued" }
+            val pending = service.store.listWhere("input", projectId = agent.projectId, equals = mapOf("agent_id" to agent.id), states = setOf("queued"))
                 .sortedBy { it.updatedAt }
             val idle = !busy(agent)
-            val next = pending.firstOrNull { it.data.str("mode") in setOf("steer", "steering") }
+            val next = pending.firstOrNull { isNextTurnMode(it.data.str("mode")) }
                 ?: pending.firstOrNull { idle && it.data.str("mode") == "follow_up" }
                 ?: pending.firstOrNull()?.takeIf { idle }
             if (next != null) {
@@ -281,7 +292,7 @@ class PlatformRuntime(
                     throw cancelled
                 } catch (failure: Exception) {
                     // Isolate one agent's delivery failure so later agents and maintenance steps still run.
-                    runtimeLog.warning("Deferred delivery for ${agent.id}/${next.id}: ${failure.message}")
+                    runtimeLog.warning("Deferred delivery for ${agent.id}/${next.id}: ${egress.redact(agent, failure.message.orEmpty())}")
                 }
             }
         }
@@ -290,6 +301,7 @@ class PlatformRuntime(
 
     private suspend fun deliverInput(agent: Record, requestId: String): JsonObject {
         rejectStopped(agent)
+        enforceBudget(agent.orgId!!, agent.projectId!!)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
@@ -298,20 +310,27 @@ class PlatformRuntime(
             ?: throw PlatformException(404, "Agent session is not provisioned")
         service.store.put("input", requestId, JsonObject(input.data + ("state" to JsonPrimitive("delivered"))), agent.orgId, agent.projectId)
         exportTrace(agent.id)
-        recordUsage(agent.orgId!!, agent.projectId!!, agent.id, 0.001)
+        val estimate = estimateTurnCost(agent, payload, null)
+        mergeInput(requestId, mapOf(
+            "estimated_cost" to JsonPrimitive(estimate.amount.toString()),
+            "cost_source" to JsonPrimitive(estimate.source),
+        ))
+        recordUsage(agent.orgId!!, agent.projectId!!, agent.id, estimate.amount, estimate.source, requestId)
         return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agent.id)
     }
 
-    private suspend fun busy(agent: Record): Boolean {
+    internal suspend fun busy(agent: Record): Boolean {
         val principal = agent.data.str("principal") ?: return false
-        return service.store.list("input", projectId = agent.projectId)
-            .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
-            .any { input ->
-                val status = supervisor.status(agent.id, principal, input.id)?.status
-                if (status == null || status in setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")) return@any false
-                if (status in setOf("UNKNOWN", "FAILED") && supervisor.audit(agent.id, principal, input.id) != null) return@any false
-                true
-            }
+        return service.store.listWhere(
+            "input", projectId = agent.projectId, equals = mapOf("agent_id" to agent.id), states = setOf("delivered"),
+        ).any { input ->
+            val known = input.data.str("run_status")
+            if (known in terminalRunStatuses) return@any false
+            val status = supervisor.status(agent.id, principal, input.id)?.status
+            if (status == null || status in terminalRunStatuses) return@any false
+            if (status in setOf("UNKNOWN", "FAILED") && supervisor.audit(agent.id, principal, input.id) != null) return@any false
+            true
+        }
     }
 
     suspend fun changeConfig(principal: Principal, projectId: String, agentId: String, configId: String): JsonObject {
@@ -364,7 +383,7 @@ class PlatformRuntime(
                 registration.tool.name == "tool_search" || registration.tool.name in activated
         }
         val model = resolveModel(agent.orgId!!, compiled)
-        val stream = streamOverride ?: resolveStream(agent.orgId!!, model)
+        val stream = meter(agent.id, streamOverride ?: resolveStream(agent.orgId!!, model))
         return HostCapabilities(
             model, stream, registrations, authorizer(agent, compiled), env, compiled.instruction,
             options = providerOptions(agent.orgId!!, compiled),
@@ -813,6 +832,11 @@ class PlatformRuntime(
     }
 
     suspend fun spawn(parent: Record, compiled: CompiledAgentConfig, key: String, task: String): String {
+        enforceBudget(parent.orgId!!, parent.projectId!!)
+        val depth = parent.data.int("spawn_depth") ?: if (parent.data.str("parent_agent_id") != null) 1 else 0
+        if (depth >= 1) throw PlatformException(403, "Sub-agents cannot spawn further agents")
+        val cap = compiled.subagentConcurrency.coerceAtMost(maxSubagentConcurrency).coerceAtLeast(1)
+        if (activeChildren(parent) >= cap) throw PlatformException(429, "Sub-agent concurrency limit reached")
         val spec = compiled.subagents[key]?.jsonObject ?: throw PlatformException(400, "Unknown subagent $key")
         val principal = Principal("user", parent.data.str("principal")!!, parent.orgId, parent.data.str("principal"), "admin")
         val configId = if (spec.str("type") == "profile") {
@@ -820,23 +844,49 @@ class PlatformRuntime(
             profile.data.str("config_id")
         } else parent.data.str("config_id")
         val child = launch(principal, parent.projectId!!, configId, spec.str("profile"), task)
-        service.store.put("agent", child.str("id")!!, JsonObject(child + ("parent_agent_id" to JsonPrimitive(parent.id))), parent.orgId, parent.projectId)
+        val timeout = compiled.subagentTimeoutMillis.takeIf { it > 0 } ?: subagentTimeoutMillis
+        val spawnedAt = System.currentTimeMillis()
+        service.store.put(
+            "agent", child.str("id")!!,
+            JsonObject(child + mapOf(
+                "parent_agent_id" to JsonPrimitive(parent.id),
+                "spawn_depth" to JsonPrimitive(1),
+                "spawned_at" to JsonPrimitive(spawnedAt),
+                "timeout_at" to JsonPrimitive(spawnedAt + timeout),
+            )),
+            parent.orgId, parent.projectId,
+        )
         event(parent.projectId!!, parent.id, "subagent_spawned", jsonOf("agent_id" to child.str("id"), "key" to key))
         return child.str("id")!!
     }
 
-    fun readAgent(viewer: Record, agentId: String): String {
+    suspend fun readAgent(viewer: Record, agentId: String): String {
         val target = service.store.get("agent", agentId) ?: throw PlatformException(404, "Agent not found")
         if (target.projectId != viewer.projectId) throw PlatformException(404, "Agent not found")
-        return allEvents(agentId).joinToString("\n") { it.second.toString() }
+        requireAgentLink(viewer, target, "read")
+        return agentSummary(target).toString()
     }
 
     suspend fun messageAgent(sender: Record, agentId: String, message: String): String {
         val target = service.store.get("agent", agentId) ?: throw PlatformException(404, "Agent not found")
         if (target.projectId != sender.projectId) throw PlatformException(404, "Agent not found")
+        requireAgentLink(sender, target, "message")
+        enforceBudget(target.orgId!!, target.projectId!!)
         val principal = Principal("user", target.data.str("principal")!!, target.orgId, target.data.str("principal"), "admin")
         submit(principal, target.projectId!!, agentId, newId("req"), message, "queued")
         return "delivered"
+    }
+
+    fun grantAgentAccess(viewerId: String, targetId: String, permission: String = "read_message") {
+        val viewer = service.store.get("agent", viewerId) ?: throw PlatformException(404, "Agent not found")
+        val target = service.store.get("agent", targetId) ?: throw PlatformException(404, "Agent not found")
+        if (viewer.projectId != target.projectId) throw PlatformException(404, "Agent not found")
+        val id = newId("agr")
+        service.store.put(
+            "agent_grant", id,
+            jsonOf("id" to id, "viewer_agent_id" to viewerId, "target_agent_id" to targetId, "permission" to permission),
+            viewer.orgId, viewer.projectId,
+        )
     }
 
     suspend fun stopAgent(parent: Record, agentId: String) {
@@ -904,7 +954,7 @@ class PlatformRuntime(
         val url = config.str("url") ?: return emptyList()
         val headers = mcpHeaders(agent, config)
         val listed = runCatching {
-            http.postJson(url, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", headers, service.allowPrivateNetwork).second
+            egress.postJson(agent, url, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", headers).second
         }.getOrNull()
         val remote = listed?.let { body ->
             runCatching {
@@ -936,18 +986,15 @@ class PlatformRuntime(
         if (!service.granted(agent.projectId!!, "secret", secretId)) {
             throw PlatformException(403, "Secret is not granted to this project")
         }
-        val raw = service.secretValue(agent.orgId!!, secretId)
-        val token = if (auth.str("type") == "oauth") {
-            runCatching { platformJson.parseToJsonElement(raw).jsonObject.str("access_token") }.getOrNull() ?: raw
-        } else raw
-        return mapOf("Authorization" to "Bearer $token")
+        // Tools only see a placeholder. The egress proxy injects the real secret for allowed hosts.
+        return mapOf("Authorization" to "Bearer ${placeholder(secretId)}")
     }
 
     private suspend fun callMcp(agent: Record, url: String, config: JsonObject, method: String, params: JsonObject): String {
         val body = buildJsonObject {
             put("jsonrpc", "2.0"); put("id", 1); put("method", method); put("params", params)
         }
-        return http.postJson(url, body.toString(), mcpHeaders(agent, config), service.allowPrivateNetwork).second
+        return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config)).second
     }
 
     fun postIntegration(integration: Record, text: String): String {
@@ -956,11 +1003,13 @@ class PlatformRuntime(
     }
 
     fun event(projectId: String, agentId: String, kind: String, payload: JsonObject) {
+        val agent = service.store.get("agent", agentId)
+        val safePayload = if (agent != null) egress.redactJson(agent, payload) else payload
         val event = buildJsonObject {
             put("event_kind", kind)
             put("agent_id", agentId)
             put("project_id", projectId)
-            put("data", payload)
+            put("data", safePayload)
         }
         service.store.appendEvent(projectId, agentId, event)
         traces.computeIfAbsent(agentId) { mutableListOf() }.add(event)
@@ -975,7 +1024,7 @@ class PlatformRuntime(
         val body = jsonOf("resourceSpans" to listOf(jsonOf("agent_id" to agentId, "spans" to trace(agentId)))).toString()
         exporters.forEach { exporter ->
             val endpoint = exporter.data.str("endpoint") ?: return@forEach
-            runCatching { http.postJson(endpoint, body, allowPrivate = service.allowPrivateNetwork) }
+            runCatching { http.postJson(endpoint, egress.redact(agent, body), allowPrivate = service.allowPrivateNetwork) }
         }
     }
 
@@ -1127,9 +1176,27 @@ class PlatformRuntime(
     }
 
     fun overflow(agent: Record, name: String, text: String, limit: Int = 50_000): String {
-        if (text.length <= limit) return text
-        val id = putArtifact(agent, name, text.toByteArray(), "text/plain")
-        return text.take(8_192) + "\n[truncated artifact /artifacts/$id size=${text.length}]"
+        val safe = egress.redact(agent, text)
+        if (safe.length <= limit) return safe
+        val id = putArtifact(agent, name, safe.toByteArray(), "text/plain")
+        return safe.take(8_192) + "\n[truncated artifact /artifacts/$id size=${safe.length}]"
+    }
+
+    suspend fun fetchForAgent(agent: Record, url: String, headers: Map<String, String> = emptyMap(), method: String = "GET", body: String? = null): Pair<Int, String> {
+        val compiled = compiledOf(agent)
+        return egress.request(agent, method, url, headers, body, compiled).let { it.status to it.body }
+    }
+
+    suspend fun enforceSubagentTimeouts(now: Long = System.currentTimeMillis()) {
+        service.store.list("agent").filter { agent ->
+            agent.data.str("parent_agent_id") != null &&
+                agent.data.str("state") != "stopped" &&
+                (agent.data.long("timeout_at") ?: Long.MAX_VALUE) <= now
+        }.forEach { child ->
+            val parent = child.data.str("parent_agent_id")?.let { service.store.get("agent", it) } ?: child
+            runCatching { stopAgentTree(child, parent) }
+            event(child.projectId!!, child.id, "subagent_timeout", jsonOf("agent_id" to child.id, "timeout_at" to child.data.long("timeout_at")))
+        }
     }
 
     private fun enforceGrants(principal: Principal, projectId: String, compiled: CompiledAgentConfig) {
@@ -1151,15 +1218,37 @@ class PlatformRuntime(
         }
     }
 
-    private fun recordUsage(orgId: String, projectId: String, agentId: String, amount: Double) {
+    private fun recordUsage(
+        orgId: String,
+        projectId: String,
+        agentId: String,
+        amount: Double,
+        source: String = "estimate",
+        requestId: String? = null,
+        billBudget: Boolean = true,
+    ) {
+        if (amount == 0.0) return
         val id = "usage-$agentId"
         val current = service.store.get("usage", id)?.data?.str("amount")?.toDoubleOrNull() ?: 0.0
-        service.store.put("usage", id, jsonOf("id" to id, "agent_id" to agentId, "project_id" to projectId, "amount" to (current + amount).toString()), orgId, projectId)
-        service.store.list("budget", orgId).filter { budget ->
-            budget.data.str("scope") == "org" || budget.data.str("scope_id") == projectId
-        }.forEach { budget ->
-            val usage = (budget.data.str("usage")?.toDoubleOrNull() ?: 0.0) + amount
-            service.store.put("budget", budget.id, JsonObject(budget.data + ("usage" to JsonPrimitive(usage.toString()))), orgId)
+        service.store.put(
+            "usage", id,
+            jsonOf(
+                "id" to id, "agent_id" to agentId, "project_id" to projectId,
+                "amount" to (current + amount).toString(), "source" to source, "request_id" to requestId,
+            ),
+            orgId, projectId,
+        )
+        if (billBudget) {
+            service.store.list("budget", orgId).filter { budget ->
+                budget.data.str("scope") == "org" || budget.data.str("scope_id") == projectId
+            }.forEach { budget ->
+                val usage = (budget.data.str("usage")?.toDoubleOrNull() ?: 0.0) + amount
+                service.store.put("budget", budget.id, JsonObject(budget.data + ("usage" to JsonPrimitive(usage.toString()))), orgId)
+            }
+        }
+        val parentId = service.store.get("agent", agentId)?.data?.str("parent_agent_id")
+        if (parentId != null) {
+            recordUsage(orgId, projectId, parentId, amount, source, requestId, billBudget = false)
         }
     }
 
@@ -1389,18 +1478,113 @@ class PlatformRuntime(
         )
     }
 
-    private fun allEvents(agentId: String): List<Pair<Long, JsonObject>> {
-        val all = mutableListOf<Pair<Long, JsonObject>>()
-        var after = 0L
-        while (true) {
-            val page = service.store.events(agentId, after)
-            if (page.isEmpty()) break
-            all += page
-            after = page.last().first
-            if (page.size < 100) break
-        }
-        return all
+    private fun compiledOf(agent: Record): CompiledAgentConfig? {
+        val configId = agent.data.str("config_id") ?: return null
+        val config = service.store.get("config", configId) ?: return null
+        return compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
     }
+
+    private fun requireAgentLink(viewer: Record, target: Record, action: String) {
+        if (viewer.id == target.id) return
+        if (target.data.str("parent_agent_id") == viewer.id) return
+        if (viewer.data.str("parent_agent_id") == target.id) return
+        val granted = service.store.listWhere(
+            "agent_grant", projectId = viewer.projectId,
+            equals = mapOf("viewer_agent_id" to viewer.id, "target_agent_id" to target.id),
+        ).any { grant ->
+            val permission = grant.data.str("permission") ?: "read_message"
+            permission == "read_message" || permission == action || (action == "read" && permission == "read") ||
+                (action == "message" && permission == "message")
+        }
+        if (!granted) throw PlatformException(403, "Only the parent-child chain or an explicit grant may $action another agent")
+    }
+
+    private suspend fun agentSummary(target: Record): JsonObject {
+        val inputs = service.store.listWhere("input", projectId = target.projectId, equals = mapOf("agent_id" to target.id))
+        val latest = inputs.maxByOrNull { it.updatedAt }
+        val principal = target.data.str("principal")
+        val status = if (latest != null && principal != null) supervisor.status(target.id, principal, latest.id) else null
+        val started = target.data.long("spawned_at") ?: target.updatedAt
+        val artifacts = service.store.listWhere("artifact", projectId = target.projectId, equals = mapOf("agent_id" to target.id))
+            .map { jsonOf("artifact_id" to it.id, "name" to it.data.str("name")) }
+        val usage = service.store.get("usage", "usage-${target.id}")?.data?.str("amount")?.toDoubleOrNull() ?: 0.0
+        val error = latest?.data?.str("run_status")?.takeIf { it in setOf("FAILED", "UNKNOWN", "CANCELLED", "TIMED_OUT") }
+        return jsonOf(
+            "agent_id" to target.id,
+            "status" to (status?.status ?: target.data.str("state") ?: latest?.data?.str("state")),
+            "output" to status?.answer,
+            "error" to error,
+            "artifacts" to artifacts,
+            "duration_ms" to (System.currentTimeMillis() - started),
+            "cost" to usage,
+        )
+    }
+
+    private suspend fun activeChildren(parent: Record): Int {
+        val children = service.store.listWhere("agent", projectId = parent.projectId, equals = mapOf("parent_agent_id" to parent.id))
+            .filter { it.data.str("state") != "stopped" }
+        var active = 0
+        for (child in children) {
+            if (busy(child)) active++
+            else {
+                val unfinished = service.store.listWhere(
+                    "input", projectId = child.projectId, equals = mapOf("agent_id" to child.id),
+                    states = setOf("queued", "scheduled", "delivered"),
+                ).any { input ->
+                    val run = input.data.str("run_status")
+                    input.data.str("state") != "delivered" || run == null || run !in terminalRunStatuses
+                }
+                if (unfinished) active++
+            }
+        }
+        return active
+    }
+
+    private fun meter(agentId: String, stream: ModelStream): ModelStream = ModelStream { request, emit ->
+        val reply = stream.stream(request, emit)
+        val usage = reply.fields["usage"] as? JsonObject
+        if (usage != null) meteredUsage.computeIfAbsent(agentId) { mutableListOf() }.add(usageWithEstimate(request, reply, usage))
+        else meteredUsage.computeIfAbsent(agentId) { mutableListOf() }.add(usageWithEstimate(request, reply, null))
+        reply
+    }
+
+    private fun usageWithEstimate(request: ModelRequest, reply: cc.unitmesh.autodev.ai.Message, usage: JsonObject?): JsonObject {
+        val reportedTokens = usage?.str("totalTokens")?.toLongOrNull() ?: 0L
+        val reportedCost = usage?.obj("cost")?.str("total")?.toDoubleOrNull() ?: 0.0
+        if (reportedTokens > 0 || reportedCost > 0) return usage ?: jsonOf("totalTokens" to reportedTokens)
+        val tokens = request.messages.sumOf { estimateMessageTokens(it) } + estimateTextTokens(reply.text)
+        return jsonOf("input" to tokens, "output" to estimateTextTokens(reply.text), "totalTokens" to tokens, "estimated" to true)
+    }
+
+    private fun estimateTurnCost(agent: Record, prompt: String, answer: String?): CostEstimate {
+        val compiled = compiledOf(agent)
+        val model = compiled?.let { resolveModel(agent.orgId!!, it) }
+        val measured = meteredUsage[agent.id]?.lastOrNull()
+        val tokens = measured?.str("totalTokens")?.toIntOrNull()
+            ?: (estimateTextTokens(prompt) + estimateTextTokens(answer.orEmpty()))
+        val usage = measured ?: jsonOf("input" to tokens, "output" to 0, "totalTokens" to tokens)
+        val catalog = model?.let { calculateCost(it, usage).str("total")?.toDoubleOrNull() } ?: 0.0
+        if (catalog > 0.0) return CostEstimate(catalog, if (measured?.bool("estimated") == true) "estimate" else "catalog")
+        val fallback = tokens / 1_000_000.0 * FALLBACK_USD_PER_MILLION
+        return CostEstimate(fallback.coerceAtLeast(MIN_AUDITABLE_USD), "estimate")
+    }
+
+    private fun settleUsage(agent: Record, requestId: String, answer: String?) {
+        val input = service.store.get("input", requestId) ?: return
+        if (input.data.bool("usage_settled") == true) return
+        val estimated = input.data.str("estimated_cost")?.toDoubleOrNull() ?: 0.0
+        val actual = estimateTurnCost(agent, input.data.str("text").orEmpty(), answer)
+        val delta = actual.amount - estimated
+        if (delta != 0.0) recordUsage(agent.orgId!!, agent.projectId!!, agent.id, delta, actual.source, requestId)
+        mergeInput(requestId, mapOf(
+            "usage_settled" to JsonPrimitive(true),
+            "actual_cost" to JsonPrimitive(actual.amount.toString()),
+            "cost_source" to JsonPrimitive(actual.source),
+        ))
+        meteredUsage.remove(agent.id)
+    }
+
+    private data class CostEstimate(val amount: Double, val source: String)
 
     override fun close() {
         sessions.close()
@@ -1410,5 +1594,8 @@ class PlatformRuntime(
     private companion object {
         val runtimeLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.PlatformRuntime")
         const val MAX_AGENT_COMMAND_OUTPUT = 16_384
+        const val FALLBACK_USD_PER_MILLION = 1.0
+        const val MIN_AUDITABLE_USD = 0.000001
+        val terminalRunStatuses = setOf("COMPLETED", "FAILED", "CANCELLED", "DENIED", "TIMED_OUT")
     }
 }

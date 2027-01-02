@@ -22,6 +22,9 @@ data class CompiledAgentConfig(
     val subagents: JsonObject,
     val customTools: Map<String, JsonObject>,
     val source: JsonObject,
+    val allowedHosts: List<String> = emptyList(),
+    val subagentConcurrency: Int = 4,
+    val subagentTimeoutMillis: Long = 300_000,
 )
 
 private val permissionModes = setOf("always_allow", "always_ask", "always_deny")
@@ -71,6 +74,11 @@ fun compileAgentConfig(source: JsonObject): CompiledAgentConfig {
         subagents = source.obj("subagents") ?: JsonObject(emptyMap()),
         customTools = custom,
         source = source,
+        allowedHosts = allowedHosts(source.obj("egress") ?: source),
+        subagentConcurrency = (source.int("subagent_concurrency") ?: source.obj("subagents")?.int("concurrency") ?: 4).coerceAtLeast(1),
+        subagentTimeoutMillis = source.long("subagent_timeout_ms")
+            ?: source.obj("subagents")?.long("timeout_ms")
+            ?: 300_000L,
     )
 }
 

@@ -13,17 +13,31 @@ import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
+data class HttpExchange(
+    val status: Int,
+    val headers: Map<String, String>,
+    val body: String,
+) {
+    fun header(name: String): String? = headers[name.lowercase()]
+}
+
 class HttpFetch(private val allowPrivate: Boolean = false) : AutoCloseable {
-    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> = withContext(Dispatchers.IO) {
-        rejectCleartextCredentials(url, headers, allowPrivate)
-        pinnedExchange("GET", url, headers, null, allowPrivate)
-    }
+    suspend fun get(url: String, headers: Map<String, String> = emptyMap()): Pair<Int, String> =
+        exchange("GET", url, headers).let { it.status to it.body }
 
     suspend fun postJson(url: String, body: String, headers: Map<String, String> = emptyMap(), allowPrivate: Boolean = this.allowPrivate): Pair<Int, String> =
-        withContext(Dispatchers.IO) {
-            rejectCleartextCredentials(url, headers, allowPrivate)
-            pinnedExchange("POST", url, headers + ("Content-Type" to "application/json"), body, allowPrivate)
-        }
+        exchange("POST", url, headers + ("Content-Type" to "application/json"), body, allowPrivate).let { it.status to it.body }
+
+    suspend fun exchange(
+        method: String,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        allowPrivate: Boolean = this.allowPrivate,
+    ): HttpExchange = withContext(Dispatchers.IO) {
+        rejectCleartextCredentials(url, headers, allowPrivate)
+        pinnedExchange(method, url, headers, body, allowPrivate)
+    }
 
     override fun close() = Unit
 }
@@ -43,7 +57,7 @@ private suspend fun pinnedExchange(
     headers: Map<String, String>,
     body: String?,
     allowPrivate: Boolean,
-): Pair<Int, String> {
+): HttpExchange {
     val addresses = UrlPolicy.resolvePublicHttp(url, allowPrivate)
     val uri = URI(url)
     val port = if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80
@@ -113,15 +127,24 @@ private fun readBounded(input: java.io.InputStream, limit: Int): ByteArray {
     return out.toByteArray()
 }
 
-private fun readHttpResponse(bytes: ByteArray): Pair<Int, String> {
+private fun readHttpResponse(bytes: ByteArray): HttpExchange {
     val split = indexOfHeaderBody(bytes)
     val header = if (split >= 0) bytes.copyOfRange(0, split).decodeToString() else bytes.decodeToString()
     val rawBody = if (split >= 0) bytes.copyOfRange(split + 4, bytes.size) else ByteArray(0)
-    val status = header.lineSequence().first().split(' ').getOrNull(1)?.toIntOrNull() ?: 0
+    val lines = header.lineSequence().toList()
+    val status = lines.firstOrNull()?.split(' ')?.getOrNull(1)?.toIntOrNull() ?: 0
+    val headers = linkedMapOf<String, String>()
+    lines.drop(1).forEach { line ->
+        val colon = line.indexOf(':')
+        if (colon <= 0) return@forEach
+        val name = line.substring(0, colon).trim().lowercase()
+        val value = line.substring(colon + 1).trim()
+        headers[name] = if (name in headers) headers.getValue(name) + ", " + value else value
+    }
     val bodyBytes = if (header.contains("Transfer-Encoding: chunked", ignoreCase = true)) {
         decodeChunked(rawBody)
     } else rawBody
-    return status to bodyBytes.decodeToString()
+    return HttpExchange(status, headers, bodyBytes.decodeToString())
 }
 
 /** Decode HTTP chunked framing on the raw bytes so multi-byte characters stay intact. */

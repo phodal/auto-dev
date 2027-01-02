@@ -30,6 +30,7 @@ class Maintenance(
         enqueueWebhooks()
         runtime.expireOpenInteractions(now)
         runtime.deliverReadyInputs(now)
+        runtime.enforceSubagentTimeouts(now)
         runtime.publishCompletedAnswers()
         service.store.list("machine").forEach { machine ->
             if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id, now)) {

@@ -469,7 +469,7 @@ class PlatformManagedAgentFaultTest {
                 assertEquals("follow_up", store.get("input", "req-follow")!!.data.str("mode"))
                 assertEquals("enqueue", store.get("input", "req-enqueue")!!.data.str("mode"))
                 val steer = runtime.submit(boot.principal, boot.project, agent, "req-steer", "now", "steer")
-                assertEquals("steer", store.get("input", "req-steer")!!.data.str("mode"))
+                assertEquals("next_turn", store.get("input", "req-steer")!!.data.str("mode"))
                 assertEquals("delivered", store.get("input", "req-steer")!!.data.str("state"))
                 running.cancel()
                 running.join()
