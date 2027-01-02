@@ -44,7 +44,7 @@ internal fun rankSymbols(
         Triple(
             stemmed(memoraTokens(symbol.name)),
             stemmed(memoraTokens(symbol.path)),
-            stemmed(memoraTokens(bodyOf(index, symbol, file))),
+            stemmed(memoraTokens(rankingBody(index, symbol, file))),
         )
     }.forEachIndexed { rank, symbol -> scores.getValue(symbol).lexical = rank + 1 }
 
@@ -107,6 +107,41 @@ private fun bodyOf(index: CodeIndex, symbol: SymbolSpan, file: IndexedFile?): St
     return excerpt(file.lines, symbol.start, symbol.end)
 }
 
+private fun rankingBody(index: CodeIndex, symbol: SymbolSpan, file: IndexedFile?): String {
+    if (file == null) return symbol.signature
+    val docs = attachedComments(file.lines, symbol.start).takeLast(320)
+    val body = excerpt(file.lines, symbol.start, symbol.end)
+    return if (docs.isEmpty()) body else "$docs $body"
+}
+
+private fun attachedComments(lines: List<String>, start: Int): String {
+    val comments = ArrayDeque<String>()
+    var index = start - 2
+    var block = false
+    var retained = 0
+    while (index >= 0) {
+        val raw = lines[index]
+        val trimmed = raw.trim()
+        if (!block) {
+            if (trimmed.isEmpty()) break
+            val comment = trimmed.startsWith("//") ||
+                trimmed.startsWith("*") ||
+                trimmed.contains("/*") ||
+                trimmed.contains("*/") ||
+                trimmed.startsWith("#") && !trimmed.startsWith("#[")
+            if (!comment) break
+        }
+        comments.addFirst(raw)
+        retained += raw.length + 1
+        if (trimmed.contains("*/") && !trimmed.contains("/*")) block = true
+        if (block && trimmed.contains("/*")) block = false
+        index--
+        // Ranking keeps only the last 320 characters of the attached comment.
+        if (retained >= 320) break
+    }
+    return comments.joinToString("\n")
+}
+
 private fun callBody(index: CodeIndex, docs: List<SymbolSpan>, symbol: SymbolSpan): String {
     val file = index.byPath[symbol.path] ?: return symbol.signature
     val nested = docs.filter { other ->
@@ -122,13 +157,39 @@ private fun callBody(index: CodeIndex, docs: List<SymbolSpan>, symbol: SymbolSpa
 
 private fun passageTexts(index: CodeIndex, symbol: SymbolSpan): List<String> {
     val file = index.byPath[symbol.path] ?: return listOf(symbol.signature)
-    val text = excerpt(file.lines, symbol.start, symbol.end)
-    if (text.length <= 1100) return listOf(text)
+    val lines = file.lines.subList((symbol.start - 1).coerceAtLeast(0), symbol.end.coerceAtMost(file.lines.size))
+    val comments = attachedComments(file.lines, symbol.start).takeLast(320)
+    val signature = file.lines.getOrNull(symbol.start - 1).orEmpty().trim().take(160)
+    return packLines(lines).mapIndexed { indexOfChunk, body ->
+        val prefix = if (indexOfChunk == 0) comments else signature
+        if (prefix.isEmpty()) body else "$prefix $body"
+    }
+}
+
+private fun packLines(lines: List<String>): List<String> {
+    val pieces = mutableListOf<String>()
+    for (line in lines) {
+        var offset = 0
+        while (line.length - offset > 1100) {
+            pieces += line.substring(offset, offset + 1100)
+            offset += 1100
+        }
+        pieces += line.substring(offset)
+    }
+    if (pieces.isEmpty()) return listOf("")
     val chunks = mutableListOf<String>()
     var start = 0
-    while (start < text.length) {
-        val end = minOf(text.length, start + 1100)
-        chunks += text.substring(start, end)
+    while (start < pieces.size) {
+        var end = start
+        var used = 0
+        while (end < pieces.size) {
+            val length = pieces[end].length
+            if (used + length > 1100) break
+            used += length + 1
+            end++
+        }
+        if (end == start) end = start + 1
+        chunks += pieces.subList(start, end).joinToString("\n")
         start = end
     }
     return chunks
@@ -144,49 +205,19 @@ private fun rankChannel(
 ): List<SymbolSpan> {
     if (queryTerms.isEmpty()) return emptyList()
     val prepared = docs.map { columns(it) }
-    val weights = doubleArrayOf(8.0, 3.0, 1.0)
-    val scores = DoubleArray(docs.size)
-    for (term in queryTerms.toSet()) {
-        val df = prepared.count { cols -> cols.toList().any { term in it } }
-        if (df == 0) continue
-        val idf = ln(1.0 + (docs.size - df + 0.5) / (df + 0.5))
-        val avg = DoubleArray(3) { col -> prepared.map { columnLength(it, col) }.average().coerceAtLeast(1.0) }
-        prepared.forEachIndexed { i, cols ->
-            var weighted = 0.0
-            var length = 0.0
-            var norm = 0.0
-            for (col in 0..2) {
-                val tokens = column(cols, col)
-                val tf = tokens.count { it == term }
-                if (tf == 0) continue
-                weighted += weights[col] * tf
-                length += weights[col] * tokens.size.coerceAtLeast(1)
-                norm += weights[col] * avg[col]
-            }
-            if (weighted == 0.0) return@forEachIndexed
-            val avgLen = (norm / weights.sum()).coerceAtLeast(1.0)
-            scores[i] += idf * (weighted * (K1 + 1)) / (weighted + K1 * (1 - B + B * (length / weights.sum()) / avgLen))
-        }
-    }
+    val scores = fts5Scores(prepared, queryTerms)
     return docs.indices.filter { scores[it] > 0.0 }
         .sortedWith(compareByDescending<Int> { scores[it] }.thenBy { docs[it].path }.thenBy { docs[it].start })
         .take(limit)
         .map { docs[it] }
 }
 
-private fun column(cols: Triple<List<String>, List<String>, List<String>>, index: Int): List<String> = when (index) {
-    0 -> cols.first
-    1 -> cols.second
-    else -> cols.third
-}
-
-private fun columnLength(cols: Triple<List<String>, List<String>, List<String>>, index: Int): Int =
-    column(cols, index).size.coerceAtLeast(1)
-
 private fun rankPassages(passages: List<Pair<SymbolSpan, String>>, queryTerms: List<String>): List<SymbolSpan> {
     if (queryTerms.isEmpty() || passages.isEmpty()) return emptyList()
-    val docs = passages.map { stemmed(memoraTokens(it.second)) }
-    val scores = bm25Plain(docs, queryTerms)
+    val rows = passages.map { (symbol, text) ->
+        Triple(stemmed(memoraTokens(symbol.name)), stemmed(memoraTokens(symbol.path)), stemmed(memoraTokens(text)))
+    }
+    val scores = fts5Scores(rows, queryTerms)
     val order = passages.indices.filter { scores[it] > 0.0 }
         .sortedWith(compareByDescending<Int> { scores[it] }.thenBy { passages[it].first.path }.thenBy { passages[it].first.start })
         .take(600)
@@ -195,21 +226,35 @@ private fun rankPassages(passages: List<Pair<SymbolSpan, String>>, queryTerms: L
     return seen.toList()
 }
 
-private fun bm25Plain(docs: List<List<String>>, queryTerms: List<String>): DoubleArray {
-    val scores = DoubleArray(docs.size)
-    val avg = docs.map { it.size.coerceAtLeast(1) }.average().coerceAtLeast(1.0)
-    for (term in queryTerms.toSet()) {
-        val df = docs.count { term in it }
-        if (df == 0) continue
-        val idf = ln(1.0 + (docs.size - df + 0.5) / (df + 0.5))
-        docs.forEachIndexed { i, tokens ->
-            val tf = tokens.count { it == term }
-            if (tf == 0) return@forEachIndexed
-            val len = tokens.size.coerceAtLeast(1).toDouble()
-            scores[i] += idf * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * len / avg))
+private fun fts5Scores(
+    rows: List<Triple<List<String>, List<String>, List<String>>>,
+    queryTerms: List<String>,
+): DoubleArray {
+    val scores = DoubleArray(rows.size)
+    if (rows.isEmpty()) return scores
+    val weights = doubleArrayOf(8.0, 3.0, 1.0)
+    val lengths = rows.map { it.first.size + it.second.size + it.third.size }
+    val avg = lengths.average().let { if (it <= 0.0) 1.0 else it }
+    for (term in queryTerms.distinct()) {
+        val hits = rows.count { term in it.first || term in it.second || term in it.third }
+        if (hits == 0) continue
+        var idf = ln((rows.size - hits + 0.5) / (hits + 0.5))
+        if (idf <= 0.0) idf = 1e-6
+        rows.forEachIndexed { i, cols ->
+            val freq = weights[0] * cols.first.count { it == term } +
+                weights[1] * cols.second.count { it == term } +
+                weights[2] * cols.third.count { it == term }
+            if (freq == 0.0) return@forEachIndexed
+            val length = lengths[i].toDouble()
+            scores[i] += idf * (freq * (K1 + 1.0)) / (freq + K1 * (1.0 - B + B * length / avg))
         }
     }
     return scores
+}
+
+private fun bm25Plain(docs: List<List<String>>, queryTerms: List<String>): DoubleArray {
+    val rows = docs.map { Triple(emptyList<String>(), emptyList<String>(), it) }
+    return fts5Scores(rows, queryTerms)
 }
 
 private fun anchorPhrases(task: String): Pair<List<List<String>>, Boolean>? {
@@ -251,11 +296,16 @@ private fun rankAnchorPassages(passages: List<Pair<SymbolSpan, String>>, phrases
     val matched = passages.mapNotNull { (symbol, text) ->
         val tokens = stemmed(memoraTokens(text))
         val hit = if (requireAll) phrases.flatten().all { it in tokens } else phrases.any { phrase -> containsPhrase(tokens, phrase) }
-        if (!hit) null else symbol to tokens
+        if (!hit) null else Triple(symbol, text, tokens)
     }
     if (matched.isEmpty()) return emptyList()
     val terms = phrases.flatten().distinct()
-    val scores = bm25Plain(matched.map { it.second }, terms)
+    val scores = fts5Scores(
+        matched.map { (symbol, text, _) ->
+            Triple(stemmed(memoraTokens(symbol.name)), stemmed(memoraTokens(symbol.path)), stemmed(memoraTokens(text)))
+        },
+        terms,
+    )
     val order = matched.indices.filter { scores[it] > 0.0 }.sortedByDescending { scores[it] }
     val seen = linkedSetOf<SymbolSpan>()
     for (i in order) seen += matched[i].first
@@ -287,7 +337,7 @@ private fun fieldVotes(
     if (functions.isEmpty() || queryTerms.isEmpty()) return
     val columns = listOf<(SymbolSpan) -> String>(
         { it.signature },
-        { bodyOf(index, it, index.byPath[it.path]) },
+        { rankingBody(index, it, index.byPath[it.path]) },
         { callNames(callBody(index, docs, it)).joinToString(" ") },
         { "" },
     )

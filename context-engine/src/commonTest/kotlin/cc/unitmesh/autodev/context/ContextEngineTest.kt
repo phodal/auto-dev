@@ -33,6 +33,8 @@ class ContextEngineTest {
         val query = memoraQuery("浏览器里查看 installed executables")
         assertTrue("浏" in query, query.toString())
         assertTrue("浏览" in query, query.toString())
+        assertTrue("览" !in query, query.toString())
+        assertEquals(listOf("整", "整理", "理项", "项目"), memoraTokens("整理项目"))
         assertTrue("execut" in query, query.toString())
         assertTrue("的" !in query, query.toString())
         assertEquals("assembl", porter("assembled"))
@@ -95,6 +97,29 @@ class ContextEngineTest {
             },
         )
         assertTrue(engine.search("retry_payment", 8).hits.isEmpty())
+    }
+
+    @Test
+    fun searchReadsUndecoratedBlockCommentText() {
+        val engine = ContextEngine(
+            workspace = object : ContextWorkspace {
+                override fun files() = listOf(
+                    SourceFile(
+                        "repair.kt",
+                        """
+                        /**
+                        quorum_recovery
+                        */
+                        fun repair() {}
+                        fun unrelated() {}
+                        """.trimIndent(),
+                    ),
+                )
+                override fun head() = "abc123"
+            },
+        )
+        val hits = engine.search("quorum_recovery", 4).hits
+        assertEquals("repair", hits.first().symbol, hits.toString())
     }
 
     @Test
