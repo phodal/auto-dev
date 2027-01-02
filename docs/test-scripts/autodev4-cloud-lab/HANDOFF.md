@@ -1,5 +1,7 @@
 # 从另一台机器接续同一个会话
 
+日常使用和手机接入请看[个人会话服务](../../REMOTE-SESSIONS.md)。以下实验保留用于验证原始 SSE 游标与多终端协议。
+
 这里的交接指多个终端以同一身份接入服务端的 `handoff` 会话。任一终端都可以提交、订阅、审批和查询。关闭终端不会取消请求，另一个终端也能继续提问。同一会话按入队顺序执行，服务端始终负责持有执行租约。
 
 [实验入口](handoff.py) 只启用 [cloudGateway](../../../gateway/src/main/kotlin/cc/unitmesh/autodev/gateway/CloudGateway.kt) 和 [SessionSupervisor](../../../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/jvm/supervisor/SessionSupervisor.kt)，不需要 PostgreSQL 或独立 Worker。它没有文件、Shell 和插件能力。普通 CLI 仍走本地会话。这里没有设备配对、独占控制权移交或工作区迁移。

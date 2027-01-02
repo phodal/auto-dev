@@ -10,14 +10,18 @@ import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.embeddedServer
-import io.ktor.server.request.receive
+import io.ktor.server.request.contentType
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import java.nio.charset.CharacterCodingException
 import java.security.SecureRandom
 import java.util.Base64
 
@@ -59,10 +63,10 @@ internal class Pairing(private val local: String, private val clock: () -> Long 
 
 @Serializable private data class PairInput(val code: String)
 @Serializable private data class CreateInput(val id: String)
-@Serializable private data class SessionRow(val id: String, val revision: Long)
+@Serializable private data class SessionRow(val id: String, val revision: Long, val waiting: Boolean)
 @Serializable private data class ChatLine(val role: String, val text: String)
 @Serializable private data class Conversation(
-    val id: String, val revision: Long, val messages: List<ChatLine>, val current: RequestSummary?,
+    val id: String, val revision: Long, val messages: List<ChatLine>, val current: RequestSummary?, val queued: Int,
 )
 
 internal class PersonalSessions(
@@ -78,8 +82,12 @@ internal class PersonalSessions(
 
     suspend fun initialize() {
         // Validate every binding before the scheduler can claim any persisted work.
+        for (id in store.sessionIds()) {
+            if (supervisor.owns(id, principal)) create(id) else require(store.cursor(id)?.seq == 0L) {
+                "Unexpected session in the personal store"
+            }
+        }
         create(template.sessionId)
-        for (id in store.sessionIds(principal)) create(id)
     }
 
     suspend fun create(id: String) = provisionLock.withLock {
@@ -93,7 +101,10 @@ internal class PersonalSessions(
         put("approval", template.approvalTimeoutMillis != null)
         put("sessions", buildJsonArray {
             for (id in store.sessionIds(principal)) {
-                if (supervisor.owns(id, principal)) add(Json.encodeToJsonElement(SessionRow(id, checkNotNull(store.cursor(id)).seq)))
+                if (!supervisor.owns(id, principal)) continue
+                val pending = store.unfinishedHead(id)
+                val waiting = pending != null && supervisor.describe(id, principal, pending)?.status == "WAITING"
+                add(Json.encodeToJsonElement(SessionRow(id, checkNotNull(store.cursor(id)).seq, waiting)))
             }
         })
     }
@@ -104,13 +115,14 @@ internal class PersonalSessions(
         val etag = "\"$id-$revision\""
         call.response.header(HttpHeaders.ETag, etag)
         if (call.request.headers[HttpHeaders.IfNoneMatch] == etag) return call.respond(HttpStatusCode.NotModified)
-        val current = store.currentRequest(id)?.let { supervisor.describe(id, principal, it.requestId) }
+        val (requestId, queued) = store.inboxOverview(id)
+        val current = requestId?.let { supervisor.describe(id, principal, it) }
         val entries = StoreConversationView(store, id).snapshot().view.getValue("entries").jsonArray
         val messages = entries.mapNotNull { entry ->
             val message = (entry.jsonObject["message"] as? JsonObject)?.let(::Message) ?: return@mapNotNull null
             if (message.role in setOf("user", "assistant") && message.text.isNotBlank()) ChatLine(message.role, message.text) else null
         }
-        call.respond(Conversation(id, revision, messages, current))
+        call.respond(Conversation(id, revision, messages, current, queued))
     }
 }
 
@@ -128,6 +140,28 @@ internal fun Application.personalGateway(service: PersonalSessions) {
     }, service)
 }
 
+/** Bound input before decoding, including requests with no Content-Length. */
+internal suspend inline fun <reified T : Any> ApplicationCall.personalInput(limit: Long = 4096): T? {
+    if (!request.contentType().match(ContentType.Application.Json)) {
+        respond(HttpStatusCode.UnsupportedMediaType)
+        return null
+    }
+    val bytes = receiveChannel().readBuffer(limit + 1).readByteArray()
+    if (bytes.size > limit) {
+        respond(HttpStatusCode.PayloadTooLarge)
+        return null
+    }
+    return try {
+        Json.decodeFromString<T>(bytes.decodeToString(throwOnInvalidSequence = true))
+    } catch (_: CharacterCodingException) {
+        respond(HttpStatusCode.BadRequest)
+        null
+    } catch (_: IllegalArgumentException) {
+        respond(HttpStatusCode.BadRequest)
+        null
+    }
+}
+
 internal fun Route.personalRoutes(service: PersonalSessions) {
     val pairing = service.pairing
     val assets = mapOf("index.html" to ContentType.Text.Html, "app.css" to ContentType.Text.CSS,
@@ -142,7 +176,8 @@ internal fun Route.personalRoutes(service: PersonalSessions) {
         call.respond(mapOf("code" to pairing.issue()))
     }
     post("/v1/pair") {
-        val token = pairing.redeem(call.receive<PairInput>().code) ?: return@post call.respond(HttpStatusCode.Unauthorized)
+        val input = call.personalInput<PairInput>() ?: return@post
+        val token = pairing.redeem(input.code) ?: return@post call.respond(HttpStatusCode.Unauthorized)
         call.respond(mapOf("token" to token))
     }
     post("/v1/logout") {
@@ -155,7 +190,7 @@ internal fun Route.personalRoutes(service: PersonalSessions) {
     }
     post("/v1/sessions") {
         if (!pairing.valid(call.request.headers[HttpHeaders.Authorization])) return@post call.respond(HttpStatusCode.Unauthorized)
-        val id = call.receive<CreateInput>().id
+        val id = call.personalInput<CreateInput>()?.id ?: return@post
         try {
             service.create(id)
         } catch (_: IllegalArgumentException) {
@@ -168,7 +203,7 @@ internal fun Route.personalRoutes(service: PersonalSessions) {
 /** Bind only to loopback. Remote access uses an SSH tunnel or a trusted TLS terminator. */
 suspend fun servePersonalSessions(
     store: SqliteDurableStore, spec: SessionSpec, factory: HostFactory, port: Int, ownerToken: String,
-    ready: suspend (Int) -> Unit, onFailure: (String?, Exception) -> Unit,
+    stop: Deferred<Unit>, ready: suspend (Int) -> Unit, onFailure: (String?, Exception) -> Unit,
 ): Unit = coroutineScope {
     val service = PersonalSessions(store, spec, factory, Pairing(ownerToken))
     service.initialize()
@@ -177,7 +212,7 @@ suspend fun servePersonalSessions(
     val runner = launch(Dispatchers.Default) { service.supervisor.run(onFailure = onFailure) }
     try {
         ready(server.engine.resolvedConnectors().single().port)
-        awaitCancellation()
+        stop.await()
     } finally {
         withContext(NonCancellable + Dispatchers.IO) {
             try { server.stop(100, 2_000) } finally { runner.cancelAndJoin() }

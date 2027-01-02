@@ -60,7 +60,9 @@ internal fun Application.installCloudRoutes(
             }
             post("/submissions") {
                 val id = checkNotNull(call.parameters["id"])
-                val body = call.receive<CloudInput>()
+                val body = if (personal == null) call.receive<CloudInput>()
+                    else call.personalInput<CloudInput>(256 * 1024) ?: return@post
+                if (personal != null && body.text.length > 32_000) return@post call.respond(HttpStatusCode.PayloadTooLarge)
                 val result = try {
                     supervisor.submit(id, call.attributes[principalKey], body.requestId, body.text)
                 } catch (_: InboxConflict) {
@@ -77,7 +79,8 @@ internal fun Application.installCloudRoutes(
                 call.respond(view)
             }
             post("/submissions/{request}/decision") {
-                val decision = call.receive<Decision>()
+                val decision = if (personal == null) call.receive<Decision>()
+                    else call.personalInput<Decision>() ?: return@post
                 val result = try {
                     supervisor.decide(checkNotNull(call.parameters["id"]), call.attributes[principalKey],
                         checkNotNull(call.parameters["request"]), decision)

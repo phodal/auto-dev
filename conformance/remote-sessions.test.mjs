@@ -85,6 +85,7 @@ async function fixture(t) {
     },'Did not reach '+status);
     return {origin,wait,snapshot,async stop() {
       server.process.kill(); await server.closed;
+      assert.doesNotMatch(server.err, /Exception in thread/);
       assert(!server.err.includes(key) && !server.err.includes(token));
       assert(!(await readdir(home)).includes('owner.json'));
     }};
@@ -114,10 +115,12 @@ test('distributed server, paired CLI, approval after restart and idempotent hand
   assert.deepEqual(JSON.parse(await run(other,['attach','main','--once','--json'])),pending);
   assert.equal(calls.length,0);
   await run(home,['server','--port','0','--approval'],{extra:model,status:1});
+  const oldDevice = JSON.parse(await readFile(join(other,'device.json'),'utf8'));
   await first.stop();
   await run(home,['server','--port','0','--approval'],{extra:{...model,AUTODEV3_MODEL:'changed'},status:2});
   const second = await serve('--approval');
   assert.equal((await second.wait('WAITING')).current.untilMillis,pending.current.untilMillis);
+  assert.equal((await fetch(second.origin+'/v1/sessions',{headers:{Authorization:'Bearer '+oldDevice.token}})).status,401);
   await pair(second.origin);
   const watcher = start(['attach','main'],other);
   await until(() => watcher.err.includes('记住这条消息'),'Interactive watcher did not show approval input');
@@ -140,7 +143,12 @@ test('distributed server, paired CLI, approval after restart and idempotent hand
   assert(calls[0].authorized);
   assert.deepEqual(calls[0].body.tools ?? [],[]);
   assert(!JSON.stringify(calls).includes(model.AUTODEV3_API_KEY));
+  const idle = start(['attach','main'],other);
+  await until(() => idle.err.includes('/quit'),'Interactive client was not ready');
   await run(other,['logout']);
+  await until(() => idle.process.exitCode !== null,'Revoked device blocked on terminal input');
+  assert.deepEqual(await idle.closed,[1,null]);
+  assert.match(idle.err,/授权已失效/);
   assert(!(await readdir(other)).includes('device.json'));
   await run(other,['sessions'],{status:2});
   await second.stop();

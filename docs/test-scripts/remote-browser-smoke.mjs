@@ -11,7 +11,7 @@ const cli = fileURLToPath(new URL('../../cli/build/install/autodev3/bin/autodev3
 const run = (...args) => execFileSync(cli, [...args, '--state-dir', home], {encoding: 'utf8', timeout: 20000}).trim();
 const browsers = [], errors = [];
 mkdirSync(output, { recursive: true });
-const capture = (page, name) => page.screenshot({path: join(output, name + '.png'), animations: 'disabled'});
+const capture = (page, name) => page.screenshot({path: join(output, name + '.png'), caret: 'initial'});
 async function layout(page) {
   const result = await page.evaluate(() => {
     const controls = ['title','connection','compose','send','approve','deny'];
@@ -64,6 +64,7 @@ try {
   const answer = await waitForReply(phone, 1);
   assert.match(answer,/WX-7429/);
   console.log('phone approved submitted request, provider returned the code');
+  await desktop.getByText('正在重连').waitFor();
   await desktop.context().setOffline(false);
   assert.equal(await waitForReply(desktop, 1), answer);
   await phone.reload();
@@ -96,10 +97,44 @@ try {
   await phone.locator('#confirm').click();
   await phone.locator('#empty').waitFor();
   assert.equal(await phone.locator('#prompt').inputValue(), '');
-  await send(phone, '<strong>保留原文</strong>');
+  // Simulate a lost acknowledgement after the server has already accepted the request.
+  const sent = [];
+  await phone.route('**/sessions/review/submissions', async route => {
+    sent.push(route.request().postDataJSON().requestId);
+    if (sent.length > 1) return route.continue();
+    const response = await route.fetch();
+    assert.equal(response.status(), 202);
+    await route.abort();
+  });
+  const literal = '<strong>保留原文</strong>';
+  await phone.locator('#prompt').fill(literal);
+  await phone.locator('#send').click();
+  await phone.getByText('提交未确认，直接重试会保留请求编号。').waitFor();
+  assert.equal(await phone.locator('#prompt').inputValue(), literal);
+  await phone.locator('#send').click();
+  await phone.locator('#approval').waitFor();
+  await phone.waitForFunction(() => document.getElementById('prompt').value === '');
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  assert.equal(await phone.locator('#original').textContent(), literal);
   assert.equal(await phone.locator('#original strong').count(), 0);
+  await desktop.locator('nav button[title="review"][data-waiting="true"]').waitFor({timeout:20000});
+  assert.equal(await desktop.locator('#title').innerText(), 'main');
+  assert.equal(await desktop.locator('#approval').isVisible(),false);
+  const portrait = phone.viewportSize();
   await phone.setViewportSize({width:320,height:568});
   await layout(phone);
+  await capture(phone, 'phone-narrow');
+  await phone.setViewportSize(portrait);
+  await phone.waitForFunction(() => Math.abs(document.getElementById('app').clientHeight - visualViewport.height) <= 1);
+  await layout(phone);
+  await phone.setViewportSize({width:320,height:568});
+  await layout(phone);
+  run('attach','review','--send','队列里第二条','--request-id','behind');
+  await phone.getByText('另有 1 条消息排队中').waitFor();
+  assert.equal(await phone.locator('#original').textContent(), literal);
+  await phone.locator('#deny').click();
+  await phone.getByText('队列里第二条',{exact:true}).waitFor();
   await phone.locator('#deny').click();
   await phone.getByText('上一次请求已拒绝').waitFor();
   await phone.locator('#showMenu').click();
@@ -113,7 +148,7 @@ try {
   await desktop.locator('#logout').click();
   await desktop.locator('#login').waitFor();
   assert.deepEqual(errors, []);
-  console.log('320px, original text, denial, drafts, logout passed');
+  console.log('320px, lost response retry, waiting badge, FIFO decisions, drafts, logout passed');
 } finally {
   await Promise.allSettled(browsers.map(b => b.close()));
   if (errors.length) console.error(errors);

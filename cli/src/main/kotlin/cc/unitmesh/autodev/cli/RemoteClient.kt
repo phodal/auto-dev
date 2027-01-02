@@ -3,6 +3,9 @@ package cc.unitmesh.autodev.cli
 import cc.unitmesh.autodev.ai.string
 import kotlinx.coroutines.*
 import kotlinx.coroutines.future.await
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.trySendBlocking
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.*
 import java.io.IOException
 import java.io.InputStream
@@ -54,6 +57,7 @@ internal class RemoteClient(private val origin: String, private val token: Strin
         var history = emptyList<JsonElement>()
         var current: JsonObject? = null
         var revision: String? = null
+        var queued = 0
         fun show(view: JsonObject) {
             require(view.string("id") == id)
             val lines = view.getValue("messages").jsonArray
@@ -72,6 +76,9 @@ internal class RemoteClient(private val origin: String, private val token: Strin
                     err.println("${label("remoteWaiting")}  $request\n${terminal(next.string("text").orEmpty())}")
                 } else err.println("$request  ${terminal(status.orEmpty())}")
             }
+            val count = view.getValue("queued").jsonPrimitive.int
+            if (count != queued) err.println("${label("remoteQueued")}  $count")
+            queued = count
             current = next
             revision = view.getValue("revision").jsonPrimitive.content
         }
@@ -116,10 +123,20 @@ internal class RemoteClient(private val origin: String, private val token: Strin
                     }
                 }
             }
+            // A terminal read may ignore thread interruption. An expired device must still exit promptly.
+            val lines = Channel<String>(1)
+            val reader = thread(isDaemon = true, name = "autodev-remote-input") {
+                try {
+                    val source = input.bufferedReader(Charsets.UTF_8)
+                    while (true) {
+                        val line = source.readLine() ?: break
+                        if (lines.trySendBlocking(line).isFailure || line == "/quit") break
+                    }
+                    lines.close()
+                } catch (failure: Exception) { lines.close(failure) }
+            }
             try {
-                val reader = input.bufferedReader(Charsets.UTF_8)
-                while (isActive) {
-                    val line = withContext(Dispatchers.IO) { reader.readLine() } ?: break
+                for (line in lines) {
                     if (line == "/quit") break
                     if (line.isBlank()) continue
                     try {
@@ -132,7 +149,11 @@ internal class RemoteClient(private val origin: String, private val token: Strin
                         err.println(terminal(failure.message.orEmpty()))
                     }
                 }
-            } finally { subscriber.cancelAndJoin() }
+            } finally {
+                lines.cancel()
+                reader.interrupt()
+                subscriber.cancelAndJoin()
+            }
         }
     }
 }

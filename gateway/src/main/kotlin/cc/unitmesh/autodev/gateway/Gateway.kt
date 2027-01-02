@@ -10,6 +10,7 @@ import cc.unitmesh.autodev.host.isManagedSession
 import io.ktor.sse.ServerSentEvent
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.call
 import io.ktor.server.application.install
 import io.ktor.server.application.createRouteScopedPlugin
@@ -25,7 +26,6 @@ import io.ktor.server.sse.SSE
 import io.ktor.server.sse.sse
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.flow.takeWhile
-import io.ktor.server.application.ApplicationCall
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
@@ -190,10 +190,10 @@ internal fun Route.watchSession(
         }
         view.watch(snapshot?.seq ?: after, snapshot?.revision ?: revision)
             .takeWhile { authorized(call) }.collect { delta ->
-            send(ServerSentEvent(
-                data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
-                id = "${delta.seq}:${delta.revision}",
-            ))
-        }
+                send(ServerSentEvent(
+                    data = """{"seq":${delta.seq},"revision":${delta.revision},"ops":${delta.ops}}""",
+                    id = "${delta.seq}:${delta.revision}",
+                ))
+            }
     }
 }

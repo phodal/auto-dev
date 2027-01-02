@@ -13,7 +13,7 @@
 body, h1, h2, p { margin: 0 }
 button, input, textarea { font: inherit; color: inherit }
 button { display: inline-flex; justify-content: center; align-items: center; gap: 9px; background: transparent; cursor: pointer; min-height: 42px; font-weight: 500; padding: 8px 15px; border: 0; border-radius: 10px; transition: background .15s; touch-action: manipulation }
-button:hover { background: var(--hover-bg) }
+@media (hover:hover) { button:hover { background: var(--hover-bg) } }
 button:disabled { opacity: .46; cursor: default }
 button:focus-visible, input:focus-visible, #original:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px }
 .symbols { position: absolute }
@@ -50,6 +50,9 @@ aside h2 { margin: 16px 12px 0 }
 nav { min-height: 0; overflow-y: auto; flex: 1 }
 nav button, footer button { justify-content: flex-start; width: 100%; color: var(--secondary); padding: 10px 12px; margin-bottom: 3px }
 nav [aria-current=true] { background: var(--active); color: var(--brand); font-weight: 600 }
+nav [data-waiting=true]::after { content: '待审批'; margin-left: auto; background: var(--caution-bg); color: var(--warning); border: 1px solid var(--caution-line); font-size: 12px; padding: 1px 6px; border-radius: 6px; white-space: nowrap }
+#showMenu { position: relative }
+#showMenu[data-waiting=true]::after { content: ''; position: absolute; top: 7px; right: 6px; background: var(--warning); border-radius: 50%; width: 8px; height: 8px; border: 2px solid var(--paper) }
 nav span, #title, .model strong, small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
 footer { border-top: 1px solid var(--line); padding-top: 7px }
 .model { display: grid; padding: 10px 12px; gap: 2px }
@@ -82,6 +85,7 @@ small { font-size: 12px; color: var(--secondary); margin-right: auto; min-width:
 #compose:focus-within { border-color: var(--brand) }
 textarea { border: 0; outline: none; background: transparent; padding: 9px 0; flex: 1; resize: none; min-width: 0; font-size: 16px; line-height: 24px; max-height: min(20dvh, 180px) }
 #send { border-radius: 13px }
+#send:disabled { background: var(--hover-bg); color: var(--secondary); opacity: 1 }
 #send svg { width: 24px; height: 24px; stroke-width: 2 }
 .hint { margin: 10px 5px 0; font-size: 12px; color: var(--muted); gap: 6px }
 .hint svg { width: 15px; height: 15px }
@@ -92,7 +96,7 @@ dialog .row { justify-content: flex-end; margin-top: 22px }
 @media (max-width: 740px) {
   .mobile { display: inline-flex !important }
   .desktop { display: none }
-  #app { grid-template-columns: minmax(0, 1fr) }
+  #app { grid-template-columns: minmax(0, 1fr); height: min(100dvh, var(--viewport, 100dvh)) }
   aside { display: none; position: fixed; inset: 0 auto 0 0; width: min(84vw, 315px); z-index: 3 }
   aside.open { display: flex }
   #hideMenu { margin-left: auto }

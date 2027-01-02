@@ -62,6 +62,12 @@ To explore another project, pass its absolute path to `--workspace` and choose a
 
 Reopening a session restores the conversation. You must grant write or shell access again for each run. In ACP mode, the editor must also approve each edit, write, or shell command.
 
+## Continue a session on your phone or desktop
+
+With the model configured, run `"$AUTODEV3_BIN" server --approval`. Open [the local web client](http://127.0.0.1:18080/) and generate a one-time code with `"$AUTODEV3_BIN" server pair` in a second terminal. Run `"$AUTODEV3_BIN" attach main` to continue the same conversation from the terminal. The server starts in chat-only mode. Pass `--workspace /path/to/project` to enable read-only tools.
+
+The server listens on loopback. Use an SSH tunnel, Android USB forwarding, or a trusted private HTTPS proxy for another device. All paired devices share the same permissions. See the [setup guide](docs/REMOTE-SESSIONS.md) for pairing and recovery.
+
 ## Integrate AutoDev
 
 - **Editors** can launch `"$AUTODEV3_BIN" acp --workspace "$PWD"` over standard input and output. The client's working directory must match the workspace. See the [ACP setup guide](docs/IDE-INDEPENDENCE.md).

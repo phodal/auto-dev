@@ -8,7 +8,7 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.testing.testApplication
-import io.ktor.utils.io.readUTF8Line
+import io.ktor.utils.io.readLine
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import java.nio.file.Files
@@ -73,6 +73,7 @@ class PersonalServerTest {
                 assertEquals(HttpStatusCode.Unauthorized, client.get(sessions).status)
                 assertEquals(HttpStatusCode.Unauthorized, client.get(path).status)
                 assertEquals(HttpStatusCode.Unauthorized, client.post(sessions).status)
+                assertEquals(HttpStatusCode.PayloadTooLarge, post("/v1/pair", "x".repeat(4097), "unused").status)
                 val code = Json.parseToJsonElement(post("/v1/pair/code", "{}", key).bodyAsText()).jsonObject.string("code")!!
                 val input = """{"code":"$code"}"""
                 val device = Json.parseToJsonElement(post("/v1/pair", input, "unused").bodyAsText()).jsonObject.string("token")!!
@@ -98,6 +99,10 @@ class PersonalServerTest {
                 supervisor.submit("main", "alice", "r2", "second")
                 assertEquals(1, supervisor.drainOnce())
                 val waiting = Json.parseToJsonElement(fetch(tag).bodyAsText()).jsonObject
+                val summary = client.get(sessions) { bearerAuth(device) }.bodyAsText()
+                assertContains(summary, "\"waiting\":true")
+                assertFalse(summary.contains("first") || summary.contains("second"))
+                assertEquals(1, waiting.getValue("queued").jsonPrimitive.int)
                 assertEquals(text, waiting.getValue("current").jsonObject.string("text"))
                 assertEquals("WAITING", waiting.getValue("current").jsonObject.string("status"))
                 assertFalse(waiting.toString().contains("second"))
@@ -130,14 +135,14 @@ class PersonalServerTest {
                     withTimeout(5000) {
                         var received = false
                         while (true) {
-                            val line = checkNotNull(channel.readUTF8Line())
+                            val line = checkNotNull(channel.readLine())
                             if (line.isEmpty()) break
                             if (line.startsWith("data:")) received = true
                         }
                         assertTrue(received)
                         pairing.logout("Bearer $device")
                         service.supervisor.submit("main", "alice", "r1", "after logout")
-                        assertNull(channel.readUTF8Line())
+                        assertNull(channel.readLine())
                     }
                 }
             }

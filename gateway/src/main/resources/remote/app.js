@@ -5,7 +5,7 @@ const drafts = new Map();
 let token = sessionStorage.getItem(storageKey);
 let selected = sessionStorage.getItem('autodev.session') || 'main';
 let view, etag, refreshTimer, refreshController;
-let lastList = 0, generation = 0, sending = false, deciding = false;
+let lastList = 0, generation = 0, deciding = false;
 const labels = {
   QUEUED: '请求已排队', READY: '准备执行', RUNNING: '正在处理…', VERIFYING: '正在核对执行结果…',
   TIMED_OUT: '上一次请求已超过审批期限', DENIED: '上一次请求已拒绝', CANCELLED: '上一次请求已取消',
@@ -58,11 +58,15 @@ function reset(message = '') {
   clearTimeout(refreshTimer);
   refreshController?.abort();
   token = view = etag = null;
+  selected = 'main';
+  el('model').removeAttribute('title');
+  el('requestId').removeAttribute('title');
   sessionStorage.removeItem(storageKey);
   sessionStorage.removeItem('autodev.session');
   drafts.clear();
   menu(false);
   el('newSession').close();
+  delete el('sessions').dataset.ids;
   el('app').hidden = true;
   el('login').hidden = false;
   for (const id of ['model', 'title', 'messages', 'original', 'sessions', 'requestId', 'problem', 'status']) el(id).replaceChildren();
@@ -76,6 +80,7 @@ function draft() {
 }
 function resize() {
   const field = el('prompt');
+  const sending = draft().sending;
   field.style.height = 'auto';
   field.style.height = `${field.scrollHeight}px`;
   el('send').disabled = !view || sending || !field.value.trim() || ['UNKNOWN', 'FAILED'].includes(view.current?.status);
@@ -88,7 +93,7 @@ function select(id) {
   sessionStorage.setItem('autodev.session', id);
   menu(false);
   view = etag = null;
-  sending = deciding = false;
+  deciding = false;
   lastList = 0;
   el('title').textContent = id;
   el('messages').replaceChildren();
@@ -119,7 +124,20 @@ function list(data) {
       return button;
     }));
   }
-  for (const item of nav.children) item.setAttribute('aria-current', String(item.title === selected));
+  for (const [index, item] of Array.from(nav.children).entries()) {
+    item.setAttribute('aria-current', String(item.title === selected));
+    item.dataset.waiting = String(data.sessions[index].waiting);
+  }
+  markWaiting();
+}
+function markWaiting() {
+  let count = 0;
+  for (const item of el('sessions').children) {
+    if (item.title === selected && view) item.dataset.waiting = String(view.current?.status === 'WAITING');
+    if (item.title !== selected && item.dataset.waiting === 'true') count++;
+  }
+  el('showMenu').dataset.waiting = String(count > 0);
+  el('showMenu').setAttribute('aria-label', count ? `会话列表，另有 ${count} 个会话待审批` : '会话列表');
 }
 function render(data) {
   const timeline = el('timeline');
@@ -149,13 +167,16 @@ function render(data) {
   el('empty').hidden = !!(lines.length || current);
   el('approval').hidden = !waiting;
   if (waiting) {
+    if (el('requestId').title !== current.requestId) el('original').scrollTop = 0;
     el('original').textContent = current.text;
     el('requestId').textContent = el('requestId').title = current.requestId;
     const time = new Date(current.untilMillis).toLocaleTimeString('zh-CN', {hour12: false});
     el('deadline').textContent = `${time} 截止`;
   }
-  el('status').textContent = labels[current?.status] || '';
+  const queued = data.queued ? `另有 ${data.queued} 条消息排队中` : '';
+  el('status').textContent = [labels[current?.status], queued].filter(Boolean).join(' · ');
   view = data;
+  markWaiting();
   resize();
   if (follow) timeline.scrollTop = timeline.scrollHeight;
 }
@@ -175,7 +196,8 @@ async function refresh() {
     if (signal.aborted) return;
     const result = await api(`/sessions/${encodeURIComponent(selected)}`, {tag: etag, signal});
     if (signal.aborted) return;
-    if (result && result.data.id === selected) {
+    if (result && result.data.id !== selected) throw Error('Session mismatch');
+    if (result) {
       render(result.data);
       etag = result.tag;
     }
@@ -244,7 +266,10 @@ el('newForm').onsubmit = async event => {
 };
 el('prompt').oninput = () => {
   draft().text = el('prompt').value;
-  if (draft().retry?.text !== draft().text) draft().retry = null;
+  if (draft().retry && draft().retry.text !== draft().text) {
+    draft().retry = null;
+    el('problem').textContent = '内容已修改，将作为新请求发送。';
+  }
   resize();
 };
 el('prompt').onkeydown = event => {
@@ -256,22 +281,23 @@ el('prompt').onkeydown = event => {
 el('compose').onsubmit = async event => {
   event.preventDefault();
   if (el('send').disabled) return;
-  const version = generation, item = draft();
-  const body = item.retry ||= {requestId: crypto.randomUUID(), text: item.text};
-  sending = true;
+  const item = draft();
+  const body = item.retry ||= {requestId: crypto.randomUUID(), text: el('prompt').value};
+  item.sending = true;
   resize();
   el('problem').textContent = '';
   try {
     await api(`/sessions/${encodeURIComponent(selected)}/submissions`, {body});
     if (item.retry === body) { item.text = ''; item.retry = null; }
-    if (generation !== version) return;
+    if (item !== drafts.get(selected)) return;
     el('prompt').value = '';
     el('status').textContent = '请求已提交';
     refresh();
   } catch (error) {
-    if (generation === version) el('problem').textContent = error instanceof HttpError ? error.message : '提交未确认，直接重试会保留请求编号。';
+    if (item === drafts.get(selected)) el('problem').textContent = error instanceof HttpError ? error.message : '提交未确认，直接重试会保留请求编号。';
   } finally {
-    if (generation === version) { sending = false; resize(); if (!small.matches) el('prompt').focus(); }
+    item.sending = false;
+    if (item === drafts.get(selected)) { resize(); if (!small.matches) el('prompt').focus(); }
   }
 };
 async function decide(approved) {
@@ -294,4 +320,12 @@ el('deny').onclick = () => decide(false);
 document.addEventListener('visibilitychange', refresh);
 window.addEventListener('online', refresh);
 window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
+// Keep the composer above the mobile keyboard without disabling pinch zoom.
+function fitKeyboard() {
+  const viewport = window.visualViewport;
+  if (!viewport || viewport.scale !== 1) return;
+  el('app').style.setProperty('--viewport', `${viewport.height}px`);
+}
+window.visualViewport?.addEventListener('resize', fitKeyboard);
+fitKeyboard();
 if (token) enter();

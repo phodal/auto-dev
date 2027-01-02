@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#ffffff">
   <title>AutoDev · 远程会话</title>
   <link rel="icon" href="/icon.svg">
@@ -21,7 +21,7 @@
     <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
   </svg>
   <main id="login">
-    <form id="pair" class="card">
+    <form id="pair" class="card" method="post">
       <div class="brand"><img src="/icon.svg" width="34" height="34" alt="">AutoDev</div>
       <div class="illustration" aria-hidden="true">
         <svg viewBox="0 0 272 106" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -38,7 +38,7 @@
       <p>在服务端另开一个终端，运行下方命令。每台设备需要一个新配对码。</p>
       <code>autodev3 server pair</code>
       <label for="code">一次性配对码<span>2 分钟内有效</span></label>
-      <input id="code" name="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="18" placeholder="XXXX-XXXX-XXXX" required>
+      <input id="code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="18" placeholder="XXXX-XXXX-XXXX" required>
       <button class="primary" id="join">连接到服务</button>
       <p class="error" id="pairError" role="alert"></p>
     </form>

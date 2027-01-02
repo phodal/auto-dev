@@ -110,10 +110,15 @@ internal class RemoteState(home: Path) {
         require(Files.isRegularFile(path, NOFOLLOW_LINKS) && (!posix || Files.getPosixFilePermissions(path).all { it in fileMode })) {
             label("remoteMissing")
         }
-        val saved = Json.parseToJsonElement(Files.readString(path)).jsonObject
-        val origin = checkedOrigin(saved.getValue("origin").jsonPrimitive.content)
+        // Avoid echoing bytes from a truncated or malformed credential file in parser diagnostics.
+        val saved = try {
+            Json.parseToJsonElement(Files.readString(path)).jsonObject
+        } catch (_: Exception) { throw IllegalArgumentException(label("remoteMissing")) }
+        val origin = checkedOrigin((saved["origin"] as? JsonPrimitive)?.contentOrNull.orEmpty())
         require(path != local || origin.startsWith("http://127.0.0.1:")) { label("remoteOrigin") }
-        return RemoteClient(origin, saved.getValue("token").jsonPrimitive.content)
+        val token = (saved["token"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        require(token.matches(Regex("[a-zA-Z0-9_-]{43}"))) { label("remoteMissing") }
+        return RemoteClient(origin, token)
     }
 }
 
@@ -127,7 +132,10 @@ internal suspend fun runRemote(
     val cli = RemoteArguments(args)
     val state = RemoteState(cli.home)
     when (cli.command) {
-        "server" -> startServer(cli, state, env, out, err)
+        "server" -> {
+            require(!Files.exists(state.device, NOFOLLOW_LINKS)) { label("remoteDevice") }
+            startServer(cli, state, env, out, err)
+        }
         "server pair" -> out.println(state.connect(state.local).post("/pair/code").string("code"))
         "pair" -> {
             require(!Files.exists(state.local, NOFOLLOW_LINKS)) { label("remoteOwner") }
@@ -180,8 +188,8 @@ private suspend fun startServer(cli: RemoteArguments, state: RemoteState, env: M
     }
     val owner = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32).also(SecureRandom()::nextBytes))
     val finished = CountDownLatch(1)
-    val job = currentCoroutineContext().job
-    val hook = Thread({ job.cancel(); finished.await(10, TimeUnit.SECONDS) }, "autodev-session-shutdown")
+    val stop = CompletableDeferred<Unit>()
+    val hook = Thread({ stop.complete(Unit); finished.await(10, TimeUnit.SECONDS) }, "autodev-session-shutdown")
     Runtime.getRuntime().addShutdownHook(hook)
     try {
         FileChannel.open(state.root.resolve("server.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
@@ -190,12 +198,14 @@ private suspend fun startServer(cli: RemoteArguments, state: RemoteState, env: M
                 require(!Files.isSymbolicLink(path)) { label("remotePrivate") }
                 SqliteDurableStore.open(path).use { store ->
                     try {
-                        servePersonalSessions(store, spec, factory, cli.port, owner, ready = { port ->
+                        servePersonalSessions(store, spec, factory, cli.port, owner, stop, ready = { port ->
                             val origin = "http://127.0.0.1:$port"
                             state.save(state.local, origin, owner)
                             out.println(origin)
                             err.println(label("remoteReady"))
                         }, onFailure = { _, failure -> err.println(label("remoteDispatch") + " " + failure.javaClass.simpleName) })
+                    } catch (_: IllegalArgumentException) {
+                        throw IllegalArgumentException(label("remoteMismatch"))
                     } finally { Files.deleteIfExists(state.local) }
                 }
             }

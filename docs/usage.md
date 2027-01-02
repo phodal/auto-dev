@@ -4,6 +4,7 @@
 
 这是在 AutoDev 仓库中独立构建的 Kotlin Multiplatform 编码智能体。运行循环、会话树、工具和模型协议按 [Pi 1.12.0](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008) 的行为重新实现。JVM CLI 可以直接对本地项目工作，也可以作为 [ACP](https://agentclientprotocol.com/protocol/v1/prompt-turn) 进程运行。旧版客户端与内核已移除，用户机器上的配置与会话保持原样。工程位于仓库根目录，可执行文件保留 `autodev3`，环境变量保留 `AUTODEV3_` 前缀。
 
+- [在手机、桌面和终端之间接续会话](REMOTE-SESSIONS.md)说明 `autodev3 server`、设备配对和 `attach` 的使用方法。
 - [运行时架构](ARCHITECTURE.md)解释模块边界、执行顺序和 AiWorkforce 的授权与回执设计。
 - [动态插件](PLUGINS.md)包含 Java JAR、Node ESM、浏览器模块表和各端内置插件的示例。Java 命令示例可完全离线运行。
 - [编辑器接入](IDE-INDEPENDENCE.md)给出 ACP 配置、能力和限制。
