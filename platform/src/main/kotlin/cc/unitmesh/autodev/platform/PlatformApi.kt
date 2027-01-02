@@ -244,7 +244,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
             val bytes = java.util.Base64.getDecoder().decode(body.str("content_base64") ?: "")
-            call.respond(runtime.deliverRunArtifact(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.str("name") ?: "artifact", bytes, body.bool("fail") == true))
+            call.respond(runtime.deliverRunArtifact(principal, call.parameters["project"]!!, call.parameters["agent"]!!, call.parameters["request"]!!, body.str("name") ?: "artifact", bytes))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/verify") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

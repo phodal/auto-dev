@@ -437,12 +437,11 @@ class PlatformRuntime(
         requestId: String,
         name: String,
         bytes: ByteArray,
-        fail: Boolean = false,
     ): JsonObject {
         val agent = agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
-        if (fail) {
+        if (bytes.isEmpty()) {
             service.store.put("input", requestId, JsonObject(input.data + ("artifact_delivered" to JsonPrimitive(false))), input.orgId, projectId)
             throw PlatformException(502, "Artifact delivery failed")
         }
@@ -465,6 +464,10 @@ class PlatformRuntime(
         agent(principal, projectId, agentId)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
+        if (input.data.bool("run_completed") != true) {
+            service.store.put("input", requestId, JsonObject(input.data + ("verification_passed" to JsonPrimitive(false))), input.orgId, projectId)
+            throw PlatformException(409, "Verification requires a completed run")
+        }
         service.store.put("input", requestId, JsonObject(input.data + ("verification_passed" to JsonPrimitive(passed))), input.orgId, projectId)
         if (!passed) throw PlatformException(409, "Verification failed")
         return jsonOf(
