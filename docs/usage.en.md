@@ -212,7 +212,7 @@ Run these from the repository root using the Gradle Wrapper.
 | Android SDK | Platform 37 for Android targets and the full build |
 
 ```sh
-./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
+./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :context-engine:jvmTest :durable:jvmTest \
   :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
   :cli:test :cli:installDist
 ```

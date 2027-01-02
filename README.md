@@ -80,6 +80,7 @@ flowchart TD
     Agent --> AI[ai]
     Agent --> Schema[schema]
     Host --> Durable[durable]
+    Host --> Context[context-engine]
     SQLite[storage-sqlite] --> Durable
     Postgres[storage-postgres] --> Durable
     Gateway[gateway] --> Host
