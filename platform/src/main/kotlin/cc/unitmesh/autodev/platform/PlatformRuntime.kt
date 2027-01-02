@@ -103,6 +103,8 @@ class PlatformRuntime(
         val agent = agent(principal, projectId, agentId)
         val modeName = normalizeBusyMode(mode)
         requireCapabilities(agent, requiredCapabilities)
+        if (requestId.isBlank() || requestId.length > 128) throw PlatformException(400, "request_id is invalid")
+        if (text.isBlank() && attachments.isEmpty()) throw PlatformException(400, "text is required")
         service.store.get("input", requestId)?.let { existing ->
             if (existing.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
             return jsonOf(
@@ -315,6 +317,7 @@ class PlatformRuntime(
         return HostCapabilities(
             model, stream, registrations, authorizer(agent, compiled), env, compiled.instruction,
             options = providerOptions(agent.orgId!!, compiled),
+            release = { if (streamOverride == null) (stream as? AutoCloseable)?.close() },
         )
     }
 

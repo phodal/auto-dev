@@ -366,6 +366,10 @@ class PlatformManagedAgentFaultTest {
         val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("done"))
         val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
         kotlinx.coroutines.runBlocking {
+            val emptyInput = assertFailsWith<PlatformException> {
+                runtime.submit(boot.principal, boot.project, agent, "req-empty", "", "enqueue")
+            }
+            assertEquals(400, emptyInput.status)
             runtime.submit(boot.principal, boot.project, agent, "req-facts", "hello", "enqueue")
             runtime.drainOnce()
             val after = runtime.runFacts(boot.principal, boot.project, agent, "req-facts")
