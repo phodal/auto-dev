@@ -1,0 +1,107 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.AssistantFrame
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.ModelRequest
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.ai.textBlock
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.contentType
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.net.URI
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/** Bedrock Converse adapter with AWS Signature Version 4. Secrets stay in the request options. */
+class BedrockConverse(
+    private val accessKey: String,
+    private val secretKey: String,
+    private val region: String,
+    private val sessionToken: String? = null,
+) : ModelStream, AutoCloseable {
+    private val client = HttpClient(CIO)
+
+    override suspend fun stream(request: ModelRequest, emit: suspend (AssistantFrame) -> Unit): Message {
+        val url = request.model.fields.string("baseUrl")
+            ?: "https://bedrock-runtime.$region.amazonaws.com/model/${request.model.id}/converse"
+        val body = buildJsonObject {
+            put("messages", buildJsonArray {
+                request.messages.filter { it.role == "user" || it.role == "assistant" }.forEach { message ->
+                    add(buildJsonObject {
+                        put("role", message.role)
+                        put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
+                    })
+                }
+            })
+        }.toString()
+        val headers = sign("POST", url, body)
+        val response = client.post(url) {
+            contentType(ContentType.Application.Json)
+            headers.forEach { (key, value) -> header(key, value) }
+            setBody(body)
+        }
+        val text = response.bodyAsText()
+        if (response.status.value !in 200..299) {
+            return Message.assistant(request.model, listOf(textBlock(text.take(500))), StopReason.ERROR, error = "Bedrock HTTP ${response.status.value}")
+        }
+        val json = Json.parseToJsonElement(text).jsonObject
+        val content = json["output"]?.jsonObject?.get("message")?.jsonObject?.get("content")?.jsonArray
+            ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
+            ?.joinToString("\n").orEmpty()
+        val message = Message.assistant(request.model, listOf(textBlock(content)))
+        emit(AssistantFrame("start", message))
+        return message
+    }
+
+    private fun sign(method: String, url: String, body: String): Map<String, String> {
+        val uri = URI(url)
+        val now = Instant.now().atOffset(ZoneOffset.UTC)
+        val amzDate = now.format(DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"))
+        val date = now.format(DateTimeFormatter.ofPattern("yyyyMMdd"))
+        val payloadHash = sha256Hex(body)
+        val host = uri.host
+        val canonicalHeaders = buildString {
+            append("content-type:application/json\n")
+            append("host:$host\n")
+            append("x-amz-date:$amzDate\n")
+            if (!sessionToken.isNullOrBlank()) append("x-amz-security-token:$sessionToken\n")
+        }
+        val signedHeaders = if (sessionToken.isNullOrBlank()) "content-type;host;x-amz-date" else "content-type;host;x-amz-date;x-amz-security-token"
+        val canonical = "$method\n${uri.path.ifBlank { "/" }}\n\n$canonicalHeaders\n$signedHeaders\n$payloadHash"
+        val scope = "$date/$region/bedrock/aws4_request"
+        val stringToSign = "AWS4-HMAC-SHA256\n$amzDate\n$scope\n${sha256Hex(canonical)}"
+        val signingKey = hmac(hmac(hmac(hmac("AWS4$secretKey".toByteArray(), date), region), "bedrock"), "aws4_request")
+        val signature = hmac(signingKey, stringToSign).joinToString("") { "%02x".format(it) }
+        return buildMap {
+            put("Authorization", "AWS4-HMAC-SHA256 Credential=$accessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature")
+            put("X-Amz-Date", amzDate)
+            put("X-Amz-Content-Sha256", payloadHash)
+            if (!sessionToken.isNullOrBlank()) put("X-Amz-Security-Token", sessionToken)
+        }
+    }
+
+    override fun close() = client.close()
+}
+
+private fun hmac(key: ByteArray, value: String): ByteArray {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(key, "HmacSHA256"))
+    return mac.doFinal(value.toByteArray())
+}

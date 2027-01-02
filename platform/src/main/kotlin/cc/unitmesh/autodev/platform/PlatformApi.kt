@@ -61,8 +61,8 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
                 jsonOf("name" to "openai", "api" to "openai-completions"),
                 jsonOf("name" to "anthropic", "api" to "anthropic-messages"),
                 jsonOf("name" to "openrouter", "api" to "openai-completions"),
-                jsonOf("name" to "gemini", "api" to "openai-completions", "base_url" to "https://generativelanguage.googleapis.com/v1beta/openai"),
-                jsonOf("name" to "bedrock", "api" to "openai-completions"),
+                jsonOf("name" to "gemini", "api" to "google-generative", "base_url" to "https://generativelanguage.googleapis.com/v1beta"),
+                jsonOf("name" to "bedrock", "api" to "bedrock-converse"),
                 jsonOf("name" to "ollama", "api" to "openai-completions", "base_url" to "http://127.0.0.1:11434/v1"),
                 jsonOf("name" to "litellm", "api" to "openai-completions"),
             )))
@@ -187,6 +187,20 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
             service.store.put("input", input.id, JsonObject(input.data + ("state" to JsonPrimitive("canceled"))), input.orgId, input.projectId)
             call.respond(jsonOf("id" to input.id, "state" to "canceled"))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/promote_to_steering") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.project(principal, call.parameters["project"]!!)
+            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
+            service.store.put("input", input.id, JsonObject(input.data + ("mode" to JsonPrimitive("steering"))), input.orgId, input.projectId)
+            call.respond(jsonOf("id" to input.id, "mode" to "steering"))
+        }
+        post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/demote_to_queued") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.project(principal, call.parameters["project"]!!)
+            val input = service.store.get("input", call.parameters["input"]!!) ?: throw PlatformException(404, "Input not found")
+            service.store.put("input", input.id, JsonObject(input.data + ("mode" to JsonPrimitive("queued"))), input.orgId, input.projectId)
+            call.respond(jsonOf("id" to input.id, "mode" to "queued"))
         }
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

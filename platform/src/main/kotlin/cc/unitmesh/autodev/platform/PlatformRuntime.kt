@@ -104,7 +104,7 @@ class PlatformRuntime(
             compiled.tools[registration.tool.name]?.deferred != true || registration.tool.name == "tool_search"
         }
         val model = resolveModel(agent.orgId!!, compiled)
-        val stream = streamOverride ?: ModelStreams.builtIn().boundTo(model)
+        val stream = streamOverride ?: resolveStream(agent.orgId!!, model)
         return HostCapabilities(
             model, stream, registrations, authorizer(agent, compiled), env, compiled.instruction,
         )
@@ -427,6 +427,19 @@ class PlatformRuntime(
             put("api", api)
             if (baseUrl != null) put("baseUrl", baseUrl)
         })
+    }
+
+    private fun resolveStream(orgId: String, model: Model): ModelStream {
+        if (model.api != "bedrock-converse") return ModelStreams.builtIn().boundTo(model)
+        val provider = service.store.list("provider", orgId).first { it.data.str("name") == model.provider }
+        val secretId = provider.data.str("secret_id") ?: error("Bedrock provider requires an AWS credentials secret")
+        val secret = platformJson.parseToJsonElement(service.secretValue(orgId, secretId)).jsonObject
+        return BedrockConverse(
+            secret.str("access_key") ?: secret.str("accessKey") ?: error("Missing AWS access key"),
+            secret.str("secret_key") ?: secret.str("secretKey") ?: error("Missing AWS secret key"),
+            secret.str("region") ?: "us-east-1",
+            secret.str("session_token") ?: secret.str("sessionToken"),
+        )
     }
 
     private fun openInteraction(agent: Record, kind: String, tool: String, args: JsonObject): String {

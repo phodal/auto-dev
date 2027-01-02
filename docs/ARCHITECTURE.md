@@ -111,7 +111,7 @@ flowchart TD
 
 协议编解码在 `commonMain`。`ChatHttpTransport.post` 只负责发出请求并交付状态码与字节流。`ModelStreams` 按 `model.api` 选择适配器，每次请求再读取当前模型，因此回合中换模型会换协议。`ModelStreams.builtIn()` 默认取当前平台的 `platformChatTransport()`。宿主也可以传入自己的 transport 或整份 `ModelStream`。
 
-内置协议是 `openai-completions`、`openai-responses`、`anthropic-messages`、`mistral-conversations`、`pi-messages`、`openai-codex-responses`。模型目录由宿主提供静态列表，运行时不做网络发现。CLI 与 ACP 使用 SSE。嵌入式宿主可再注入 `CodexWebSocketSessions`。请求了 WebSocket 但没有连接池时，返回明确的不可用错误。
+内置协议是 `openai-completions`、`openai-responses`、`anthropic-messages`、`mistral-conversations`、`pi-messages`、`openai-codex-responses`、`google-generative`。模型目录由宿主提供静态列表，运行时不做网络发现。CLI 与 ACP 使用 SSE。嵌入式宿主可再注入 `CodexWebSocketSessions`。请求了 WebSocket 但没有连接池时，返回明确的不可用错误。
 
 原生 `LoopConfig` 必须带 `ModelStream`。JS 兼容层保留 Pi 的 `setDefaultStreamFn`。调用方省略 `streamFn` 时使用已安装的默认流，未安装则失败。`LocalCodingAgent` 在物理模型上绑定 `ModelStreams.builtIn().boundTo(model)`，目标的 provider、api、baseUrl 或 headers 变化时拒绝继续用旧绑定。虚拟模型必须同时给出已批准的物理目标和各自的流。
 
@@ -204,7 +204,7 @@ Pi 仍提供完整的交互终端、RPC、打印模式、MCP、包管理、OAuth
 | 命令重名 | 改写成带序号的调用名 | 宿主重名直接失败。SDK 会话命令保持 Pi 分派 |
 | 会话替换 | 先拆除当前运行时再创建 | 先创建候选，失败时保留原会话 |
 | 前置钩子改参 | 循环层改参后不再次校验 | 循环层同样不再次校验。宿主插件拦截改参后重新校验并授权 |
-| 供应商 | Google、Bedrock、Azure、Vertex、图像等 | 上述六种对话协议。OAuth 运行时未接入共享内核 |
+| 供应商 | Google、Bedrock、Azure、Vertex、图像等 | 共享内核提供原有六种对话协议，以及 `google-generative`。Bedrock Converse 由平台宿主注入 SigV4 流。OAuth 运行时未接入共享内核 |
 | 本机执行 | Node 上的本地文件、shell 与 TUI | JVM CLI / ACP 与 Node SDK。Android、iOS、Wasm 需宿主自行注入端口 |
 | 对照范围 | 各包完整测试树 | 以 `conformance/suites.mjs` 选入的原测为准，混合夹具单独报告 |
 

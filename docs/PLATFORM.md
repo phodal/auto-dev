@@ -61,4 +61,4 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 ## 验收范围
 
-`:platform:test` 覆盖初始化、密钥不回显、配置编译、机器握手、MCP 列表和 SSRF 拒绝。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口目前把 Slack、Discord、GitHub 事件映射为启动或输入，签名校验与供应商 OAuth 需在部署时补上真实凭据。
+`:platform:test` 覆盖初始化、密钥不回显、配置编译、机器握手、MCP 列表和 SSRF 拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，Bedrock 由平台注入 Converse + SigV4 流。

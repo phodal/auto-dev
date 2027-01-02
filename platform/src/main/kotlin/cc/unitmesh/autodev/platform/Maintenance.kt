@@ -18,6 +18,7 @@ class Maintenance(
     }
 
     suspend fun runOnce(now: Long = System.currentTimeMillis()) {
+        enqueueWebhooks()
         service.store.list("machine").forEach { machine ->
             if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id, now)) {
                 service.machines.markOffline(machine.id)

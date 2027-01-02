@@ -14,7 +14,8 @@ enum class ModelProtocol(
     ANTHROPIC("anthropic-messages", "anthropic-compatible", open = { AnthropicMessages(it) }),
     MISTRAL("mistral-conversations", "mistral", true, { MistralConversations(it) }),
     PI("pi-messages", "pi", true, { PiMessages(it) }),
-    CODEX("openai-codex-responses", "openai-codex", true, { CodexResponses(it) });
+    CODEX("openai-codex-responses", "openai-codex", true, { CodexResponses(it) }),
+    GEMINI("google-generative", "google", true, { GeminiMessages(it) });
 
     companion object {
         fun find(api: String) = entries.firstOrNull { it.api == api }
