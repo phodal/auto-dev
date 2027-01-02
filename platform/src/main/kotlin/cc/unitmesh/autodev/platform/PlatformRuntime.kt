@@ -27,9 +27,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.CancellationException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.logging.Logger
 
 class PlatformRuntime(
     private val service: PlatformService,
@@ -105,6 +107,7 @@ class PlatformRuntime(
         requiredCapabilities: JsonObject? = null,
     ): JsonObject {
         val agent = agent(principal, projectId, agentId)
+        rejectStopped(agent)
         val modeName = normalizeBusyMode(mode)
         requireCapabilities(agent, requiredCapabilities)
         enforceBudget(agent.orgId!!, projectId)
@@ -165,6 +168,7 @@ class PlatformRuntime(
         if (input.data.str("state") in setOf("queued", "scheduled")) {
             val data = JsonObject(input.data + ("state" to JsonPrimitive("canceled")))
             service.store.put("input", requestId, data, input.orgId, projectId)
+            cancelActiveSubagentInputs(agent(principal, projectId, agentId))
             return jsonOf("id" to requestId, "state" to "canceled")
         }
         if (input.data.str("state") != "delivered") throw PlatformException(409, "Input cannot be canceled")
@@ -178,6 +182,7 @@ class PlatformRuntime(
             "cancel_requested" to JsonPrimitive(true),
         ))
         service.store.put("input", requestId, data, input.orgId, projectId)
+        cancelActiveSubagentInputs(agent(principal, projectId, agentId))
         return jsonOf("id" to requestId, "state" to data.str("state"), "status" to canceled.status, "cancel_requested" to true)
     }
 
@@ -244,18 +249,26 @@ class PlatformRuntime(
                 ?: pending.firstOrNull { idle && it.data.str("mode") == "follow_up" }
                 ?: pending.firstOrNull()?.takeIf { idle }
             if (next != null) {
-                if (next.data.str("mode") == "cancel") {
-                    val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
-                    cancelBusyHead(principal, agent.projectId!!, agent)
+                try {
+                    if (next.data.str("mode") == "cancel") {
+                        val principal = Principal("user", agent.data.str("principal")!!, agent.orgId, agent.data.str("principal"), "admin")
+                        cancelBusyHead(principal, agent.projectId!!, agent)
+                    }
+                    deliverInput(agent, next.id)
+                    handled++
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    // Isolate one agent's delivery failure so later agents and maintenance steps still run.
+                    runtimeLog.warning("Deferred delivery for ${agent.id}/${next.id}: ${failure.message}")
                 }
-                deliverInput(agent, next.id)
-                handled++
             }
         }
         return handled
     }
 
     private suspend fun deliverInput(agent: Record, requestId: String): JsonObject {
+        rejectStopped(agent)
         val input = service.store.get("input", requestId) ?: throw PlatformException(404, "Input not found")
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
@@ -732,20 +745,27 @@ class PlatformRuntime(
     suspend fun stopAgent(parent: Record, agentId: String) {
         val target = service.store.get("agent", agentId) ?: throw PlatformException(404, "Agent not found")
         if (target.data.str("parent_agent_id") != parent.id) throw PlatformException(403, "Only direct subagents can be stopped")
+        stopAgentTree(target, parent)
+    }
+
+    private suspend fun stopAgentTree(target: Record, eventParent: Record) {
+        service.store.list("agent", projectId = target.projectId)
+            .filter { it.data.str("parent_agent_id") == target.id && it.data.str("state") != "stopped" }
+            .forEach { child -> stopAgentTree(child, target) }
         val principal = Principal("user", target.data.str("principal")!!, target.orgId, target.data.str("principal"), "admin")
         service.store.list("input", projectId = target.projectId)
-            .filter { it.data.str("agent_id") == agentId && it.data.str("state") in setOf("queued", "scheduled", "delivered") }
+            .filter { it.data.str("agent_id") == target.id && it.data.str("state") in setOf("queued", "scheduled", "delivered") }
             .forEach { input ->
                 try {
-                    cancelInput(principal, target.projectId!!, agentId, input.id)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    cancelInput(principal, target.projectId!!, target.id, input.id)
+                } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
-                    // A terminal child input cannot be canceled again.
+                } catch (failure: Exception) {
+                    runtimeLog.warning("Failed to cancel input ${input.id} while stopping ${target.id}: ${failure.message}")
                 }
             }
-        service.store.put("agent", agentId, JsonObject(target.data + ("state" to JsonPrimitive("stopped"))), target.orgId, target.projectId)
-        event(target.projectId!!, parent.id, "subagent_stopped", jsonOf("agent_id" to agentId))
+        service.store.put("agent", target.id, JsonObject(target.data + ("state" to JsonPrimitive("stopped"))), target.orgId, target.projectId)
+        event(target.projectId!!, eventParent.id, "subagent_stopped", jsonOf("agent_id" to target.id))
     }
 
     fun listAgents(agent: Record) = service.store.list("agent", projectId = agent.projectId).map {
@@ -1098,6 +1118,31 @@ class PlatformRuntime(
                 cancelInput(principal, projectId, agent.id, input.id)
             }
         }
+        cancelActiveSubagentInputs(agent)
+    }
+
+    private fun rejectStopped(agent: Record) {
+        if (agent.data.str("state") == "stopped") throw PlatformException(409, "Agent is stopped")
+    }
+
+    private suspend fun cancelActiveSubagentInputs(parent: Record) {
+        val principal = Principal("user", parent.data.str("principal")!!, parent.orgId, parent.data.str("principal"), "admin")
+        service.store.list("agent", projectId = parent.projectId)
+            .filter { it.data.str("parent_agent_id") == parent.id && it.data.str("state") != "stopped" }
+            .forEach { child ->
+                service.store.list("input", projectId = child.projectId)
+                    .filter { it.data.str("agent_id") == child.id && it.data.str("state") in setOf("queued", "scheduled", "delivered") }
+                    .forEach { input ->
+                        try {
+                            cancelInput(principal, child.projectId!!, child.id, input.id)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            runtimeLog.warning("Failed to cancel subagent input ${input.id} on ${child.id}: ${failure.message}")
+                        }
+                    }
+                cancelActiveSubagentInputs(child)
+            }
     }
 
     private fun enforceBudget(orgId: String, projectId: String) {
@@ -1143,5 +1188,9 @@ class PlatformRuntime(
 
     override fun close() {
         sessions.close()
+    }
+
+    private companion object {
+        val runtimeLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.PlatformRuntime")
     }
 }

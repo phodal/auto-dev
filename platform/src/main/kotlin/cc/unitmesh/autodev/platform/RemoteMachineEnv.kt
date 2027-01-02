@@ -19,8 +19,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.util.Base64
+import java.util.logging.Logger
 
 class LocalMachineEnv(override val target: String, root: Path, allowShell: Boolean) : ExecutionEnv {
     override val files: FileOperations = JvmFileOperations(root)
@@ -80,13 +84,25 @@ class DaemonMachineEnv(
                 300_000,
             )
             if (context.signal.aborted) {
-                runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+                cancelRemoteProcess(callId)
             }
             emit(result.str("output").orEmpty())
             result.int("exitCode")
-        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            runCatching { call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000) }
+        } catch (cancelled: CancellationException) {
+            cancelRemoteProcess(callId)
             throw cancelled
+        }
+    }
+
+    private suspend fun cancelRemoteProcess(callId: String) {
+        withContext(NonCancellable) {
+            try {
+                call("process.cancel", buildJsonObject { put("callId", callId) }, 5_000)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                remoteLog.warning("Remote process cancel failed for $callId: ${failure.message}")
+            }
         }
     }
 
@@ -95,6 +111,10 @@ class DaemonMachineEnv(
         val result = hub.call(machineId, kind, payload, timeout)
         if (result.bool("ok") == false) throw IllegalStateException(result.str("error") ?: "Machine call failed")
         return result
+    }
+
+    private companion object {
+        val remoteLog: Logger = Logger.getLogger("cc.unitmesh.autodev.platform.DaemonMachineEnv")
     }
 }
 
