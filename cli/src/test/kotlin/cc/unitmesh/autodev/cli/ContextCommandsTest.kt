@@ -1,0 +1,78 @@
+package cc.unitmesh.autodev.cli
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
+import java.nio.file.Files
+import kotlin.io.path.writeText
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+class ContextCommandsTest {
+    @Test
+    fun taskContextAndMemoryReviewStayOffline() = runBlocking {
+        val workspace = Files.createTempDirectory("cli-context")
+        val state = Files.createTempDirectory("cli-context-state")
+        workspace.resolve("pay.rs").writeText("pub fn retry_payment() -> u8 { 2 }\n")
+        workspace.resolve("charge.rs").writeText("pub fn charge() -> u8 { retry_payment() }\n")
+
+        val storeOut = ByteArrayOutputStream()
+        assertEquals(
+            0,
+            runCli(
+                listOf(
+                    "memory", "store", "When changing retry_payment, run payment tests.",
+                    "--workspace", workspace.toString(), "--state-dir", state.toString(),
+                ),
+                emptyMap(), ByteArrayInputStream(ByteArray(0)),
+                PrintStream(storeOut, true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+            ),
+        )
+        val id = storeOut.toString(Charsets.UTF_8).trim().substringBefore('\t')
+
+        val before = ByteArrayOutputStream()
+        runCli(
+            listOf("memory", "recall", "retry_payment", "--workspace", workspace.toString(), "--state-dir", state.toString()),
+            emptyMap(), ByteArrayInputStream(ByteArray(0)),
+            PrintStream(before, true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+        )
+        assertTrue(before.toString(Charsets.UTF_8).contains("\"selected\":[]") || before.toString(Charsets.UTF_8).contains("\"selected\": []"))
+
+        runCli(
+            listOf("memory", "review", id, "approve", "--workspace", workspace.toString(), "--state-dir", state.toString()),
+            emptyMap(), ByteArrayInputStream(ByteArray(0)),
+            PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+        )
+
+        val after = ByteArrayOutputStream()
+        runCli(
+            listOf("memory", "recall", "retry_payment", "--workspace", workspace.toString(), "--state-dir", state.toString()),
+            emptyMap(), ByteArrayInputStream(ByteArray(0)),
+            PrintStream(after, true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+        )
+        assertTrue(after.toString(Charsets.UTF_8).contains(id))
+
+        val packed = ByteArrayOutputStream()
+        assertEquals(
+            0,
+            runCli(
+                listOf(
+                    "task-context", "retry_payment", "--workspace", workspace.toString(),
+                    "--state-dir", state.toString(), "--budget", "4096",
+                ),
+                emptyMap(), ByteArrayInputStream(ByteArray(0)),
+                PrintStream(packed, true, Charsets.UTF_8), PrintStream(ByteArrayOutputStream(), true, Charsets.UTF_8),
+            ),
+        )
+        val json = Json.parseToJsonElement(packed.toString(Charsets.UTF_8)).jsonObject
+        assertEquals("what", json.getValue("intent").jsonPrimitive.content)
+        assertTrue(json.getValue("evidence").jsonArray.isNotEmpty())
+        assertTrue(json.getValue("used_bytes").jsonPrimitive.content.toInt() <= 4096)
+    }
+}

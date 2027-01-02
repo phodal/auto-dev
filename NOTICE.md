@@ -2,6 +2,8 @@
 
 AutoDev 4 includes Kotlin adaptations of the Pi runtime and compatibility with its public contracts. Reference revision [295ba95](https://github.com/earendil-works/pi/tree/295ba95efc37a1096fe9aea1f6ee518447968008).
 
+The `context-engine` module reimplements local task-context capabilities described by [Memora](https://github.com/phodal/memora): workspace indexing, budgeted evidence packing, query intent, and review-gated memory recall. The Kotlin sources in this repository are an independent implementation and do not include Memora source files or its CC BY-SA query tables.
+
 MIT License
 
 Copyright (c) 2026 Earendil Inc.

@@ -142,6 +142,13 @@ internal suspend fun runCli(
         return 0
     }
     return try {
+        if (args.firstOrNull() == "task-context" || args.firstOrNull() == "memory") {
+            if (args.drop(1) == listOf("--help") || args == listOf("task-context", "--help") || args == listOf("memory", "--help")) {
+                out.println(label("contextHelp"))
+                return 0
+            }
+            return runContextCommand(args, out)
+        }
         if (args.firstOrNull() == "checks" || args.firstOrNull() == "evidence") {
             if (args.drop(1) == listOf("--help")) {
                 out.println(label("help").substringBefore("\n\n"))
