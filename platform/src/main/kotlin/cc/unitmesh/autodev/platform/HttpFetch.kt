@@ -125,7 +125,8 @@ private fun decodeChunked(body: ByteArray): ByteArray {
         require(size >= 0) { "Invalid chunk size" }
         if (size == 0) break
         val start = lineEnd + 2
-        val end = (start + size).coerceAtMost(body.size)
+        require(start <= body.size && size <= body.size - start) { "Invalid chunk size" }
+        val end = start + size
         if (end > start) out.write(body, start, end - start)
         offset = start + size + 2
     }

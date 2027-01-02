@@ -1163,12 +1163,13 @@ class PlatformRuntime(
         val principal = agent.data.str("principal") ?: return false
         val delivered = service.store.list("input", projectId = agent.projectId)
             .filter { it.data.str("agent_id") == agent.id && it.data.str("state") == "delivered" }
-            .sortedBy { it.updatedAt }
         val running = delivered.firstOrNull { candidate ->
-            supervisor.status(agent.id, principal, candidate.id)?.status in setOf("RUNNING", "VERIFYING")
+            supervisor.status(agent.id, principal, candidate.id)?.status in setOf("RUNNING", "VERIFYING", "WAITING")
         }
         if (running != null) return running.id == input.id
-        val head = delivered.firstOrNull { inputIsActivelyExecuting(agent, it) }
+        val head = delivered
+            .filter { inputIsActivelyExecuting(agent, it) }
+            .minByOrNull { sessions.inboxEntry(agent.id, it.id)?.position ?: Long.MAX_VALUE }
         return head?.id == input.id
     }
 

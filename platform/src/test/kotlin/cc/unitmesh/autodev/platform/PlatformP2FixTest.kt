@@ -372,6 +372,60 @@ class PlatformP2FixTest {
         }
     }
 
+    @Test fun cancellingSteerWhileHeadIsUnknownDoesNotCancelRunningSubagent() {
+        val dir = Files.createTempDirectory("autodev-p2-unknown-steer")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { request, _ ->
+            val lastUser = request.messages.indexOfLast { it.role == "user" }
+            val answered = lastUser >= 0 && request.messages.drop(lastUser + 1).any { it.role == "toolResult" }
+            if (!answered && request.messages.any { it.role == "user" && it.text.contains("write-unknown") }) {
+                Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "w-unknown"); put("name", "write")
+                    put("arguments", buildJsonObject { put("path", "note.txt"); put("content", "once") })
+                }), cc.unitmesh.autodev.ai.StopReason.TOOL_USE)
+            } else {
+                kotlinx.coroutines.awaitCancellation()
+            }
+        })
+        runtime.loseWriteReceipt = true
+        try {
+            val boot = service.bootstrap("owner@example.com", "password", "acme")
+            val owner = service.authenticate("Bearer ${boot.str("token")}")
+            val project = boot.str("project_id")!!
+            val config = service.createConfig(
+                owner, project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"permission":{"mode":"always_allow"}}},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            runBlocking {
+                val parent = runtime.launch(owner, project, config.str("id"), null, "write-unknown")
+                val parentRecord = store.get("agent", parent.str("id")!!)!!
+                val parentInput = store.list("input", projectId = project).first { it.data.str("agent_id") == parent.str("id") }
+                runCatching { runtime.drainOnce() }
+                assertEquals("UNKNOWN", runtime.supervisor.status(parent.str("id")!!, parentRecord.data.str("principal")!!, parentInput.id)?.status)
+                runtime.publishCompletedAnswers()
+                val child = runtime.spawn(parentRecord, compiled, "fork", "child-work")
+                runtime.submit(owner, project, parent.str("id")!!, "req-steer", "steer-later", "steer")
+                runtime.publishCompletedAnswers()
+                val childInput = store.list("input", projectId = project).first { it.data.str("agent_id") == child }
+                runtime.cancelInput(owner, project, parent.str("id")!!, "req-steer")
+                val childAfterSteer = store.get("input", childInput.id)!!.data
+                assertTrue(childAfterSteer.str("state") in setOf("queued", "delivered"))
+                assertTrue(childAfterSteer.str("cancel_requested") != "true")
+                runtime.cancelInput(owner, project, parent.str("id")!!, parentInput.id)
+                val childAfterHead = store.get("input", childInput.id)!!.data
+                assertTrue(childAfterHead.str("cancel_requested") == "true" || childAfterHead.str("state") == "canceled")
+            }
+        } finally {
+            runtime.close()
+            sessions.close()
+            store.close()
+        }
+    }
+
     @Test fun negativeChunkSizeIsRejected() {
         val server = ServerSocket(0)
         val worker = thread(isDaemon = true) {
@@ -400,6 +454,34 @@ class PlatformP2FixTest {
         } finally {
             server.close()
             worker.join(1_000)
+        }
+        val huge = ServerSocket(0)
+        val hugeWorker = thread(isDaemon = true) {
+            huge.accept().use { socket ->
+                val input = socket.getInputStream()
+                val buffer = ByteArray(1024)
+                var seen = ByteArray(0)
+                while (!seen.decodeToString().contains("\r\n\r\n")) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    seen += buffer.copyOf(n)
+                }
+                socket.getOutputStream().write(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffff\r\nxx".toByteArray(),
+                )
+                socket.getOutputStream().flush()
+            }
+        }
+        try {
+            val failure = assertFailsWith<Exception> {
+                runBlocking {
+                    withTimeout(2_000) { HttpFetch(true).get("http://127.0.0.1:${huge.localPort}/huge") }
+                }
+            }
+            assertTrue(failure.message.orEmpty().contains("chunk", ignoreCase = true) || failure.cause?.message.orEmpty().contains("chunk", ignoreCase = true))
+        } finally {
+            huge.close()
+            hugeWorker.join(1_000)
         }
     }
 
