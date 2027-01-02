@@ -20,7 +20,6 @@ dependencies {
     implementation(libs.coroutines.core)
     implementation(libs.serialization.json)
     implementation(libs.sqlite.jdbc)
-    implementation("org.yaml:snakeyaml:2.3")
     testImplementation(kotlin("test"))
     testImplementation(libs.ktor.server.test)
     testImplementation(libs.ktor.client.cio)

@@ -12,7 +12,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import org.yaml.snakeyaml.Yaml
 
 val platformJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = false }
 
@@ -43,8 +42,7 @@ fun parseConfigSource(source: String, format: String): JsonObject {
     if (format.equals("json", true) || trimmed.startsWith("{")) {
         return platformJson.parseToJsonElement(trimmed).jsonObject
     }
-    val loaded = Yaml().load<Any?>(source) ?: emptyMap<String, Any?>()
-    return toJson(loaded).jsonObject
+    return parseYaml(source).jsonObject
 }
 
 fun JsonElement.asObject(): JsonObject = jsonObject

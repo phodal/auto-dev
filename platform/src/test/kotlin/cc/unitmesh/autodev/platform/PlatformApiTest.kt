@@ -148,5 +148,24 @@ class PlatformApiTest {
             "yaml",
         ))
         assertEquals("always_ask", compiled.tools.getValue("run_command").permission)
+        val listed = compileAgentConfig(parseConfigSource(
+            """
+            instruction: review
+            model:
+              provider_config: local
+              name: faux-1
+            machine_sources:
+              - machine_name: laptop
+            skills:
+              - review
+            memory_stores:
+              - name: notes
+                access: read_write
+            """.trimIndent(),
+            "yaml",
+        ))
+        assertEquals("laptop", listed.machines.single().str("machine_name"))
+        assertEquals(listOf("review"), listed.skills)
+        assertEquals("notes", listed.memoryStores.single().str("name"))
     }
 }
