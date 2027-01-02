@@ -1,8 +1,35 @@
 # AutoDev 4 的两层 Harness 演进
 
-JVM CLI 可以离线导出默认执行配置 H₀，在一次执行中挂载候选目录，并保存实际生效的分段摘要。[实验入口](../examples/harness-evolution/run.py) 在 CLI 外编排提案、探测、合成、交付和跨任务反思。普通 CLI 不会自动演进或启动多次模型调用。
+使用 `autodev3 harness evolve` 让同一个模型在独立工作区运行参考配置、探测两类候选、合成并重新执行。交付后，满足证据要求的经验才能供下一题的改进者读取。普通 CLI 调用和 ACP 不启动演进。
 
-方法参考[论文 §2–3](https://arxiv.org/pdf/2610.14224#page=4) 和 [Harness² 6868817](https://github.com/google-research/harness2/tree/6868817518876de8fd170c6a8354daca273b6191)。本地对照复用上游调度器，编码任务、执行宿主和模型都与论文主表不同。使用方法见[运行实验](#运行实验)。
+方法参考 [Harness² 论文](https://arxiv.org/pdf/2610.14224#page=4) 和 [上游实现](https://github.com/google-research/harness2/tree/6868817518876de8fd170c6a8354daca273b6191)。[任务算法](../host/src/commonMain/kotlin/cc/unitmesh/autodev/host/harness/HarnessEvolution.kt) 是 Kotlin 公共代码，[经验库](../host/src/jvmMain/kotlin/cc/unitmesh/autodev/host/jvm/HarnessExperience.kt) 和 [CLI](../cli/src/main/kotlin/cc/unitmesh/autodev/cli/HarnessEvolution.kt) 由 JVM 实现。运行时不依赖上游项目、Python 或独立评测器。
+
+## 运行连续任务
+
+在仓库根目录构建 CLI。准备一份明确允许发给模型的 JSON 文件。每题只接受四个字段。任务名和领域名使用小写字母、数字和连字符，最长 64 个字符。任务名在同一批内唯一，复用领域库时避免复用已入库的任务名。每题提供 1 至 128 个相对路径文本文件，合计不超过 100 KB。不能提供隐藏文件、工作区配置目录或绝对路径。程序不会扫描当前仓库。
+
+```sh
+./gradlew :cli:installDist
+cli="$PWD/cli/build/install/autodev3/bin/autodev3"
+work="$(mktemp -d)"
+cat > "$work/tasks.json" <<'JSON'
+[
+  {"name":"amount","domain":"billing","prompt":"根据注释修正计算。","source":{"src/amount.js":"// 退款为负数，保留符号\nexport const amount = v => Math.abs(v)"}},
+  {"name":"refund","domain":"billing","prompt":"核对退款汇总。","source":{"src/refund.js":"// 输入是有符号金额，空列表返回零\nexport const total = a => a.reduce((x,y) => x+y)"}}
+]
+JSON
+```
+
+下面的命令会多次调用[配置的模型](usage.md)，模型会收到任务、指定的源码、相应轨迹和同领域的经验。请勿放入凭据或禁止外发的内容。可以使用环境变量，也可通过 `--env-file` 提供独立配置。输出必须是尚不存在的目录。省略 `--library` 时在输出目录内创建独立的 library，指定已有目录可跨进程复用同领域经验。
+
+```sh
+"$cli" harness evolve --tasks "$work/tasks.json" --output "$work/run" \
+  --library "$work/library" --mode parallel --k 1 --max-turns 24
+```
+
+每题查看 `tasks/<任务名>/delivery.json` 的 `delivered` 和 `execution`。在对应的执行子目录中检查 `workspace/`、`harness/`、`trajectory.txt`、`deliverable.txt` 和 `effective.json`。采纳记录先于反思写出。反思后再次核对工作区、配置、交付物、轨迹和快照的摘要，若发生变更则拒绝入库。未交付时保留执行证据，跳过反思，该批最终退出码为 1。模型或存储故障会中止流程。产物只保存在输出目录，不自动修改用户项目。
+
+`--k` 取 1 到 5。parallel 共享同一证据池，候选互不可见，实际调用按次序运行。sequential 逐步沿用上一次合成配置及证据。两种模式都运行 4k 次执行、3k 次编辑，另计重试、选择和反思。`--max-turns` 限制单次执行的模型请求轮数，默认 24，可设 1 至 100。它不限制整批费用。k 大于 1 时只从已有匿名终稿中盲选，选择器看不到轨迹、配置或经验库。
 
 ## 每题重置什么，保留什么
 
@@ -57,10 +84,10 @@ flowchart TD
 | C4 工具指导 | `tools/<名称>.md` | 默认模式中每行一条，只有已注册的工具生效。工具说明摘要、参数和实现由宿主提供 |
 | C5 子代理 | 冻结 | 沿用宿主已有委派能力 |
 | C6 技能 | `skills/<名称>/SKILL.md` | 按清单顺序列出可调用技能，通过只读的 `/autodev-harness/skills/…` 按需读取。保留禁用模型调用的设置 |
-| C7 脚本 | 冻结 | 实验执行器没有 Shell 权限 |
+| C7 脚本 | 冻结 | 演进执行器没有 Shell 权限 |
 | C8 插件 | 冻结 | 不允许编辑授权清单、路由或插件代码 |
 
-`manifest.json` 记录版本、提示模式、可选的导出运行时版本和有序技能名。运行时字段用于核对来源，宿主校验配置格式版本。实验只允许替换已有文本文件或新增技能，由适配器扩展清单。没有提及的文件原样保留。宿主拒绝符号链接、额外文件、非 UTF-8 内容、NUL、重复或缺失技能。每个普通组件最多 256 KiB，清单最多 16 KiB，全树最多 4 MiB，技能及工具文件各最多 64 个。实验编辑器将单文件再限制为 64 KiB。
+`manifest.json` 记录版本、提示模式、可选的导出运行时版本和有序技能名。运行时字段用于核对来源，宿主校验配置格式版本。演进只允许替换已有文本文件或新增技能，由适配器扩展清单。没有提及的文件原样保留。宿主拒绝符号链接、额外文件、非 UTF-8 内容、NUL、重复或缺失技能。每个普通组件最多 256 KiB，清单最多 16 KiB，全树最多 4 MiB，技能及工具文件各最多 64 个。演进编辑器将单文件再限制为 64 KiB。
 
 ### 手动导出和挂载
 
@@ -86,88 +113,12 @@ printf '%s\n' '先核对公开规格，说明未验证的部分。' > "$trial/ca
 
 `--project-context` 控制项目提示和 AGENTS 文件。导出的系统文本已经包含启用时的 SYSTEM、APPEND_SYSTEM 内容，项目上下文仍由目标工作区提供。挂载技能取代本轮默认技能发现。需要 READ 和资源加载能力，`--no-resources` 会关闭技能。只挂载 SKILL.md，未复制技能旁的其他资源。ACP 和离线插件命令不接受挂载选项。
 
-## 证据与评分如何隔离
+## 证据与经验
 
-[执行器](../examples/harness-evolution/autodev.py) 为每次执行新建临时工作区、CLI 进程、会话和回执目录，只暴露 read、ls、grep、find、edit、write。没有外部进程工具。工作副本隔离文件变更，不提供系统级沙箱。只在适合重复执行的材料上运行。
+每次执行都使用新的临时工作区、会话和回执目录。可用工具为 read、ls、grep、find、edit 和 write。执行器没有 Shell 权限，编辑阶段使用同一模型的独立无工具请求。工作区副本只隔离文件变更，不提供系统级沙箱。
 
-[编辑器](../examples/harness-evolution/editor.py) 将每阶段可见的证据存成 `materials.json`，再发送一次独立的 JSON 请求。不会传递整个实验目录。原始 JSONL、会话记录和压缩前的完整轨迹保存在本机。对重复读取采用源文件行号引用，保留变化片段。证据键如 `base1:L5` 和 `inv1:D9` 分别引用执行轨迹和交付物的非空行。校验失败时带上原因重试一次，两次无效的提案或合成都保留原配置。通信和计费错误直接中止。
+`decisions.json` 保存各阶段提案、回退和引用。编辑器只能替换允许的文本组件，未提交的文件原样保留。引用如 `base1:L5` 与 `inv1:D9` 分别指向轨迹与交付物的非空行。校验错误会反馈并允许重试一次，两次无效的编辑回退到当前配置。合成非空改动必须引用参考和实际改过配置的探测。
 
-| 可见材料 | 读者 |
-|---|---|
-| 任务原文、源材料、当前配置、工具可见结果 | 当前执行器 |
-| 参考轨迹、交付物、当前配置、领域库快照 | 两个编辑者，另可读任务原文和源材料 |
-| 上述材料加候选文件编辑、探测轨迹和提案理由 | 合成器 |
-| 任务、源材料、匿名终稿交付物 | k>1 的选择器，只能返回已有 ID |
-| 本题改进记录、采纳配置、选择理由 | 反思器 |
-| 冻结交付物、独立测试、隐藏断言、评分标准和报告 | 事后评测器 |
+领域库保存采纳的完整 `harness/`、`EXPERIENCE.md`、元数据与引用证据。入库需要参考、相关探测、交付三方的证据，探测与采纳要改过相同组件且有可观察的行为差异。规则只能检查引用和行为变化，不能证明因果性或交付正确性。项目记忆的审核与召回仍独立进行。
 
-实际任务中 Agent 自己调用测试工具得到的 stdout、stderr 和退出状态属于轨迹。评测器额外运行的 `checks`、conformance、隐藏测试、通过率、人工接受结论不能进入改进记录或反思。隔离依据是**来源和可见范围**。工具输出中出现“失败”并不自动构成泄漏。若任务本身要求运行测试，保留该要求。
-
-[订单示例](../examples/order-checks/README.md) 现有流程会回送失败报告并允许边界修复。复用其夹具和独立验证器时，应拆出这条反馈路径。若保留修复，单独报告有验证反馈的实验组。检查与业务验收按[现有协议](CHECKS.md)分别记录。
-
-## 运行实验
-
-离线验证使用 Python 3.12、Node 26、已安装的 JVM CLI 和标准库。可选上游对照需要在相邻目录检出指定提交。没有上游检出时，相应测试会跳过。
-
-```sh
-./gradlew :cli:installDist :host:jvmTest :cli:test :context-engine:jvmTest
-PYTHONPATH=../harness2 python3.12 -m unittest discover -s examples/harness-evolution -v
-```
-
-### 真实模型
-
-显式加 `--live` 才会调用官方 DeepSeek Flash。模型从宿主的 `DEEPSEEK_API_KEY` 或 `--env-file` 读取凭据，CLI 子进程只拿到一次性的本机代理令牌。模型会接收任务、提供的源码和相应执行证据。请勿使用含凭据、私人信息或禁止外发的内容。
-
-以下示例从空库开始运行四个订单任务。需要已有的上游检出时，先用 `git -C ../harness2 rev-parse HEAD` 确认版本为 `6868817518876de8fd170c6a8354daca273b6191`。仅评测本地方法时可以去掉 `--upstream` 和 PYTHONPATH。费用上限在单一账本内生效，后续运行应复用账本，输出目录必须是新目录。
-
-```sh
-lab=examples/harness-evolution
-work="$(mktemp -d)"
-PYTHONPATH=../harness2 python3.12 "$lab/run.py" --live \
-  --ledger "$work/budget.sqlite" --budget-usd 5 --out "$work/orders" \
-  --upstream --repeat --workers 1 --rounds 2
-python3.12 "$lab/judge.py" "$work/orders"
-```
-
-[费用控制](../examples/harness-evolution/provider.py) 在发送每次请求前，以官方峰值单价预留整个上下文和最大输出。只有收到合法的用量数据才核销，已确认的缓存命中按缓存价计。未确认的请求保留整笔预留，余额不够时停止。账本上限不能在原文件上更改。并发会增加预留，余额较少时使用 `--workers 1`。计价常量见代码，复跑前请核对[官方价格](https://api-docs.deepseek.com/quick_start/pricing/)。
-
-| 选项 | 含义 |
-|---|---|
-| 默认 | 同一物理参考执行，带库组 full 与每题清空库的 empty。参考执行本身也是 base 组 |
-| `--full-only` | 只运行参考和带库组 |
-| `--upstream` | 追加[原版调度器对照](../examples/harness-evolution/upstream.py)，仅 parallel、k=1。沿用上游阶段任务说明，改用 AutoDev 文件面与一次 JSON 编辑 |
-| `--repeat` | 追加同样数量的 H₀ 执行，再盲选。执行次数相同，模型请求数与费用会不同 |
-| `--mode parallel` 或 `sequential`、`--k 1..5` | 前者共享证据池，后者在题内沿用上一轮合成与证据。逻辑独立的阶段可以串行执行。每种模式均为 4k 次执行和 3k 个编辑会话，另计选择、反思和重试 |
-| `--references 既有实验目录` | k=1 复用逐题固定的 H₀ 执行。核对模型、任务、顺序、验收文件、基线与交付摘要。新组的库仍从空开始 |
-| `--cases symbol-index declaration-spans` | 使用 Git 历史中的两个 Kotlin 修复任务。需要完整历史、Gradle 本地依赖和 macOS sandbox-exec |
-| `--rounds N` | 重复任务流，每轮重新建库。各题按给定顺序处理 |
-
-k>1 的选择器只读匿名的合成终稿，不能修改候选。所有交付物都为空时保留一条失败轨迹，不执行盲选。编码任务必须同时提供工作区补丁和最终回复。到达轮次上限时保留部分工作并标为未交付。订单任务最多 14 轮，context-engine 任务最多 24 轮。
-
-[改进方法](../examples/harness-evolution/evolution.py) 要求非空合成引用当前参考执行和确实改动了配置的候选。反思必须同时引用参考、相关探测和采纳结果。仅当采纳与探测改变过相同组件、二者对照参考都有可观察的行为差异，才允许经验入库。这个规则只能检验引用和行为差异，经验的含义与因果性仍需审查。
-
-### 自己的连续任务
-
-将经过筛选的文本快照存为 JSON 数组。每题只接受下列四个字段。任务名全局唯一，使用小写字母、数字和连字符。按领域隔离经验。每题最多 128 个相对路径文件、合计 100 KB，拒绝隐藏文件。不会递归扫描当前仓库。
-
-```json
-[
-  {"name":"amount","domain":"billing","prompt":"根据注释修正计算。","source":{"src/amount.js":"// 退款为负数，保留符号\nexport const amount = v => Math.abs(v)"}},
-  {"name":"refund","domain":"billing","prompt":"核对退款汇总。","source":{"src/refund.js":"// 输入是有符号金额，空列表返回零\nexport const total = a => a.reduce((x,y) => x+y)"}}
-]
-```
-
-```sh
-python3.12 "$lab/run.py" --live --tasks tasks.json --out "$work/billing" \
-  --ledger "$work/budget.sqlite" --budget-usd 5 --workers 1
-```
-
-自定义任务默认只运行参考和带库组，没有内置评分。查看 `sealed.json` 中每题的 `results.full.selected`，在对应的 `stream-N/` 下读取 `workspace/`、`deliverable.txt`、`harness/`、`effective.json` 和 `trajectory.txt`。本地库位于 `stream-N/library/full/<domain>/`，只在当前轮次传递。交付不会覆盖用户工作区。
-
-内置任务由[独立验收进程](../examples/harness-evolution/judge.py) 核对整条任务流及交付摘要后评分。结果见 `evaluation/results.json` 和逐任务日志。Node 权限和 JVM 运行限制用于本地夹具，不应用来执行任意不受信任代码。摘要可发现文件变化，不提供第三方防篡改保证。所有运行产物应留在本地。
-
-## 附录　已有证据的边界
-
-上游 [ledger demo](https://github.com/google-research/harness2/blob/6868817518876de8fd170c6a8354daca273b6191/harness2/demo.py#L125-L165) 的编辑器按固定规则修改脚本，选择器直接计算正确总额。第二题可见第一题经验，能证明库传递成功。它不能证明编辑者学会了迁移经验，也不能证明无标签选择有效。
-
-[论文表 3](https://arxiv.org/pdf/2610.14224#page=10) 中 WorkBuddy 去库下降 3.1 分，去分工下降 2.9 分。JobBench 分别下降 1.8 和 3.7 分。图 7 的直接编辑同时去掉了参考执行、探测和经验库，不能据此断言保留探测但没有库就一定低于基线。
+如需评分，等整条任务流结束后，独立验收已固定的交付物。不要把隐藏断言、测试报告或评分写进任务输入和经验库。样例及自动化测试只说明协议行为，不构成真实模型质量结论。

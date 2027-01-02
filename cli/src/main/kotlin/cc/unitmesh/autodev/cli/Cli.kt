@@ -160,10 +160,12 @@ internal suspend fun runCli(
             return runContextCommand(args, out)
         }
         if (args.firstOrNull() == "harness") {
-            if (args.drop(1) == listOf("--help") || args == listOf("harness", "export", "--help")) {
+            if (args.drop(1) == listOf("--help") || args == listOf("harness", "export", "--help") ||
+                args == listOf("harness", "evolve", "--help")) {
                 out.println(label("harnessHelp"))
                 return 0
             }
+            if (args.getOrNull(1) == "evolve") return runEvolutionCommand(args.drop(2), env, out, shutdown)
             return runHarnessCommand(args, out)
         }
         if (args.firstOrNull() in remoteCommands) return runRemote(args, env, input, out, err)
