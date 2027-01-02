@@ -14,7 +14,7 @@ internal fun extractSymbols(path: String, lines: List<String>): List<SymbolSpan>
     }
 }
 
-private data class Scope(val name: String, val depth: Int, val kind: String)
+private data class Scope(val name: String, val depth: Int, val kind: String, val pending: Boolean = false)
 
 private fun qualify(scopes: List<Scope>, name: String): String =
     (scopes.map { it.name } + name).joinToString("::")
@@ -51,7 +51,14 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             val name = match.groupValues[1]
             val end = if (stripped.contains('{')) blockEnd(lines, index, rust = true) else lineNo
             out += span(path, lines, qualify(scopes, name), lineNo, end, "type")
-            if (stripped.contains('{')) scopes += Scope(name, depth + 1, "type")
+            if (stripped.contains('{') && braceDelta(stripped, rust = true) == 0 && stripped.contains('}')) {
+                val owner = qualify(scopes, name)
+                INLINE_FIELD.findAll(stripped.substringAfter('{').substringBeforeLast('}')).forEach { field ->
+                    out += span(path, lines, "$owner::${field.groupValues[1]}", lineNo, lineNo, "field")
+                }
+            } else if (stripped.contains('{')) {
+                scopes += Scope(name, depth + 1, "type")
+            }
         }
         ENUM.find(stripped)?.let { match ->
             val name = match.groupValues[1]
@@ -98,8 +105,8 @@ private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
                     out += span(path, lines, qualify(scopes, name), lineNo, end, "variant")
                     if (stripped.contains('{')) {
                         val variantScope = scopes + Scope(name, depth + 1, "variant")
-                        if (stripped.contains('}')) {
-                            INLINE_FIELD.findAll(stripped.substringAfter('{').substringBefore('}')).forEach { field ->
+                        if (braceDelta(stripped, rust = true) == 0 && stripped.contains('}')) {
+                            INLINE_FIELD.findAll(stripped.substringAfter('{').substringBeforeLast('}')).forEach { field ->
                                 out += span(path, lines, qualify(variantScope, field.groupValues[1]), lineNo, lineNo, "field")
                             }
                         } else {
@@ -140,14 +147,22 @@ private fun jsSymbols(path: String, lines: List<String>): List<SymbolSpan> {
             else -> ""
         }
         if (name.isNotEmpty() && name !in JS_SKIP) {
-            val end = if (stripped.contains('{')) blockEnd(lines, index) else jsEnd(lines, index)
+            val bodyBrace = bodyBrace(stripped)
+            val end = if (bodyBrace) blockEnd(lines, index) else jsEnd(lines, index)
             val qualified = if (handler != null) name else qualify(scopes, name)
             val kind = if (klass != null) "type" else "function"
             out += span(path, lines, qualified, index + 1, end, kind)
-            if (end > index + 1) scopes += Scope(name, depth + 1, if (klass != null) "type" else "fn")
+            val block = klass != null || declared != null || method != null
+            if (end > index + 1 || (block && !bodyBrace)) {
+                scopes += Scope(name, depth + 1, if (klass != null) "type" else "fn", pending = block && !bodyBrace)
+            }
         }
         depth += braceDelta(raw, rust = false)
-        while (scopes.isNotEmpty() && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
+        val opened = scopes.lastOrNull()
+        if (opened?.pending == true && depth >= opened.depth) {
+            scopes[scopes.lastIndex] = opened.copy(pending = false)
+        }
+        while (scopes.isNotEmpty() && !scopes.last().pending && depth < scopes.last().depth) scopes.removeAt(scopes.lastIndex)
     }
     return out
 }
@@ -204,23 +219,75 @@ private fun sqlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
 }
 
 private fun sqlEnd(lines: List<String>, start: Int): Int {
+    var quote: Char? = null
     for (index in start until lines.size) {
-        if (lines[index].contains(';')) return index + 1
+        val line = lines[index]
+        var i = 0
+        while (i < line.length) {
+            val c = line[i]
+            if (quote != null) {
+                if (c == quote) quote = null
+            } else if (c == '-' && line.getOrNull(i + 1) == '-') {
+                break
+            } else if (c == '\'' || c == '"') {
+                quote = c
+            } else if (c == ';') {
+                return index + 1
+            }
+            i++
+        }
     }
     return start + 1
+}
+
+private fun bodyBrace(line: String): Boolean {
+    val arrow = line.indexOf("=>")
+    val brace = line.indexOf('{')
+    if (brace < 0) return false
+    if (arrow >= 0) return brace > arrow
+    return true
 }
 
 private fun jsEnd(lines: List<String>, start: Int): Int {
     var depth = 0
     for (index in start until lines.size) {
         val line = lines[index]
-        depth += line.count { it == '(' || it == '[' || it == '{' }
-        depth -= line.count { it == ')' || it == ']' || it == '}' }
+        depth += jsDepth(line)
         val trimmed = line.trimEnd()
-        if (trimmed.endsWith('{') || "=> {" in line || ") {" in line) return blockEnd(lines, index)
+        if (bodyBrace(trimmed) && (trimmed.endsWith('{') || "=> {" in line || ") {" in line)) return blockEnd(lines, index)
         if (depth <= 0 && trimmed.endsWith(';')) return index + 1
+        val next = lines.getOrNull(index + 1)?.trim().orEmpty()
+        if (index > start && depth <= 0 && nextDeclaration(next)) return index + 1
+        if (index == start && depth <= 0 && !trimmed.endsWith("=>") && !trimmed.endsWith(",") && nextDeclaration(next)) {
+            return index + 1
+        }
     }
     return start + 1
+}
+
+private fun nextDeclaration(line: String): Boolean =
+    line.startsWith("function ") || line.startsWith("class ") || line.startsWith("const ") ||
+        line.startsWith("let ") || line.startsWith("var ") || line.startsWith("export ") || line.startsWith("async ")
+
+private fun jsDepth(line: String): Int {
+    var depth = 0
+    var quote: Char? = null
+    var index = 0
+    while (index < line.length) {
+        val c = line[index]
+        if (quote != null) {
+            if (c == '\\') index++
+            else if (c == quote) quote = null
+        } else if (c == '/' && line.getOrNull(index + 1) == '/') {
+            break
+        } else when (c) {
+            '"', '\'', '`' -> quote = c
+            '(', '[', '{' -> depth++
+            ')', ']', '}' -> depth--
+        }
+        index++
+    }
+    return depth
 }
 
 private fun yamlSymbols(path: String, lines: List<String>): List<SymbolSpan> {
@@ -323,12 +390,12 @@ private val ALIAS = Regex("""^(?:pub(?:\([^)]*\))?\s+)?type\s+([A-Za-z_]\w*)""")
 private val MACRO = Regex("""^macro_rules!\s+([A-Za-z_]\w*)""")
 private val FIELD = Regex("""^(?:pub(?:\([^)]*\))?\s+)?([A-Za-z_]\w*)\s*:""")
 private val VARIANT = Regex("""^([A-Z][A-Za-z0-9_]*)\b""")
-private val JS_CLASS = Regex("""^(?:export\s+)?class\s+([A-Za-z_]\w*)""")
-private val JS_METHOD = Regex("""^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
+private val JS_CLASS = Regex("""^(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_]\w*)""")
+private val JS_METHOD = Regex("""^(?:static\s+)?(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_FN = Regex("""^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)|^(?:async\s+)?([A-Za-z_]\w*)\s*\([^)]*\)\s*\{""")
 private val JS_HANDLER = Regex("""\.([A-Za-z_]\w*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
-private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>""")
-private val INLINE_FIELD = Regex("""([A-Za-z_]\w*)\s*:""")
+private val JS_ASSIGN = Regex("""^(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|\{[^}]*\}|[A-Za-z_]\w*)\s*=>""")
+private val INLINE_FIELD = Regex("""([A-Za-z_]\w*)\s*:(?!:)""")
 private val JS_SKIP = setOf("if", "for", "while", "switch", "catch", "function", "return", "with")
 private val PY_CLASS = Regex("""^class\s+([A-Za-z_]\w*)""")
 private val PY_FN = Regex("""^(?:async\s+)?def\s+([A-Za-z_]\w*)""")

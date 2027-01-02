@@ -53,8 +53,24 @@ class ContextEngineTest {
         )
         assertTrue(symbols.any { it.name == "PaymentProcessor" && it.kind == "type" }, symbols.toString())
         assertTrue(symbols.any { it.name == "PaymentProcessor::process" }, symbols.toString())
+        val split = extractSymbols(
+            "pay.js",
+            listOf("class PaymentProcessor", "{", "  static create() {", "    return 1;", "  }", "}"),
+        )
+        assertTrue(split.any { it.name == "PaymentProcessor::create" }, split.toString())
+        val arrows = extractSymbols(
+            "pay.js",
+            listOf("const identity = x => x", "function unrelated() {", "  return 1;", "}"),
+        )
+        assertEquals(1, arrows.single { it.name == "identity" }.end)
+        val table = extractSymbols(
+            "schema.sql",
+            listOf("CREATE TABLE t (", "  marker TEXT DEFAULT ';',", "  value INTEGER", ");"),
+        )
+        assertEquals(4, table.single { it.name == "t" }.end)
     }
 
+    @Test
     fun searchFindsDefinitionCallAndTest() {
         val hits = engine().search("retry_payment", 8).hits
         val paths = hits.map { it.path }.toSet()
