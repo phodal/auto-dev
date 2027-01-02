@@ -137,12 +137,15 @@ class PlatformContractTest {
         assertTrue(store.list("input", projectId = project).any { it.data.str("text") == "cron-fire" })
 
         val discord = platformJson.parseToJsonElement(
-            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"discordbot","kind":"discord_thread","settings":{}}""").bodyAsText()
+            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"discordbot","kind":"discord_thread","settings":{"signing_secret":"discord-secret"}}""").bodyAsText()
         ).jsonObject
-        val discordLaunch = authed(
-            "/api/v1/orgs/$org/projects/$project/integrations/${discord.str("id")}/events",
-            """{"config":"${config2.str("id")}","content":"from discord","author":{"id":"D1","username":"dee"}}""",
-        )
+        val discordBody = """{"config":"${config2.str("id")}","content":"from discord","author":{"id":"D1","username":"dee"}}"""
+        val discordLaunch = client.post("/api/v1/orgs/$org/projects/$project/integrations/${discord.str("id")}/events") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header("X-Hub-Signature-256", "sha256=" + hmacSha256Hex("discord-secret", discordBody))
+            contentType(ContentType.Application.Json)
+            setBody(discordBody)
+        }
         assertEquals(HttpStatusCode.OK, discordLaunch.status)
 
         val parsed = Integrations.parse("discord_thread", platformJson.parseToJsonElement("""{"content":"hi","author":{"id":"1","username":"a"}}""").jsonObject)

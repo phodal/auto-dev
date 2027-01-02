@@ -24,7 +24,15 @@ fun main(args: Array<String>) = runBlocking {
     val options = parsePlatformOptions(args.toList())
     Files.createDirectories(options.dataDir)
     val keyFile = options.dataDir.resolve("secret.key")
-    if (!Files.exists(keyFile)) Files.write(keyFile, newToken("key_").toByteArray())
+    if (!Files.exists(keyFile)) {
+        Files.write(keyFile, newToken("key_").toByteArray())
+        runCatching {
+            Files.setPosixFilePermissions(keyFile, setOf(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            ))
+        }
+    }
     val store = PlatformStore.open(options.dataDir.resolve("platform.db"))
     val sessions = SqliteDurableStore.open(options.dataDir.resolve("sessions.db"))
     val service = PlatformService(store, SecretBox(Files.readAllBytes(keyFile)), MachineHub(), options.dataDir, options.allowPrivate)
@@ -37,7 +45,11 @@ fun main(args: Array<String>) = runBlocking {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     scope.launch {
         while (true) {
-            runtime.drainOnce()
+            try {
+                runtime.drainOnce()
+            } catch (_: Exception) {
+                // Keep draining later inputs after one delivery failure.
+            }
             kotlinx.coroutines.delay(250)
         }
     }

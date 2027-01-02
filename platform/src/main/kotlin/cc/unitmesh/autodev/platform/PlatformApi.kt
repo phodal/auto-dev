@@ -349,11 +349,12 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val integration = service.store.get("integration", call.parameters["id"]!!) ?: throw PlatformException(404, "Integration not found")
             val raw = call.receiveText()
             val secret = integration.data.obj("settings")?.str("signing_secret")
+            if (secret.isNullOrBlank()) throw PlatformException(401, "Integration signing_secret is required")
             val body = platformJson.parseToJsonElement(raw).jsonObject
-            if (!secret.isNullOrBlank() && integration.data.str("kind") in setOf("slack_thread", "slack")) {
+            if (integration.data.str("kind") in setOf("slack_thread", "slack")) {
                 val ok = Integrations.verifySlack(secret, call.request.header("X-Slack-Request-Timestamp"), call.request.header("X-Slack-Signature"), raw)
                 if (!ok) throw PlatformException(401, "Invalid Slack signature")
-            } else if (!secret.isNullOrBlank()) {
+            } else {
                 val signature = call.request.header("X-Hub-Signature-256") ?: call.request.header("X-Signature-Ed25519")
                 val expected = "sha256=" + hmacSha256Hex(secret, raw)
                 if (signature != expected && signature != hmacSha256Hex(secret, raw)) throw PlatformException(401, "Invalid integration signature")
@@ -379,8 +380,8 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             if (job == null) call.respond(HttpStatusCode.NoContent) else call.respond(jsonOf("id" to job.id, "kind" to job.kind, "payload" to job.payload))
         }
         post("/daemon/v1/jobs/{id}/result") {
-            service.authenticateMachine(call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ").orEmpty())
-            service.machines.complete(call.parameters["id"]!!, call.receive())
+            val machine = service.authenticateMachine(call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ").orEmpty())
+            service.machines.complete(call.parameters["id"]!!, call.receive(), machine.id)
             call.respond(HttpStatusCode.NoContent)
         }
 
@@ -403,7 +404,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
                     val projectId = args.str("project_id") ?: service.store.list("project", principal.orgId).first().id
                     when (name) {
                         "launch_agent" -> runtime.launch(principal, projectId, args.str("config"), args.str("profile"), args.str("message").orEmpty())
-                        "list_agents" -> jsonOf("agents" to service.store.list("agent", projectId = projectId).map { it.data })
+                        "list_agents" -> {
+                            service.project(principal, projectId)
+                            jsonOf("agents" to service.store.list("agent", projectId = projectId).map { it.data })
+                        }
                         "resolve_interaction" -> runtime.resolveInteraction(principal, projectId, args.str("interaction_id")!!, args.bool("approved"), args.str("answer"))
                         else -> jsonOf("error" to "unknown tool")
                     }

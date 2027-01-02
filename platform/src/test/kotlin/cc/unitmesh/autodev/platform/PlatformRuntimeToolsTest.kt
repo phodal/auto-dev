@@ -114,7 +114,7 @@ class PlatformRuntimeToolsTest {
             authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"slackbot","kind":"slack_thread","settings":{"signing_secret":"slack-secret","profile_id":""}}""").bodyAsText()
         ).jsonObject
         val slackBody = """{"config":"${config.str("id")}","event":{"text":"from slack","user":"U9"}}"""
-        val timestamp = "1700000000"
+        val timestamp = (System.currentTimeMillis() / 1000).toString()
         val slack = client.post("/api/v1/orgs/$org/projects/$project/integrations/${integration.str("id")}/events") {
             header("X-Slack-Request-Timestamp", timestamp)
             header("X-Slack-Signature", "v0=" + hmacSha256Hex("slack-secret", "v0:$timestamp:$slackBody"))
@@ -125,12 +125,15 @@ class PlatformRuntimeToolsTest {
         assertTrue(slack.bodyAsText().contains("agt"))
 
         val github = platformJson.parseToJsonElement(
-            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"reviews","kind":"github_pr","settings":{}}""").bodyAsText()
+            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"reviews","kind":"github_pr","settings":{"signing_secret":"github-secret"}}""").bodyAsText()
         ).jsonObject
-        val gh = authed(
-            "/api/v1/orgs/$org/projects/$project/integrations/${github.str("id")}/events",
-            """{"config":"${config.str("id")}","pull_request":{"title":"Review me"},"sender":{"login":"octo"}}""",
-        )
+        val githubBody = """{"config":"${config.str("id")}","pull_request":{"title":"Review me"},"sender":{"login":"octo"}}"""
+        val gh = client.post("/api/v1/orgs/$org/projects/$project/integrations/${github.str("id")}/events") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header("X-Hub-Signature-256", "sha256=" + hmacSha256Hex("github-secret", githubBody))
+            contentType(ContentType.Application.Json)
+            setBody(githubBody)
+        }
         assertEquals(HttpStatusCode.OK, gh.status)
 
         runtime.close()

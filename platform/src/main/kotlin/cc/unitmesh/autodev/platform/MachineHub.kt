@@ -41,7 +41,8 @@ class MachineHub {
         check(isOnline(machineId)) { "Machine $machineId is offline" }
         val job = MachineJob(newId("job"), machineId, kind, payload)
         jobs[job.id] = job
-        pending.computeIfAbsent(machineId) { ArrayDeque() }.addLast(job)
+        val queue = pending.computeIfAbsent(machineId) { ArrayDeque() }
+        synchronized(queue) { queue.addLast(job) }
         return job
     }
 
@@ -51,13 +52,26 @@ class MachineHub {
         synchronized(queue) { return queue.removeFirstOrNull() }
     }
 
-    fun complete(jobId: String, result: JsonObject) {
+    fun drop(jobId: String) {
+        val job = jobs.remove(jobId) ?: return
+        pending[job.machineId]?.let { queue -> synchronized(queue) { queue.remove(job) } }
+        job.result.complete(buildJsonObject { put("ok", false); put("error", "Machine call cancelled") })
+    }
+
+    fun complete(jobId: String, result: JsonObject, machineId: String? = null) {
+        val job = jobs[jobId] ?: return
+        if (machineId != null && job.machineId != machineId) throw PlatformException(404, "Job not found")
         jobs.remove(jobId)?.result?.complete(result)
     }
 
     suspend fun call(machineId: String, kind: String, payload: JsonObject, timeoutMillis: Long = 60_000): JsonObject {
         val job = enqueue(machineId, kind, payload)
-        return withTimeout(timeoutMillis) { job.result.await() }
+        return try {
+            withTimeout(timeoutMillis) { job.result.await() }
+        } catch (failure: Exception) {
+            drop(job.id)
+            throw failure
+        }
     }
 
     fun snapshot(machineId: String) = buildJsonObject {

@@ -28,6 +28,11 @@ import java.util.Base64
 
 /** Outbound machine daemon. It dials the platform and never requires an inbound port. */
 suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShell: Boolean) {
+    val endpoint = java.net.URI(baseUrl)
+    val loopback = endpoint.host in setOf("127.0.0.1", "localhost", "[::1]")
+    require(endpoint.scheme == "https" || (endpoint.scheme == "http" && loopback)) {
+        "Machine credentials require HTTPS except on loopback"
+    }
     val client = HttpClient(CIO)
     val files = JvmFileOperations(workspace)
     val search = JvmSearchOperations(workspace)

@@ -22,13 +22,26 @@ suspend fun platformCli(args: List<String>) {
         when (args.firstOrNull()) {
             "login" -> {
                 val base = args.getOrElse(1) { "http://127.0.0.1:8080" }
+                val endpoint = java.net.URI(base)
+                val loopback = endpoint.host in setOf("127.0.0.1", "localhost", "[::1]")
+                require(endpoint.scheme == "https" || (endpoint.scheme == "http" && loopback)) {
+                    "Platform login requires HTTPS except on loopback"
+                }
                 val email = args.getOrNull(2) ?: run { print("email: "); readln() }
                 val password = args.getOrNull(3) ?: run { print("password: "); readln() }
-                val body = client.post("$base/api/v1/login") {
+                val response = client.post("$base/api/v1/login") {
                     contentType(ContentType.Application.Json)
-                    setBody("""{"email":"$email","password":"$password"}""")
-                }.bodyAsText()
+                    setBody(platformJson.encodeToString(kotlinx.serialization.json.JsonObject.serializer(), jsonOf("email" to email, "password" to password)))
+                }
+                val body = response.bodyAsText()
+                require(response.status.value in 200..299) { "Login failed" }
                 Files.writeString(config, """{"base":"$base","login":$body}""")
+                runCatching {
+                    Files.setPosixFilePermissions(config, setOf(
+                        java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                        java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+                    ))
+                }
                 println(body)
             }
             "launch" -> {

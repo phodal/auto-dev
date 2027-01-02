@@ -44,8 +44,10 @@ object Integrations {
         else -> IntegrationEvent(body.str("text") ?: body.str("message") ?: body.toString(), body.obj("actor"), "custom")
     }
 
-    fun verifySlack(secret: String, timestamp: String?, signature: String?, body: String): Boolean {
+    fun verifySlack(secret: String, timestamp: String?, signature: String?, body: String, nowSeconds: Long = System.currentTimeMillis() / 1000): Boolean {
         if (timestamp.isNullOrBlank() || signature.isNullOrBlank()) return false
+        val stamped = timestamp.toLongOrNull() ?: return false
+        if (kotlin.math.abs(nowSeconds - stamped) > 60 * 5) return false
         val expected = "v0=" + hmacSha256Hex(secret, "v0:$timestamp:$body")
         return signature == expected
     }

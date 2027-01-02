@@ -177,12 +177,15 @@ class PlatformRemainingTest {
         assertEquals("canceled", store.get("input", "later1")!!.data.str("state"))
 
         val custom = platformJson.parseToJsonElement(
-            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"custombot","kind":"custom","settings":{}}""").bodyAsText()
+            authed("/api/v1/orgs/$org/projects/$project/integrations", """{"name":"custombot","kind":"custom","settings":{"signing_secret":"custom-secret"}}""").bodyAsText()
         ).jsonObject
-        val customEvent = authed(
-            "/api/v1/orgs/$org/projects/$project/integrations/${custom.str("id")}/events",
-            """{"config":"${config.str("id")}","text":"from custom","actor":{"display_name":"Casey","provider":"custom","provider_user_id":"c1"}}""",
-        )
+        val customBody = """{"config":"${config.str("id")}","text":"from custom","actor":{"display_name":"Casey","provider":"custom","provider_user_id":"c1"}}"""
+        val customEvent = client.post("/api/v1/orgs/$org/projects/$project/integrations/${custom.str("id")}/events") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            header("X-Hub-Signature-256", "sha256=" + hmacSha256Hex("custom-secret", customBody))
+            contentType(ContentType.Application.Json)
+            setBody(customBody)
+        }
         assertEquals(HttpStatusCode.OK, customEvent.status)
 
         val machine = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/machines", """{"name":"temp"}""").bodyAsText()).jsonObject
