@@ -33,6 +33,20 @@ application {
     applicationName = "autodev3"
     mainClass.set("cc.unitmesh.autodev.cli.CliKt")
 }
+// JDK 17 decodes argv before main(). Minimal Linux environments may omit all locale settings.
+tasks.named<org.gradle.jvm.application.tasks.CreateStartScripts>("startScripts") {
+    doLast {
+        val script = unixScript.readText()
+        val shebang = script.substringBefore('\n')
+        val fallback = """
+            if [ -z "${'$'}LC_ALL${'$'}LC_CTYPE${'$'}LANG" ] && [ "${'$'}(uname -s)" = Linux ]; then
+                export LC_CTYPE=C.UTF-8
+            fi
+        """.trimIndent()
+        unixScript.writeText("$shebang\n$fallback\n" + script.substringAfter('\n'))
+    }
+}
+
 distributions.main {
     contents {
         from(rootProject.file("NOTICE.md"))
