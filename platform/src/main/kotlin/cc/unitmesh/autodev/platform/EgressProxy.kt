@@ -154,8 +154,8 @@ class EgressProxy(
         val secrets = injected.flatMap { it.forms }
         fun hits(text: String?): Boolean {
             if (text.isNullOrEmpty()) return false
-            val decoded = percentDecode(text)
-            val formDecoded = percentDecode(text.replace('+', ' '))
+            val decoded = percentDecode(text, plusAsSpace = false)
+            val formDecoded = percentDecode(text, plusAsSpace = true)
             return secrets.any { secret ->
                 secret.isNotEmpty() && (
                     text.contains(secret) || decoded.contains(secret) || formDecoded.contains(secret) ||
@@ -389,7 +389,7 @@ private fun percentEncodeAll(text: String, uppercase: Boolean): String = buildSt
     }
 }
 
-internal fun percentDecode(text: String): String {
+internal fun percentDecode(text: String, plusAsSpace: Boolean = false): String {
     val out = StringBuilder(text.length)
     val bytes = java.io.ByteArrayOutputStream()
     fun flushBytes() {
@@ -409,7 +409,7 @@ internal fun percentDecode(text: String): String {
             }
         }
         flushBytes()
-        out.append(if (ch == '+') ' ' else ch)
+        out.append(if (plusAsSpace && ch == '+') ' ' else ch)
         i++
     }
     flushBytes()
@@ -482,17 +482,31 @@ private fun String.withoutInjectedSecrets(secrets: Collection<String>, replaceme
 internal fun redactSecret(text: String, secret: String, replacement: String): String {
     if (secret.isEmpty()) return text
     var next = text.replace(secret, replacement)
-    encodedSecretForms(secret).forEach { encoded ->
-        next = encodedSecretRegex(encoded).replace(next, replacement)
-    }
+    next = secretMatchRegex(secret, plusAsSpace = false).replace(next, replacement)
+    next = secretMatchRegex(secret, plusAsSpace = true).replace(next, replacement)
     return next
 }
 
 internal fun containsEncodedSecret(text: String, secret: String): Boolean =
-    encodedSecretForms(secret).any { encoded -> encodedSecretRegex(encoded).containsMatchIn(text) }
+    secretMatchRegex(secret, plusAsSpace = false).containsMatchIn(text) ||
+        secretMatchRegex(secret, plusAsSpace = true).containsMatchIn(text)
 
-private fun encodedSecretForms(secret: String): List<String> =
-    listOf(encodeUrlComponent(secret), formEncode(secret)).filter { it != secret }.distinct()
+private fun secretMatchRegex(secret: String, plusAsSpace: Boolean): Regex {
+    val pattern = buildString {
+        secret.forEach { ch ->
+            append("(?:")
+            append(Regex.escape(ch.toString()))
+            val encoded = encodeUrlComponent(ch.toString())
+            if (encoded != ch.toString()) {
+                append('|')
+                append(encodedSecretRegex(encoded).pattern)
+            }
+            if (plusAsSpace && ch == ' ') append("|\\+")
+            append(')')
+        }
+    }
+    return Regex(pattern)
+}
 
 private fun encodedSecretRegex(encoded: String): Regex {
     val pattern = buildString {

@@ -69,6 +69,14 @@ class PlatformRuntime(
     private val meterAdmissionLocks = ConcurrentHashMap<String, Mutex>()
     /** Test seam: throw while publishing this request so maintenance isolation can be asserted. */
     internal var failPublicationFor: String? = null
+    /** Test seam: fail durable submission before the request enters the inbox. */
+    internal var failSubmitBeforeAdmission: Boolean = false
+    /** Test seam: drop in-memory meter state to simulate a process restart. */
+    internal fun resetMeteringForTest() {
+        meterQueues.clear()
+        meteredUsage.clear()
+        meterAdmissionLocks.clear()
+    }
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -393,6 +401,7 @@ class PlatformRuntime(
         val view = meterAdmissionLocks.computeIfAbsent(agent.id) { Mutex() }.withLock {
             enqueueMeterRequest(agent.id, requestId)
             try {
+                if (failSubmitBeforeAdmission) error("submit failed before admission")
                 supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1695,10 +1704,6 @@ class PlatformRuntime(
 
     private fun abandonUnadmittedRequest(agentId: String, requestId: String) {
         dequeueMeterRequest(agentId, requestId)
-        val input = service.store.get("input", requestId) ?: return
-        if (input.data.str("state") == "queued") {
-            service.store.delete("input", requestId)
-        }
     }
 
     private suspend fun enqueueMeterRequest(agentId: String, requestId: String) {
@@ -1755,9 +1760,9 @@ class PlatformRuntime(
 
     private suspend fun rebuildMeterQueue(agentId: String): List<String> {
         val pending = service.store.listWhere(
-            "input", equals = mapOf("agent_id" to agentId), states = setOf("delivered"),
+            "input", equals = mapOf("agent_id" to agentId), states = setOf("delivered", "queued"),
         ).filter { input ->
-            !meterRequestFinished(input) && sessions.inboxEntry(agentId, input.id)?.finished != true
+            !meterRequestFinished(input) && sessions.inboxEntry(agentId, input.id)?.let { !it.finished } == true
         }
         return pending.map { input ->
             input.id to (sessions.inboxEntry(agentId, input.id)?.position ?: input.updatedAt)
