@@ -309,15 +309,18 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val integration = service.store.get("integration", call.parameters["id"]!!) ?: throw PlatformException(404, "Integration not found")
             val raw = call.receiveText()
             val secret = integration.data.obj("settings")?.str("signing_secret")
-            if (!secret.isNullOrBlank()) {
-                val signature = call.request.header("X-Hub-Signature-256") ?: call.request.header("X-Slack-Signature") ?: call.request.header("X-Signature-Ed25519")
+            val body = platformJson.parseToJsonElement(raw).jsonObject
+            if (!secret.isNullOrBlank() && integration.data.str("kind") in setOf("slack_thread", "slack")) {
+                val ok = Integrations.verifySlack(secret, call.request.header("X-Slack-Request-Timestamp"), call.request.header("X-Slack-Signature"), raw)
+                if (!ok) throw PlatformException(401, "Invalid Slack signature")
+            } else if (!secret.isNullOrBlank()) {
+                val signature = call.request.header("X-Hub-Signature-256") ?: call.request.header("X-Signature-Ed25519")
                 val expected = "sha256=" + hmacSha256Hex(secret, raw)
                 if (signature != expected && signature != hmacSha256Hex(secret, raw)) throw PlatformException(401, "Invalid integration signature")
             }
-            val body = platformJson.parseToJsonElement(raw).jsonObject
-            val text = body.str("text") ?: body.str("message") ?: body.toString()
+            val parsed = Integrations.parse(integration.data.str("kind") ?: "custom", body)
             val principal = Principal("org", integration.orgId!!, integration.orgId, null, "admin")
-            val launched = runtime.launch(principal, integration.projectId!!, body.str("config"), body.str("profile") ?: integration.data.obj("settings")?.str("profile_id"), text)
+            val launched = runtime.launch(principal, integration.projectId!!, body.str("config"), body.str("profile") ?: integration.data.obj("settings")?.str("profile_id"), parsed.text, parsed.actor)
             call.respond(launched)
         }
         post("/api/v1/orgs/{org}/projects/{project}/actors") {

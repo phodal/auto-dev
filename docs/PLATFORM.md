@@ -61,6 +61,10 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
 
+`run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。
+
+Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。
+
 ## 验收范围
 
 `:platform:test` 覆盖初始化、密钥不回显、配置编译、机器握手、MCP 列表和 SSRF 拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，Bedrock 由平台注入 Converse + SigV4 流。

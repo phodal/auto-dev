@@ -1,0 +1,81 @@
+package cc.unitmesh.autodev.platform
+
+import kotlinx.serialization.json.JsonObject
+import java.io.BufferedWriter
+import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.concurrent.thread
+
+data class LiveProcess(
+    val id: String,
+    val agentId: String,
+    val command: String,
+    val process: Process,
+    val output: StringBuilder = StringBuilder(),
+    val stdin: BufferedWriter? = process.outputStream.bufferedWriter(),
+    @Volatile var state: String = "running",
+    @Volatile var exitCode: Int? = null,
+)
+
+/** Tracks background commands started by platform agents. */
+class ProcessHub {
+    private val processes = ConcurrentHashMap<String, LiveProcess>()
+
+    fun start(agentId: String, command: String, workspace: Path): LiveProcess {
+        val process = ProcessBuilder("/bin/bash", "--noprofile", "--norc", "-c", command)
+            .directory(workspace.toFile())
+            .redirectErrorStream(true)
+            .start()
+        val live = LiveProcess(newId("prc"), agentId, command, process)
+        processes[live.id] = live
+        thread(name = "autodev-proc-${live.id}", isDaemon = true) {
+            process.inputStream.bufferedReader().use { reader ->
+                val buffer = CharArray(1024)
+                while (true) {
+                    val read = reader.read(buffer)
+                    if (read < 0) break
+                    synchronized(live.output) { live.output.append(buffer, 0, read) }
+                }
+            }
+            live.exitCode = process.waitFor()
+            live.state = if (live.exitCode == 0) "exited" else "failed"
+        }
+        return live
+    }
+
+    fun get(processId: String) = processes[processId] ?: throw PlatformException(404, "Process not found")
+
+    fun snapshot(live: LiveProcess, offset: Int = 0): JsonObject {
+        val text = synchronized(live.output) { live.output.toString() }
+        val slice = if (offset in 0..text.length) text.substring(offset) else text
+        return jsonOf(
+            "process_id" to live.id,
+            "agent_id" to live.agentId,
+            "state" to live.state,
+            "exit_code" to live.exitCode,
+            "output" to slice.take(16_384),
+            "next_offset" to text.length,
+        )
+    }
+
+    fun write(processId: String, data: String) {
+        val live = get(processId)
+        if (live.state != "running") throw PlatformException(409, "Process is not running")
+        live.stdin?.apply { write(data); flush() }
+    }
+
+    fun stop(processId: String, terminate: Boolean) {
+        val live = get(processId)
+        if (terminate) live.process.destroyForcibly() else live.process.destroy()
+        live.state = "killed"
+    }
+
+    fun list(agentId: String) = processes.values.filter { it.agentId == agentId }.map { snapshot(it) }
+
+    fun watch(processId: String, pattern: String): JsonObject {
+        val live = get(processId)
+        val text = synchronized(live.output) { live.output.toString() }
+        val matches = text.lineSequence().filter { Regex(pattern).containsMatchIn(it) }.take(20).toList()
+        return jsonOf("process_id" to processId, "matches" to matches, "state" to live.state)
+    }
+}

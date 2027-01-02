@@ -103,7 +103,7 @@ class PlatformTools(
             runtime.writeProcess(args.str("process_id") ?: error("process_id is required"), args.str("data").orEmpty())
         })
         add("watch_process", Effect.READ, platformTool("watch_process", "Watch process output") { args ->
-            runtime.processState(args.str("process_id") ?: error("process_id is required"))
+            runtime.watchProcess(args.str("process_id") ?: error("process_id is required"), args.str("pattern") ?: ".")
         })
         add("stop_process", Effect.PROCESS, platformTool("stop_process", "Stop a background process") { args ->
             runtime.stopProcess(args.str("process_id") ?: error("process_id is required")); "stopped"

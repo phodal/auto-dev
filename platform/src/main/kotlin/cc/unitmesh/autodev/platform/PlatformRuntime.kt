@@ -35,7 +35,7 @@ class PlatformRuntime(
 ) : HostFactory, AutoCloseable {
     val supervisor = SessionSupervisor(sessions, this)
     private val tools by lazy { PlatformTools(service, this, http) }
-    private val processes = ConcurrentHashMap<String, JsonObject>()
+    private val processes = ProcessHub()
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
 
     suspend fun launch(principal: Principal, projectId: String, configId: String?, profileId: String?, message: String, actor: JsonObject? = null): JsonObject {
@@ -243,25 +243,38 @@ class PlatformRuntime(
     }
 
     suspend fun runCommand(agent: Record, args: JsonObject): String {
-        val machineId = args.str("machine_id") ?: listMachines(agent).singleOrNull()?.str("machine_id")
+        val machineId = args.str("machine_id")
+            ?: agent.data.str("current_machine_id")
+            ?: listMachines(agent).singleOrNull()?.str("machine_id")
             ?: throw PlatformException(400, "machine_id is required")
+        val bound = listMachines(agent).any { it.str("machine_id") == machineId }
+        if (!bound) throw PlatformException(404, "Machine is not bound")
         val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
+        if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id)) {
+            throw PlatformException(409, "Machine $machineId is offline")
+        }
+        val command = args.str("command") ?: error("command is required")
+        val waitMs = args.long("wait_ms") ?: 5_000
+        if (machine.data.str("source_kind") != "byo") {
+            val live = processes.start(agent.id, command, Path.of(machine.data.str("workspace")!!))
+            if (waitMs > 0) waitUntil(waitMs, 50) { live.state != "running" }
+            return processes.snapshot(live).toString()
+        }
         val env = machineEnv(machine.id, machine, true)
         val processId = newId("prc")
         val output = StringBuilder()
-        val code = env.process?.run(args.str("command") ?: error("command is required"), 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal()), { output.append(it) })
-        val result = jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString().take(16_384), "agent_id" to agent.id)
-        processes[processId] = result
-        return result.toString()
+        val code = env.process?.run(command, 30.0, cc.unitmesh.autodev.coding.tools.OperationContext(processId, cc.unitmesh.autodev.ai.AbortSignal()), { output.append(it) })
+        return jsonOf("process_id" to processId, "state" to "exited", "exit_code" to code, "output" to output.toString().take(16_384), "agent_id" to agent.id).toString()
     }
 
-    fun processState(processId: String) = processes[processId]?.toString() ?: throw PlatformException(404, "Process not found")
+    fun processState(processId: String) = processes.snapshot(processes.get(processId)).toString()
     fun writeProcess(processId: String, data: String): String {
-        processes[processId] ?: throw PlatformException(404, "Process not found")
+        processes.write(processId, data)
         return "accepted ${data.length} bytes"
     }
-    fun stopProcess(processId: String) { processes.remove(processId) }
-    fun listProcesses(agent: Record) = processes.values.filter { it.str("agent_id") == agent.id }
+    fun stopProcess(processId: String) { processes.stop(processId, terminate = true) }
+    fun listProcesses(agent: Record) = processes.list(agent.id)
+    fun watchProcess(processId: String, pattern: String) = processes.watch(processId, pattern).toString()
 
     suspend fun spawn(parent: Record, compiled: CompiledAgentConfig, key: String, task: String): String {
         val spec = compiled.subagents[key]?.jsonObject ?: throw PlatformException(400, "Unknown subagent $key")
