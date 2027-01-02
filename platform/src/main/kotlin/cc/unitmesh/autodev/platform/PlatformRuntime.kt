@@ -1238,8 +1238,11 @@ class PlatformRuntime(
         return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config), compiled).second
     }
 
-    suspend fun postIntegration(integration: Record, text: String): String =
-        deliverIntegration(service, http, integration, text)
+    suspend fun postIntegration(
+        integration: Record,
+        text: String,
+        agent: Record? = null,
+    ): String = deliverIntegration(service, http, integration, text, agent?.let(::compiledOf))
 
     fun event(projectId: String, agentId: String, kind: String, payload: JsonObject) {
         val agent = service.store.get("agent", agentId)

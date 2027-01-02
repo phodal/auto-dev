@@ -161,6 +161,7 @@ class PlatformOutboundIntegrationTest {
                     runBlocking { fixture.runtime.postIntegration(integration, "hello") }
                 }
                 assertEquals(403, denied.status)
+                assertTrue(denied.message!!.contains("api_base"), denied.message)
             }
         }
     }
@@ -197,6 +198,25 @@ class PlatformOutboundIntegrationTest {
                 assertTrue(result.toString().contains("delivered"), result.toString())
                 assertTrue(fake.slackBody.get().contains("from-tool"))
                 assertTrue(fixture.store.events(integration.id).any { it.second.str("event_kind") == "integration_post" })
+
+                val restricted = fixture.service.createConfig(
+                    fixture.owner, fixture.project,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"int__slackbot__post_message":{}},"egress":{"allowed_hosts":["slack.com"]}}""",
+                    "json",
+                )
+                val restrictedLaunch = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, restricted.str("id"), null, "") }
+                val restrictedAgent = fixture.store.get("agent", restrictedLaunch.str("id")!!)!!
+                val restrictedCompiled = compileAgentConfig(parseConfigSource(restricted.str("source")!!, "json"))
+                val restrictedTools = runBlocking {
+                    PlatformTools(fixture.service, fixture.runtime, HttpFetch(true)).registrations(restrictedAgent, restrictedCompiled)
+                }
+                val restrictedTool = restrictedTools.single { it.tool.name == "int__slackbot__post_message" }.tool
+                val blocked = runBlocking {
+                    restrictedTool.execute("call-2", jsonOf("text" to "blocked"), cc.unitmesh.autodev.ai.AbortSignal()) { }
+                }
+                assertTrue(blocked.isError, blocked.toString())
+                assertTrue(blocked.toString().contains("allowlist"), blocked.toString())
+                assertFalse(fake.slackBody.get().contains("blocked"))
             }
         }
     }

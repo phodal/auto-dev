@@ -15,12 +15,12 @@ private fun openApiDocument(): JsonObject = buildJsonObject {
     put("info", jsonOf(
         "title" to "AutoDev Platform API",
         "version" to "4.0.0",
-        "description" to "Public HTTP API for the AutoDev 4 managed agent control plane.",
+        "description" to "AutoDev 4 托管 Agent 控制面的公开 HTTP API。",
     ))
     put("servers", buildJsonArray { add(jsonOf("url" to "/")) })
     put("tags", buildJsonArray {
         listOf("auth", "agents", "machines", "tools", "integrations", "secrets", "orgs", "daemon", "mcp", "health")
-            .forEach { add(JsonPrimitive(it)) }
+            .forEach { add(jsonOf("name" to it)) }
     })
     put("paths", openApiPaths())
     put("components", buildJsonObject {
@@ -33,103 +33,103 @@ private fun openApiDocument(): JsonObject = buildJsonObject {
 }
 
 private fun openApiPaths(): JsonObject = buildJsonObject {
-    path("/healthz", get = op("Liveness probe", tag = "health", secured = false, response = "text"))
-    path("/readyz", get = op("Readiness probe", tag = "health", secured = false, response = "text"))
-    path("/metrics", get = op("Prometheus-style process metrics", tag = "health", secured = false, response = "text"))
-    path("/api/openapi.json", get = op("OpenAPI document", tag = "health", secured = false, response = "OpenApiDocument"))
-    path("/", get = op("Console HTML", tag = "health", secured = false, response = "html"))
-    path("/console", get = op("Console HTML", tag = "health", secured = false, response = "html"))
+    path("/healthz", get = op("存活探测", tag = "health", secured = false, response = "text"))
+    path("/readyz", get = op("就绪探测", tag = "health", secured = false, response = "text"))
+    path("/metrics", get = op("进程指标", tag = "health", secured = false, response = "text"))
+    path("/api/openapi.json", get = op("OpenAPI 文档", tag = "health", secured = false, response = "OpenApiDocument"))
+    path("/", get = op("控制台页面", tag = "health", secured = false, response = "html"))
+    path("/console", get = op("控制台页面", tag = "health", secured = false, response = "html"))
 
-    path("/api/v1/bootstrap", post = op("Bootstrap the first organization", tag = "auth", secured = false, request = "BootstrapRequest", response = "Session"))
-    path("/api/v1/login", post = op("Login", tag = "auth", secured = false, request = "LoginRequest", response = "Session"))
-    path("/api/v1/me", get = op("Current principal", tag = "auth", response = "Principal"))
-    path("/api/v1/me/api-keys", post = op("Issue a personal API key", tag = "auth", request = "ApiKeyRequest", response = "ApiKey"))
-    path("/api/v1/provider-catalog", get = op("Built-in model provider catalog", tag = "auth", secured = false, response = "object"))
+    path("/api/v1/bootstrap", post = op("初始化首个组织", tag = "auth", secured = false, request = "BootstrapRequest", response = "Session"))
+    path("/api/v1/login", post = op("登录", tag = "auth", secured = false, request = "LoginRequest", response = "Session"))
+    path("/api/v1/me", get = op("当前主体", tag = "auth", response = "Principal"))
+    path("/api/v1/me/api-keys", post = op("签发个人 API Key", tag = "auth", request = "ApiKeyRequest", response = "ApiKey"))
+    path("/api/v1/provider-catalog", get = op("内置模型供应商目录", tag = "auth", secured = false, response = "object"))
 
-    path("/api/v1/orgs", post = op("Create an organization", tag = "orgs", request = "NameRequest", response = "Organization"))
+    path("/api/v1/orgs", post = op("创建组织", tag = "orgs", request = "NameRequest", response = "Organization"))
     path("/api/v1/orgs/{org}/projects",
-        get = op("List projects", tag = "orgs", response = "Project", array = true, params = listOf("org")),
-        post = op("Create a project", tag = "orgs", request = "ProjectRequest", response = "Project", params = listOf("org")),
+        get = op("列出项目", tag = "orgs", response = "Project", array = true, params = listOf("org")),
+        post = op("创建项目", tag = "orgs", request = "ProjectRequest", response = "Project", params = listOf("org")),
     )
-    path("/api/v1/orgs/{org}/projects/{project}/repo", post = op("Set the project source repository", tag = "orgs", request = "RepoRequest", response = "Project", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/invitations", post = op("Invite a member", tag = "orgs", request = "InviteRequest", response = "Invitation", params = listOf("org")))
-    path("/api/v1/invitations/{id}/accept", post = op("Accept an invitation", tag = "orgs", response = "Invitation", params = listOf("id")))
-    path("/api/v1/invitations/{id}/redeem", post = op("Redeem an invitation", tag = "auth", secured = false, request = "RedeemRequest", response = "Session", params = listOf("id")))
-    path("/api/v1/orgs/{org}/api-keys", post = op("Issue an organization API key", tag = "auth", request = "ApiKeyRequest", response = "ApiKey", params = listOf("org")))
-    path("/api/v1/orgs/{org}/members", get = op("List organization members", tag = "orgs", response = "Member", array = true, params = listOf("org")))
-    path("/api/v1/orgs/{org}/usage", get = op("List usage records", tag = "orgs", response = "object", array = true, params = listOf("org")))
-    path("/api/v1/orgs/{org}/otel-exporters", post = op("Register an OTEL exporter", tag = "orgs", request = "OtelRequest", response = "object", params = listOf("org")))
+    path("/api/v1/orgs/{org}/projects/{project}/repo", post = op("设置项目源仓库", tag = "orgs", request = "RepoRequest", response = "Project", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/invitations", post = op("邀请成员", tag = "orgs", request = "InviteRequest", response = "Invitation", params = listOf("org")))
+    path("/api/v1/invitations/{id}/accept", post = op("接受邀请", tag = "orgs", response = "Invitation", params = listOf("id")))
+    path("/api/v1/invitations/{id}/redeem", post = op("兑换邀请", tag = "auth", secured = false, request = "RedeemRequest", response = "Session", params = listOf("id")))
+    path("/api/v1/orgs/{org}/api-keys", post = op("签发组织 API Key", tag = "auth", request = "ApiKeyRequest", response = "ApiKey", params = listOf("org")))
+    path("/api/v1/orgs/{org}/members", get = op("列出组织成员", tag = "orgs", response = "Member", array = true, params = listOf("org")))
+    path("/api/v1/orgs/{org}/usage", get = op("列出用量记录", tag = "orgs", response = "object", array = true, params = listOf("org")))
+    path("/api/v1/orgs/{org}/otel-exporters", post = op("登记 OTEL 导出器", tag = "orgs", request = "OtelRequest", response = "object", params = listOf("org")))
 
     path("/api/v1/orgs/{org}/secrets",
-        get = op("List secrets", tag = "secrets", response = "Secret", array = true, params = listOf("org")),
-        post = op("Create a secret", tag = "secrets", request = "SecretCreateRequest", response = "Secret", params = listOf("org")),
+        get = op("列出密钥", tag = "secrets", response = "Secret", array = true, params = listOf("org")),
+        post = op("创建密钥", tag = "secrets", request = "SecretCreateRequest", response = "Secret", params = listOf("org")),
     )
-    path("/api/v1/orgs/{org}/secrets/{id}", post = op("Update secret allowed_hosts", tag = "secrets", request = "SecretUpdateRequest", response = "Secret", params = listOf("org", "id")))
-    path("/api/v1/orgs/{org}/secrets/{id}/rotate", post = op("Rotate a secret value", tag = "secrets", request = "SecretRotateRequest", response = "Secret", params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/secrets/{id}", post = op("更新密钥 allowed_hosts", tag = "secrets", request = "SecretUpdateRequest", response = "Secret", params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/secrets/{id}/rotate", post = op("轮换密钥值", tag = "secrets", request = "SecretRotateRequest", response = "Secret", params = listOf("org", "id")))
 
-    path("/api/v1/orgs/{org}/model-providers", post = op("Create a model provider", tag = "orgs", request = "ProviderRequest", response = "Provider", params = listOf("org")))
-    path("/api/v1/orgs/{org}/model-providers/{id}/models", post = op("Register a provider model", tag = "orgs", request = "NameRequest", response = "object", params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/model-providers", post = op("创建模型供应商", tag = "orgs", request = "ProviderRequest", response = "Provider", params = listOf("org")))
+    path("/api/v1/orgs/{org}/model-providers/{id}/models", post = op("登记供应商模型", tag = "orgs", request = "NameRequest", response = "object", params = listOf("org", "id")))
 
     path("/api/v1/orgs/{org}/machines",
-        get = op("List machines", tag = "machines", response = "Machine", array = true, params = listOf("org")),
-        post = op("Register a BYO machine", tag = "machines", request = "NameRequest", response = "Machine", params = listOf("org")),
+        get = op("列出机器", tag = "machines", response = "Machine", array = true, params = listOf("org")),
+        post = op("登记自带机器", tag = "machines", request = "NameRequest", response = "Machine", params = listOf("org")),
     )
-    path("/api/v1/orgs/{org}/machines/{id}/disable", post = op("Disable a machine", tag = "machines", response = "Machine", params = listOf("org", "id")))
-    path("/api/v1/orgs/{org}/machine-pools", post = op("Create a machine pool", tag = "machines", request = "MachinePoolRequest", response = "MachinePool", params = listOf("org")))
-    path("/api/v1/orgs/{org}/projects/{project}/grants", post = op("Grant a resource to a project", tag = "orgs", request = "GrantRequest", response = "Grant", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/skills", post = op("Create a skill", tag = "orgs", request = "SkillRequest", response = "Skill", params = listOf("org")))
-    path("/api/v1/orgs/{org}/skills/{id}", post = op("Update a skill", tag = "orgs", request = "SkillUpdateRequest", response = "Skill", params = listOf("org", "id")))
-    path("/api/v1/orgs/{org}/skills/{id}/revisions", get = op("List skill revisions", tag = "orgs", response = "object", array = true, params = listOf("org", "id")))
-    path("/api/v1/orgs/{org}/budgets", post = op("Create a budget", tag = "orgs", request = "BudgetRequest", response = "Budget", params = listOf("org")))
+    path("/api/v1/orgs/{org}/machines/{id}/disable", post = op("停用机器", tag = "machines", response = "Machine", params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/machine-pools", post = op("创建机器池", tag = "machines", request = "MachinePoolRequest", response = "MachinePool", params = listOf("org")))
+    path("/api/v1/orgs/{org}/projects/{project}/grants", post = op("向项目授予资源", tag = "orgs", request = "GrantRequest", response = "Grant", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/skills", post = op("创建技能", tag = "orgs", request = "SkillRequest", response = "Skill", params = listOf("org")))
+    path("/api/v1/orgs/{org}/skills/{id}", post = op("更新技能", tag = "orgs", request = "SkillUpdateRequest", response = "Skill", params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/skills/{id}/revisions", get = op("列出技能修订", tag = "orgs", response = "object", array = true, params = listOf("org", "id")))
+    path("/api/v1/orgs/{org}/budgets", post = op("创建预算", tag = "orgs", request = "BudgetRequest", response = "Budget", params = listOf("org")))
 
-    path("/api/v1/orgs/{org}/projects/{project}/agent-configs", post = op("Create an agent config", tag = "agents", request = "AgentConfigRequest", response = "AgentConfig", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/agent-profiles", post = op("Create an agent profile", tag = "agents", request = "AgentProfileRequest", response = "AgentProfile", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/agent-profiles/{profile}/config", post = op("Advance a profile to another config", tag = "agents", request = "ProfileConfigRequest", response = "AgentProfile", params = listOf("org", "project", "profile")))
+    path("/api/v1/orgs/{org}/projects/{project}/agent-configs", post = op("创建 Agent 配置", tag = "agents", request = "AgentConfigRequest", response = "AgentConfig", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/agent-profiles", post = op("创建 Agent 配置档", tag = "agents", request = "AgentProfileRequest", response = "AgentProfile", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/agent-profiles/{profile}/config", post = op("将配置档推进到另一份配置", tag = "agents", request = "ProfileConfigRequest", response = "AgentProfile", params = listOf("org", "project", "profile")))
 
     path("/api/v1/orgs/{org}/projects/{project}/agents",
-        get = op("List agents", tag = "agents", response = "Agent", array = true, params = listOf("org", "project")),
-        post = op("Launch an agent", tag = "agents", request = "LaunchAgentRequest", response = "Agent", params = listOf("org", "project")),
+        get = op("列出 Agent", tag = "agents", response = "Agent", array = true, params = listOf("org", "project")),
+        post = op("启动 Agent", tag = "agents", request = "LaunchAgentRequest", response = "Agent", params = listOf("org", "project")),
     )
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs", post = op("Send input", tag = "agents", request = "AgentInputRequest", response = "AgentInput", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog", get = op("List queued inputs", tag = "agents", response = "AgentInput", array = true, params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/cancel", post = op("Cancel an input", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/promote_to_steering", post = op("Promote a queued input to next_turn", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/demote_to_queued", post = op("Demote an input back to the queue", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer", post = op("Send next_turn input", tag = "agents", request = "SteerRequest", response = "AgentInput", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/capabilities", get = op("Read environment capabilities", tag = "agents", response = "object", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}", get = op("Read run completion, artifact delivery and verification facts", tag = "agents", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/reconcile", post = op("Audit an UNKNOWN or FAILED head and unblock the queue", tag = "agents", request = "ReconcileRequest", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/artifacts", post = op("Deliver a run artifact", tag = "agents", request = "ArtifactUploadRequest", response = "object", params = listOf("org", "project", "agent", "request")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/verify", post = op("Record an external verification result", tag = "agents", request = "VerifyRequest", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config", post = op("Change a running agent config", tag = "agents", request = "ChangeConfigRequest", response = "Agent", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations", get = op("List agent invocations", tag = "tools", response = "Invocation", array = true, params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations/{invocation}", get = op("Read one invocation", tag = "tools", response = "Invocation", params = listOf("org", "project", "agent", "invocation")))
-    path("/api/v1/orgs/{org}/projects/{project}/sessions/{session}/invocations", get = op("List session invocations", tag = "tools", response = "Invocation", array = true, params = listOf("org", "project", "session")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace", get = op("Read workspace status", tag = "agents", response = "Workspace", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/enter", post = op("Enter a dirty workspace", tag = "agents", request = "WorkspaceEnterRequest", response = "Workspace", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/destroy", post = op("Destroy a session workspace", tag = "agents", request = "WorkspaceDestroyRequest", response = "Workspace", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events", get = op("List agent events", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream", get = op("Stream agent events", tag = "agents", response = "text", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace", get = op("Read a turn trace", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent", "turn")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/attachments", post = op("Upload an attachment", tag = "agents", request = "ArtifactUploadRequest", response = "Attachment", params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/artifacts/{artifact}", get = op("Download an artifact", tag = "agents", response = "binary", params = listOf("org", "project", "agent", "artifact")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs", post = op("发送输入", tag = "agents", request = "AgentInputRequest", response = "AgentInput", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog", get = op("列出排队输入", tag = "agents", response = "AgentInput", array = true, params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/cancel", post = op("取消输入", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/promote_to_steering", post = op("将排队输入提升为 next_turn", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/{input}/demote_to_queued", post = op("将输入降回队列", tag = "agents", response = "AgentInput", params = listOf("org", "project", "agent", "input")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/steer", post = op("发送 next_turn 输入", tag = "agents", request = "SteerRequest", response = "AgentInput", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/capabilities", get = op("读取环境能力", tag = "agents", response = "object", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}", get = op("读取运行完成、产物交付与验证事实", tag = "agents", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/reconcile", post = op("核对 UNKNOWN 或 FAILED 队首并解除阻塞", tag = "agents", request = "ReconcileRequest", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/artifacts", post = op("交付运行产物", tag = "agents", request = "ArtifactUploadRequest", response = "object", params = listOf("org", "project", "agent", "request")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/verify", post = op("记录外部验证结果", tag = "agents", request = "VerifyRequest", response = "RunFacts", params = listOf("org", "project", "agent", "request")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config", post = op("更换运行中 Agent 的配置", tag = "agents", request = "ChangeConfigRequest", response = "Agent", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations", get = op("列出 Agent 调用", tag = "tools", response = "Invocation", array = true, params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations/{invocation}", get = op("读取一次调用", tag = "tools", response = "Invocation", params = listOf("org", "project", "agent", "invocation")))
+    path("/api/v1/orgs/{org}/projects/{project}/sessions/{session}/invocations", get = op("列出会话调用", tag = "tools", response = "Invocation", array = true, params = listOf("org", "project", "session")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace", get = op("读取工作区状态", tag = "agents", response = "Workspace", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/enter", post = op("进入脏工作区", tag = "agents", request = "WorkspaceEnterRequest", response = "Workspace", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/destroy", post = op("销毁会话工作区", tag = "agents", request = "WorkspaceDestroyRequest", response = "Workspace", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events", get = op("列出 Agent 事件", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream", get = op("订阅 Agent 事件流", tag = "agents", response = "text", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace", get = op("读取回合追踪", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent", "turn")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/attachments", post = op("上传附件", tag = "agents", request = "ArtifactUploadRequest", response = "Attachment", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/artifacts/{artifact}", get = op("下载产物", tag = "agents", response = "binary", params = listOf("org", "project", "agent", "artifact")))
 
-    path("/api/v1/orgs/{org}/projects/{project}/interactions", get = op("List interactions", tag = "tools", response = "Interaction", array = true, params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve", post = op("Resolve an interaction", tag = "tools", request = "ResolveInteractionRequest", response = "Interaction", params = listOf("org", "project", "id")))
-    path("/api/v1/orgs/{org}/projects/{project}/tool-calls", get = op("List ready custom tool calls", tag = "tools", response = "ToolCall", array = true, params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/tool-calls/{id}/result", post = op("Submit a custom tool result", tag = "tools", request = "ToolResultRequest", response = "ToolCall", params = listOf("org", "project", "id")))
-    path("/api/v1/orgs/{org}/projects/{project}/memory-stores", post = op("Create a memory store", tag = "tools", request = "NameRequest", response = "object", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/webhooks", post = op("Create an event webhook", tag = "integrations", request = "WebhookRequest", response = "Webhook", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/cron-triggers", post = op("Create a cron trigger", tag = "agents", request = "CronRequest", response = "Cron", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/integrations", post = op("Create an integration", tag = "integrations", request = "IntegrationRequest", response = "Integration", params = listOf("org", "project")))
-    path("/api/v1/orgs/{org}/projects/{project}/integrations/{id}/events", post = op("Receive a signed integration event", tag = "integrations", secured = false, request = "object", response = "Agent", params = listOf("org", "project", "id")))
-    path("/api/v1/orgs/{org}/projects/{project}/actors", post = op("Create an actor mapping", tag = "integrations", request = "ActorRequest", response = "Actor", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/interactions", get = op("列出交互", tag = "tools", response = "Interaction", array = true, params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve", post = op("处理交互", tag = "tools", request = "ResolveInteractionRequest", response = "Interaction", params = listOf("org", "project", "id")))
+    path("/api/v1/orgs/{org}/projects/{project}/tool-calls", get = op("列出待处理自定义工具调用", tag = "tools", response = "ToolCall", array = true, params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/tool-calls/{id}/result", post = op("提交自定义工具结果", tag = "tools", request = "ToolResultRequest", response = "ToolCall", params = listOf("org", "project", "id")))
+    path("/api/v1/orgs/{org}/projects/{project}/memory-stores", post = op("创建记忆库", tag = "tools", request = "NameRequest", response = "object", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/webhooks", post = op("创建事件 Webhook", tag = "integrations", request = "WebhookRequest", response = "Webhook", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/cron-triggers", post = op("创建定时触发器", tag = "agents", request = "CronRequest", response = "Cron", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/integrations", post = op("创建集成", tag = "integrations", request = "IntegrationRequest", response = "Integration", params = listOf("org", "project")))
+    path("/api/v1/orgs/{org}/projects/{project}/integrations/{id}/events", post = op("接收已签名的集成事件", tag = "integrations", secured = false, request = "object", response = "Agent", params = listOf("org", "project", "id")))
+    path("/api/v1/orgs/{org}/projects/{project}/actors", post = op("创建角色映射", tag = "integrations", request = "ActorRequest", response = "Actor", params = listOf("org", "project")))
 
-    path("/daemon/v1/connect", post = op("Machine daemon connect", tag = "daemon", request = "object", response = "DaemonConnect"))
-    path("/daemon/v1/poll", post = op("Machine daemon poll", tag = "daemon", response = "DaemonJob"))
-    path("/daemon/v1/cancel", post = op("Machine daemon cancel poll", tag = "daemon", response = "DaemonJob"))
-    path("/daemon/v1/jobs/{id}/result", post = op("Submit a daemon job result", tag = "daemon", request = "object", response = "empty", params = listOf("id")))
-    path("/mcp", post = op("Platform MCP server", tag = "mcp", request = "McpRequest", response = "McpResponse"))
+    path("/daemon/v1/connect", post = op("机器守护进程连接", tag = "daemon", request = "object", response = "DaemonConnect"))
+    path("/daemon/v1/poll", post = op("机器守护进程领取作业", tag = "daemon", response = "DaemonJob"))
+    path("/daemon/v1/cancel", post = op("机器守护进程领取取消", tag = "daemon", response = "DaemonJob"))
+    path("/daemon/v1/jobs/{id}/result", post = op("提交守护进程作业结果", tag = "daemon", request = "object", response = "empty", params = listOf("id")))
+    path("/mcp", post = op("平台 MCP 服务", tag = "mcp", request = "McpRequest", response = "McpResponse"))
 }
 
 private fun openApiSchemas(): JsonObject = buildJsonObject {
@@ -173,7 +173,7 @@ private fun openApiSchemas(): JsonObject = buildJsonObject {
     schema("AgentProfile", mapOf("id" to "string", "name" to "string", "config_id" to "string"))
     schema("LaunchAgentRequest", mapOf("config" to "string", "profile" to "string", "message" to "string", "actor" to "object"))
     schema("Agent", mapOf("id" to "string", "project_id" to "string", "state" to "string", "config_id" to "string"))
-    schema("AgentInputRequest", mapOf("request_id" to "string", "text" to "string", "delivery_mode" to "string", "attachments" to "array", "deliver_at" to "integer"))
+    schema("AgentInputRequest", mapOf("request_id" to "string", "text" to "string", "delivery_mode" to "string", "attachments" to "attachments", "deliver_at" to "integer"))
     schema("SteerRequest", mapOf("request_id" to "string", "text" to "string"), required = listOf("text"))
     schema("AgentInput", mapOf("id" to "string", "agent_id" to "string", "text" to "string", "state" to "string", "delivery_mode" to "string"))
     schema("RunFacts", mapOf("request_id" to "string", "run_completed" to "boolean", "artifact_delivered" to "boolean", "verification_passed" to "boolean", "status" to "string"))
@@ -256,10 +256,10 @@ private fun op(
             put("description", summary)
             if (response != "empty") put("content", content(response, array))
         })
-        put("400", errorResponse("Bad request"))
-        put("401", errorResponse("Unauthorized"))
-        put("403", errorResponse("Forbidden"))
-        put("404", errorResponse("Not found"))
+        put("400", errorResponse("请求无效"))
+        put("401", errorResponse("未授权"))
+        put("403", errorResponse("禁止访问"))
+        put("404", errorResponse("未找到"))
     })
 }
 
@@ -302,6 +302,7 @@ private fun kotlinx.serialization.json.JsonObjectBuilder.schema(
 
 private fun propertySchema(type: String): JsonObject = when (type) {
     "array" -> jsonOf("type" to "array", "items" to jsonOf("type" to "string"))
+    "attachments" -> jsonOf("type" to "array", "items" to jsonOf("\$ref" to "#/components/schemas/ArtifactUploadRequest"))
     "object" -> jsonOf("type" to "object", "additionalProperties" to true)
     else -> jsonOf("type" to type)
 }

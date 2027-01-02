@@ -8,9 +8,12 @@ import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class PlatformOpenApiTest {
@@ -43,6 +46,14 @@ class PlatformOpenApiTest {
         val launch = document.obj("paths")!!.obj("/api/v1/orgs/{org}/projects/{project}/agents")!!.obj("post")!!
         assertTrue(launch.obj("requestBody") != null)
         assertTrue(launch.toString().contains("LaunchAgentRequest"))
+        assertEquals("启动 Agent", launch.str("summary"))
+        val tags = document["tags"]!!.jsonArray
+        assertTrue(tags.isNotEmpty())
+        assertEquals("auth", tags.first().jsonObject.str("name"))
+        val attachments = document.obj("components")!!.obj("schemas")!!
+            .obj("AgentInputRequest")!!.obj("properties")!!.obj("attachments")!!
+        assertEquals("array", attachments.str("type"))
+        assertEquals("#/components/schemas/ArtifactUploadRequest", attachments.obj("items")!!["\$ref"]!!.jsonPrimitive.content)
         runtime.close()
         sessions.close()
         store.close()

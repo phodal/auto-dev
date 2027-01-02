@@ -28,6 +28,7 @@ internal suspend fun deliverIntegration(
     http: HttpFetch,
     integration: Record,
     text: String,
+    compiled: CompiledAgentConfig? = null,
 ): String {
     val current = service.store.get("integration", integration.id)
         ?: throw PlatformException(404, "Integration not found")
@@ -40,6 +41,7 @@ internal suspend fun deliverIntegration(
     val credential = resolveIntegrationSecret(service, current, secretId, destinationHost(kind, settings, service.allowPrivateNetwork))
     val request = buildIntegrationDelivery(kind, settings, text, credential, service.allowPrivateNetwork)
     requireSecretHost(service, current, secretId, request.host)
+    rejectAgentDisallowedHost(compiled, request.url)
     val exchange = try {
         http.exchange(
             "POST",
@@ -99,6 +101,15 @@ private fun resolveIntegrationSecret(
     }
     requireSecretHost(service, integration, secretId, host)
     return service.secretValue(orgId, secretId)
+}
+
+private fun rejectAgentDisallowedHost(compiled: CompiledAgentConfig?, url: String) {
+    val allowed = compiled?.allowedHosts.orEmpty()
+    if (allowed.isEmpty()) return
+    val host = URI(url).host?.lowercase() ?: throw PlatformException(400, "Integration destination host is required")
+    if (allowed.none { it.equals(host, ignoreCase = true) }) {
+        throw PlatformException(403, "Host is not on the allowlist")
+    }
 }
 
 private fun requireSecretHost(service: PlatformService, integration: Record, secretId: String, host: String) {
@@ -227,12 +238,27 @@ private fun officialApiBase(
 ): String {
     val override = settings.str("api_base")?.trim()?.trimEnd('/')
     if (override.isNullOrBlank()) return defaultBase
-    checkIntegrationUrl(override, allowPrivate)
+    // Reject unofficial hosts from the URL itself so allowlist failures do not depend on DNS.
+    inspectIntegrationUrl(override)
     val host = hostOfUrl(override)
-    if (host in officialHosts) return override
-    // Test fakes may point at a private address. Production must not turn adapters into an open proxy.
-    if (allowPrivate) return override
-    throw PlatformException(403, "Integration api_base host is not allowed for $family")
+    if (host !in officialHosts && !allowPrivate) {
+        throw PlatformException(403, "Integration api_base host is not allowed for $family")
+    }
+    checkIntegrationUrl(override, allowPrivate)
+    return override
+}
+
+private fun inspectIntegrationUrl(url: String) {
+    val uri = try {
+        URI(url)
+    } catch (_: Exception) {
+        throw PlatformException(400, "Integration destination URL is invalid")
+    }
+    if (uri.scheme != "http" && uri.scheme != "https") {
+        throw PlatformException(403, "Only HTTP(S) URLs are allowed")
+    }
+    if (uri.host.isNullOrBlank()) throw PlatformException(400, "Integration destination host is required")
+    if (uri.userInfo != null) throw PlatformException(403, "URL must not contain credentials")
 }
 
 private fun checkIntegrationUrl(url: String, allowPrivate: Boolean) {
@@ -240,6 +266,8 @@ private fun checkIntegrationUrl(url: String, allowPrivate: Boolean) {
         UrlPolicy.checkPublicHttp(url, allowPrivate)
     } catch (failure: IllegalArgumentException) {
         throw PlatformException(403, failure.message ?: "Integration destination is blocked")
+    } catch (failure: java.net.UnknownHostException) {
+        throw PlatformException(502, "Integration destination could not be resolved")
     }
 }
 
