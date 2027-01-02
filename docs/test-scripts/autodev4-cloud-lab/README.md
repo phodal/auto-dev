@@ -1,6 +1,8 @@
 # 在本机用 oMLX 验证会话恢复
 
-从仓库根目录运行。实验使用 [AutoDev 工作流与 Supervisor](../../CLOUD-RUNTIME.md) 的实际代码、临时 PostgreSQL、独立 JVM Worker 和本地模型。`lab.init.gradle` 只在这次调用中把 `src/` 加到 Gateway 的测试源集，并为夹具加入 Worker。不要同时在同一检出中执行其他 Gradle 构建。
+要让终端 A 发起请求、终端 B 在另一台机器审批和追问，见[多终端交接实验](HANDOFF.md)。该实验只需要服务端的 SQLite 和 oMLX，客户端通过 SSH 隧道接入。
+
+以下故障恢复实验从仓库根目录运行。实验使用 [AutoDev 工作流与 Supervisor](../../CLOUD-RUNTIME.md) 的实际代码、临时 PostgreSQL、独立 JVM Worker 和本地模型。`lab.init.gradle` 只在这次调用中把 `src/` 加到 Gateway 的测试源集，并为夹具加入 Worker。不要同时在同一检出中执行其他 Gradle 构建。
 
 ## 环境与运行
 
