@@ -176,6 +176,13 @@ class DurableWorkflow(
         save(current.copy(status = if (uncertain) RunStatus.UNKNOWN else RunStatus.CANCELLED, untilMillis = null))
     }
 
+    /** Keep an interrupted write uncertain instead of reporting a clean cancel. */
+    suspend fun abandonUnknown(): Checkpoint = store.commit(lease) {
+        val current = load()
+        if (current.status.terminal) return@commit current
+        save(current.copy(status = RunStatus.UNKNOWN, untilMillis = null))
+    }
+
     private fun DurableTransaction.enter(state: Checkpoint, next: Phase?): Checkpoint {
         if (next == null) return state.copy(status = RunStatus.COMPLETED, untilMillis = null)
         val timeout = (next as? Phase.Approval)?.timeoutMillis

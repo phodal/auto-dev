@@ -30,6 +30,7 @@ class SessionSupervisor(
     val store: SessionInboxStore,
     private val factory: HostFactory,
     private val ttlMillis: Long = DEFAULT_LEASE_TTL_MILLIS,
+    private val leaseHeartbeat: Boolean = true,
 ) {
     init { require(ttlMillis > 0) }
 
@@ -95,19 +96,27 @@ class SessionSupervisor(
     suspend fun cancel(sessionId: String, principal: String, requestId: String): SubmissionView? {
         val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
         val entry = store.inboxEntry(sessionId, requestId) ?: return null
-        return withContext(Dispatchers.IO) {
-            open(spec).use { session ->
-                val workflow = workflow(spec, session.lease, entry)
-                if (checkpoint(entry) == null) {
-                    workflow.start(buildJsonObject {
-                        put("position", entry.position)
-                        put("requestId", entry.requestId)
-                        put("specVersion", spec.version)
-                    })
+        val current = checkpoint(entry)
+        if (current?.status?.terminal == true) return view(entry)
+        store.signalCancel(sessionId, requestId)
+        return try {
+            withContext(Dispatchers.IO) {
+                open(spec).use { session ->
+                    val workflow = workflow(spec, session.lease, entry)
+                    if (checkpoint(entry) == null) {
+                        workflow.start(buildJsonObject {
+                            put("position", entry.position)
+                            put("requestId", entry.requestId)
+                            put("specVersion", spec.version)
+                        })
+                    }
+                    if (store.hasBlockingUnconfirmedReceipt(sessionId)) workflow.abandonUnknown()
+                    else workflow.cancel()
+                    view(checkNotNull(store.inboxEntry(sessionId, requestId)))
                 }
-                workflow.cancel()
-                view(checkNotNull(store.inboxEntry(sessionId, requestId)))
             }
+        } catch (_: SessionLeaseHeldException) {
+            view(checkNotNull(store.inboxEntry(sessionId, requestId)))
         }
     }
 
@@ -129,6 +138,8 @@ class SessionSupervisor(
         if (state.status != RunStatus.UNKNOWN && state.status != RunStatus.FAILED) {
             throw IllegalStateException("Only UNKNOWN or FAILED heads can be reconciled")
         }
+        val pending = store.listReceipts(sessionId)
+        val previousAudit = store.readDocument(sessionId, receiptAuditRef(sessionId))
         return withContext(Dispatchers.IO) {
             open(spec).use { session ->
                 store.commit(session.lease) {
@@ -142,11 +153,8 @@ class SessionSupervisor(
                         },
                     )
                     putDocument(
-                        DocumentRef("receipt-audit", sessionId, "session"),
-                        buildJsonObject {
-                            put("requestId", requestId)
-                            put("outcome", outcome)
-                        },
+                        receiptAuditRef(sessionId),
+                        mergeReceiptAudit(previousAudit, requestId, outcome, pending),
                     )
                     updateInbox(entry.position, finished = true)
                 }
@@ -235,6 +243,7 @@ class SessionSupervisor(
 
     private fun open(spec: SessionSpec, create: Boolean = false) = DurableSession.open(
         store, spec.binding, createIfMissing = create, owner = "supervisor-${UUID.randomUUID()}", ttlMillis = ttlMillis,
+        heartbeat = if (leaseHeartbeat) null else { { AutoCloseable { } } },
     )
 
     private suspend fun dispatch(candidate: InboxEntry): Boolean = withContext(Dispatchers.IO) {
@@ -275,8 +284,12 @@ class SessionSupervisor(
         val request = entry.requestId
         val text = checkNotNull(entry.input.string("text"))
         val previous = store.findSubmission(id, request)
-        val audited = store.readDocument(id, DocumentRef("receipt-audit", id, "session")) != null
-        if (store.hasUnconfirmedReceipt(id) && !audited) {
+        if (store.isCancelSignaled(id, request)) {
+            if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+            else workflow.cancel()
+            return
+        }
+        if (store.hasBlockingUnconfirmedReceipt(id)) {
             workflow.unknown(work)
             return
         }
@@ -293,11 +306,15 @@ class SessionSupervisor(
             return
         }
         factory.resolve(spec).use { capabilities ->
-            if (!audited && !session.canRecover(previous, capabilities.tools)) {
-                workflow.unknown(work)
-                return
+            if (!session.canRecover(previous, capabilities.tools)) {
+                val leftoversAudited = store.hasUnconfirmedReceipt(id) && !store.hasBlockingUnconfirmedReceipt(id)
+                if (!leftoversAudited) {
+                    workflow.unknown(work)
+                    return
+                }
             }
             val runtime = DurableRuntime(store, session.lease).forDelivery(request)
+            runtime.cancelRequested = { store.isCancelSignaled(id, request) }
             val host = ExecutionHost(
                 spec.binding, session.manager, capabilities.model, capabilities.stream,
                 capabilities.tools, capabilities.authorizer, session.receipts,
@@ -305,11 +322,38 @@ class SessionSupervisor(
                 durable = runtime, executionEnv = capabilities.environment,
             )
             try {
-                // prompt with the original key handles both a new delivery and a pending selected branch.
-                host.prompt(text, request)
+                coroutineScope {
+                    val prompt = async {
+                        // prompt with the original key handles both a new delivery and a pending selected branch.
+                        host.prompt(text, request)
+                    }
+                    val watch = launch {
+                        while (isActive && prompt.isActive) {
+                            if (store.isCancelSignaled(id, request)) {
+                                host.abortActive()
+                                prompt.cancel()
+                                break
+                            }
+                            delay(20)
+                        }
+                    }
+                    try {
+                        prompt.await()
+                    } catch (cancelled: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        if (!store.isCancelSignaled(id, request)) throw cancelled
+                    } finally {
+                        watch.cancel()
+                    }
+                }
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (store.hasUnconfirmedReceipt(id) && !audited) {
+                if (store.isCancelSignaled(id, request)) {
+                    if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+                    else workflow.cancel()
+                    return
+                }
+                if (store.hasBlockingUnconfirmedReceipt(id)) {
                     workflow.unknown(work)
                     throw failure
                 }
@@ -320,7 +364,14 @@ class SessionSupervisor(
                 host.close()
             }
         }
-        if (store.hasUnconfirmedReceipt(id) && !audited) {
+        if (store.isCancelSignaled(id, request)) {
+            val archived = store.findSubmission(id, request)
+            if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+            else if (archived?.string("status") == "cancelled") settle(session, workflow, work, request, archived)
+            else workflow.cancel()
+            return
+        }
+        if (store.hasBlockingUnconfirmedReceipt(id)) {
             workflow.unknown(work)
             return
         }

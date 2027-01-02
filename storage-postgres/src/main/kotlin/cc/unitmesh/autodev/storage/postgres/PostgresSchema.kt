@@ -92,5 +92,13 @@ object PostgresSchema {
         """.trimIndent(),
         "CREATE INDEX IF NOT EXISTS inbox_head ON session_inbox(session_id, position) WHERE NOT finished",
         "CREATE INDEX IF NOT EXISTS inbox_due ON session_inbox(due_at, position) WHERE NOT finished AND due_at IS NOT NULL",
+        """
+        CREATE TABLE IF NOT EXISTS session_cancel (
+          session_id TEXT NOT NULL REFERENCES sessions(session_id),
+          request_id TEXT NOT NULL,
+          requested_at BIGINT NOT NULL,
+          PRIMARY KEY (session_id, request_id)
+        )
+        """.trimIndent(),
     )
 }

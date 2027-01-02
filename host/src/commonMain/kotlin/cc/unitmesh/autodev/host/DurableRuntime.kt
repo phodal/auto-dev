@@ -21,6 +21,7 @@ class DurableRuntime(
     val sessionId get() = lease.sessionId
     internal var supervisedRequest: String? = null
         private set
+    internal var cancelRequested: (suspend () -> Boolean)? = null
 
     internal fun forDelivery(requestId: String) = apply {
         check(supervisedRequest == null)

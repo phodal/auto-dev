@@ -200,6 +200,34 @@ class PostgresDurableStore private constructor(
         }
     }
 
+    override suspend fun signalCancel(sessionId: String, requestId: String): Unit = exclusive {
+        require(sessionId.isNotBlank() && requestId.isNotBlank())
+        transaction {
+            checkNotNull(readSession(sessionId, lock = true)) { "Session not found" }
+            connection.prepareStatement(
+                """
+                INSERT INTO session_cancel(session_id, request_id, requested_at) VALUES (?, ?, ?)
+                ON CONFLICT (session_id, request_id) DO NOTHING
+                """.trimIndent()
+            ).use { statement ->
+                statement.setString(1, sessionId)
+                statement.setString(2, requestId)
+                statement.setLong(3, nowMillis())
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    override suspend fun isCancelSignaled(sessionId: String, requestId: String) = exclusive {
+        connection.prepareStatement(
+            "SELECT 1 FROM session_cancel WHERE session_id = ? AND request_id = ? LIMIT 1"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, requestId)
+            statement.executeQuery().use { rows -> rows.next() }
+        }
+    }
+
     override suspend fun acquire(sessionId: String, owner: String, ttlMillis: Long): SessionLease = exclusive {
         require(sessionId.isNotBlank() && owner.isNotBlank() && ttlMillis > 0)
         transaction {

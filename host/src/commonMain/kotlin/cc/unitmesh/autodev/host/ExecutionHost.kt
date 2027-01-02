@@ -456,8 +456,10 @@ class ExecutionHost(
     private suspend fun refuseUnknownOutcome(tool: String, args: JsonObject) {
         val runtime = durable ?: return
         if (runtime.supervisedRequest != null) {
-            if (runtime.store.hasUnconfirmedReceipt(binding.sessionId) &&
-                runtime.store.readDocument(binding.sessionId, DocumentRef("receipt-audit", binding.sessionId, "session")) == null) {
+            if (runtime.cancelRequested?.invoke() == true) {
+                throw ToolExecutionRefused("Run cancelled")
+            }
+            if (runtime.store.hasBlockingUnconfirmedReceipt(binding.sessionId)) {
                 throw ToolExecutionRefused("Reconcile the outstanding operation before writing again.")
             }
             return
@@ -711,6 +713,13 @@ class ExecutionHost(
     suspend fun stop(expected: Attempt): Boolean = control.withLock {
         val run = active ?: return@withLock false
         if (run.attempt != expected) return@withLock false
+        run.signal.abort()
+        true
+    }
+
+    /** Abort the in-flight prompt so a durable cancel signal can settle at the next boundary. */
+    suspend fun abortActive(): Boolean = control.withLock {
+        val run = active ?: return@withLock false
         run.signal.abort()
         true
     }
