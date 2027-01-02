@@ -29,6 +29,48 @@ class ContextEngineTest {
     )
 
     @Test
+    fun memoraQueryKeepsHanUnigramsAndPorterStems() {
+        val query = memoraQuery("浏览器里查看 installed executables")
+        assertTrue("浏" in query, query.toString())
+        assertTrue("浏览" in query, query.toString())
+        assertTrue("execut" in query, query.toString())
+        assertTrue("的" !in query, query.toString())
+        assertEquals("assembl", porter("assembled"))
+        assertEquals("discov", porter("discovering"))
+    }
+
+    @Test
+    fun javascriptClassAndMethodAreIndexed() {
+        val symbols = extractSymbols(
+            "pay.js",
+            listOf(
+                "class PaymentProcessor {",
+                "  process() {",
+                "    return 1;",
+                "  }",
+                "}",
+            ),
+        )
+        assertTrue(symbols.any { it.name == "PaymentProcessor" && it.kind == "type" }, symbols.toString())
+        assertTrue(symbols.any { it.name == "PaymentProcessor::process" }, symbols.toString())
+        val split = extractSymbols(
+            "pay.js",
+            listOf("class PaymentProcessor", "{", "  static create() {", "    return 1;", "  }", "}"),
+        )
+        assertTrue(split.any { it.name == "PaymentProcessor::create" }, split.toString())
+        val arrows = extractSymbols(
+            "pay.js",
+            listOf("const identity = x => x", "function unrelated() {", "  return 1;", "}"),
+        )
+        assertEquals(1, arrows.single { it.name == "identity" }.end)
+        val table = extractSymbols(
+            "schema.sql",
+            listOf("CREATE TABLE t (", "  marker TEXT DEFAULT ';',", "  value INTEGER", ");"),
+        )
+        assertEquals(4, table.single { it.name == "t" }.end)
+    }
+
+    @Test
     fun searchFindsDefinitionCallAndTest() {
         val hits = engine().search("retry_payment", 8).hits
         val paths = hits.map { it.path }.toSet()

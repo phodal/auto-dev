@@ -79,6 +79,75 @@ internal fun splitIdentifier(raw: String): List<String> {
     return parts
 }
 
+private val FUNCTION_WORDS = setOf(
+    "a", "all", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from",
+    "how", "if", "in", "is", "of", "on", "or", "that", "the", "this", "to", "was", "what",
+    "whatever", "when", "whenever", "where", "wherein", "wherever", "which", "who", "whoever",
+    "whom", "whomever", "whoooooo", "whose", "wht", "why", "will", "with", "would",
+    "上", "下", "与", "中", "为", "之", "也", "也是", "了", "于", "亦", "什么", "从", "以", "以及",
+    "会", "但", "何方", "其他", "则", "到", "前", "又", "及", "可", "可以", "后", "向", "和", "哪",
+    "哪里", "因", "因为", "在", "大", "对", "将", "小", "就", "并", "总", "或", "所", "新", "时",
+    "是", "来", "甚么", "由于", "的", "着", "而", "能", "自", "至", "被", "要", "该", "谁", "还",
+    "这", "这些", "都",
+)
+
+/** Memora index tokens: camel-case splits, Han unigrams and overlapping bigrams. */
+internal fun memoraTokens(text: String): List<String> {
+    val out = mutableListOf<String>()
+    val latin = StringBuilder()
+    var prev: Char? = null
+    fun flush() {
+        if (latin.isNotEmpty()) {
+            out += latin.toString()
+            latin.clear()
+        }
+    }
+    for (c in text) {
+        if (isHan(c)) {
+            flush()
+            val previous = prev
+            if (previous != null && isHan(previous)) out += "$previous$c"
+            out += c.toString()
+        } else if (c.isLetterOrDigit()) {
+            if (c.isUpperCase() && prev?.isLowerCase() == true) flush()
+            latin.append(c.lowercaseChar())
+        } else {
+            flush()
+        }
+        prev = c
+    }
+    flush()
+    return out
+}
+
+internal fun memoraQuery(task: String): List<String> {
+    val protected = mutableSetOf<String>()
+    val token = StringBuilder()
+    fun consider() {
+        if (token.isEmpty()) return
+        val raw = token.toString().trimEnd('.', ':')
+        token.clear()
+        val compound = raw.contains('_') || raw.contains("::") || raw.contains('.') || raw.contains('(') || raw.contains('`') ||
+            (raw.firstOrNull()?.isUpperCase() == true && raw.drop(1).any { it.isUpperCase() })
+        if (compound) {
+            memoraTokens(raw).filter { it in FUNCTION_WORDS }.forEach { protected += it }
+        }
+    }
+    for (c in task) {
+        if (c.isLetterOrDigit() || c in "_.:(`") token.append(c) else consider()
+    }
+    consider()
+    val words = linkedSetOf<String>()
+    for (term in memoraTokens(task)) {
+        // Rust str::len is UTF-8 bytes, so a single Han character stays in the query.
+        if (utf8Bytes(term) > 1 && (term !in FUNCTION_WORDS || term in protected)) words += porter(term)
+    }
+    if (words.isEmpty()) {
+        memoraTokens(task).filter { utf8Bytes(it) > 1 }.forEach { words += porter(it) }
+    }
+    return words.toList()
+}
+
 internal fun identifiers(text: String): Set<String> {
     val found = linkedSetOf<String>()
     val latin = StringBuilder()
