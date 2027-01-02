@@ -121,15 +121,24 @@ fun Application.platformApi(
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             call.respond(service.issueOrgKey(principal, call.receive<JsonObject>().str("name") ?: "service"))
         }
+        get("/api/v1/orgs/{org}/secrets") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(JsonArray(service.listSecrets(principal)))
+        }
         post("/api/v1/orgs/{org}/secrets") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
             call.respond(
                 service.createSecret(
                     principal, body.str("name")!!, body.str("value")!!, body.str("kind") ?: "generic",
-                    body.arr("allowed_hosts").mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content },
+                    parseAllowedHosts(body),
                 ),
             )
+        }
+        post("/api/v1/orgs/{org}/secrets/{id}") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            val body = call.receive<JsonObject>()
+            call.respond(service.updateSecret(principal, call.parameters["id"]!!, parseAllowedHosts(body)))
         }
         post("/api/v1/orgs/{org}/secrets/{id}/rotate") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -584,9 +593,13 @@ private fun consoleHtml() = """
 <button onclick="addMachine()">登记本机</button>
 <pre id="machines"></pre>
 <h2>密钥</h2>
+<p>创建或编辑密钥时必须填写 <code>allowed_hosts</code>。未配置允许主机的密钥会失败关闭，出站代理不会注入该密钥。</p>
 <input id="secretName" placeholder="名称">
 <input id="secretValue" placeholder="值">
+<input id="secretAllowedHosts" placeholder="allowed_hosts，逗号分隔，例如 api.example.com,127.0.0.1">
 <button onclick="addSecret()">保存密钥</button>
+<input id="secretId" placeholder="要编辑的密钥 ID">
+<button onclick="editSecret()">更新密钥 allowed_hosts</button>
 <pre id="secrets"></pre>
 <script>
 let token='', org='', project='', agent='', eventCursor=0;
@@ -611,19 +624,30 @@ async function launch(){
   agent=launched.id; await refresh();
 }
 async function refresh(){
+  if(org){
+    machines.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines'),null,2);
+    secrets.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/secrets'),null,2);
+  }
   if(!agent) return;
   const page = await api('/api/v1/orgs/'+org+'/projects/'+project+'/agents/'+agent+'/events?after_sequence='+eventCursor);
   if(Array.isArray(page) && page.length){ eventCursor = page[page.length-1].sequence || eventCursor; events.textContent += JSON.stringify(page,null,2); }
   interactions.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/interactions'),null,2);
   tools.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/projects/'+project+'/tool-calls'),null,2);
-  machines.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines'),null,2);
 }
 async function addMachine(){
   status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/machines',{name:'console-machine'}),null,2);
   await refresh();
 }
+function parseAllowedHosts(value){
+  return value.split(',').map(item=>item.trim()).filter(Boolean);
+}
 async function addSecret(){
-  status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/secrets',{name:secretName.value,value:secretValue.value}),null,2);
+  status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/secrets',{name:secretName.value,value:secretValue.value,allowed_hosts:parseAllowedHosts(secretAllowedHosts.value)}),null,2);
+  await refresh();
+}
+async function editSecret(){
+  status.textContent=JSON.stringify(await api('/api/v1/orgs/'+org+'/secrets/'+secretId.value,{allowed_hosts:parseAllowedHosts(secretAllowedHosts.value)}),null,2);
+  await refresh();
 }
 async function approve(){
   const items = await api('/api/v1/orgs/'+org+'/projects/'+project+'/interactions');
@@ -648,7 +672,8 @@ private fun openApi() = """
 "/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config":{"post":{"summary":"Change a running agent config"}},
 "/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve":{"post":{"summary":"Resolve an interaction"}},
 "/api/v1/orgs/{org}/machines":{"post":{"summary":"Register a BYO machine"}},
-"/api/v1/orgs/{org}/secrets":{"post":{"summary":"Create a secret"}},
+"/api/v1/orgs/{org}/secrets":{"get":{"summary":"List secrets"},"post":{"summary":"Create a secret"}},
+"/api/v1/orgs/{org}/secrets/{id}":{"post":{"summary":"Update secret allowed_hosts"}},
 "/api/v1/orgs/{org}/projects/{project}/webhooks":{"post":{"summary":"Create an event webhook"}},
 "/mcp":{"post":{"summary":"Platform MCP server"}},
 "/daemon/v1/poll":{"post":{"summary":"Machine daemon poll"}}

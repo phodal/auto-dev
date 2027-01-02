@@ -28,7 +28,7 @@ docker compose -f compose.platform.yaml up --build
 
 平台通过 DeepSeek 的 OpenAI 兼容接口访问模型。`GET /api/v1/provider-catalog` 中的 `deepseek` 项默认 `api` 为 `openai-completions`，`base_url` 为 `https://api.deepseek.com`，默认模型为 `deepseek-flash`。创建组织供应商时可以省略 `api` 和 `base_url`，平台会填入上述默认值。
 
-密钥只通过组织 secret 保存，再把 `secret_id` 绑到供应商。创建密钥时可声明 `allowed_hosts`。宿主在模型请求里注入凭据，事件、日志和控制台响应都不回显密钥。供应商必须 grant 给项目后，Agent 才能使用。
+密钥只通过组织 secret 保存，再把 `secret_id` 绑到供应商。创建或编辑密钥时必须显式声明 `allowed_hosts`。未配置 `allowed_hosts` 的密钥会失败关闭：Egress 代理拒绝注入，不会把真实凭据发往任意主机。宿主在模型请求里注入凭据，事件、日志和控制台响应都不回显密钥。供应商必须 grant 给项目后，Agent 才能使用。控制台的密钥表单包含 `allowed_hosts` 字段，可用 API `POST /api/v1/orgs/{org}/secrets` 与 `POST /api/v1/orgs/{org}/secrets/{id}` 写入同一字段。
 
 ```sh
 # 去掉 --faux 后启动平台，再用组织管理员 token 配置
@@ -85,9 +85,9 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 
 ## 工具与权限
 
-Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。超过 50KB 的抓取结果会存成 artifact，并返回预览。
+Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`web_request`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 只允许 GET 与 HEAD，属于只读工具，默认拒绝回环与私网地址。POST、PUT、PATCH、DELETE 必须走单独的 `web_request`，该工具登记为写入效果并在崩溃恢复时核对回执。超过 50KB 的抓取结果会存成 artifact，并返回预览。
 
-受控出站 HTTP 走平台 Egress 凭据代理。Agent 和工具只能看到 `{{secret:<id>}}` 占位符，真实密钥只在代理出站时从现有 AES-GCM 密钥库读取并注入。注入要求目标主机出现在该密钥的显式 `allowed_hosts` 中；不在名单上的主机一律拒绝。跨主机重定向会去掉已注入凭据，不会把密钥带到另一台主机。默认拒绝回环和私网 SSRF 目标；测试可以显式允许本地 mock 服务。响应、事件和日志会自动抹去已注入的真实凭据。Agent 配置可用 `egress.allowed_hosts` 再收紧该 Agent 的出站主机。本阶段不引入 Docker 或容器运行时。
+受控出站 HTTP 走平台 Egress 凭据代理。Agent 和工具只能看到 `{{secret:<id>}}` 占位符，真实密钥只在代理出站时从现有 AES-GCM 密钥库读取并注入。注入要求目标主机出现在该密钥的显式 `allowed_hosts` 中；名单为空或不在名单上的主机一律拒绝，失败关闭。占位符只能出现在 URL 路径或查询中，不能改变目标主机；校验主机、允许名单和 SSRF 之后才替换占位符。跨主机重定向会去掉已注入凭据，不会把密钥带到另一台主机。默认拒绝回环和私网 SSRF 目标；测试可以显式允许本地 mock 服务。响应、事件和日志会自动抹去已注入的真实凭据。Agent 配置可用 `egress.allowed_hosts` 再收紧该 Agent 的出站主机，MCP `tools/list` 与后续调用同样遵守该名单。本阶段不引入 Docker 或容器运行时。
 
 一个 Agent 可以绑定多台机器。`machine_sources` 里的自带机器和机器池必须先 grant 给项目。`switch_machine` 切换当前机器；目标离线时显式失败。输入可以带图片或其他附件，平台把它们存成 artifact，并在提示中给出引用。小于 32KB 的图片会以内联 data URL 交给模型。
 
@@ -139,4 +139,4 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 ## 验收范围
 
-`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。Part C 还覆盖 Egress SSRF 拒绝、跨主机重定向不泄露凭据、响应与事件脱敏、子 Agent 深度/并发/预算熔断、`busy`/`publishCompletedAnswers` 增量查询，以及 `steer` 兼容解析与 `next_turn` 下一回合优先语义。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入。Slack 与 GitHub 使用 HMAC；Discord 的 `signing_secret` 是应用公钥，按 Ed25519 校验 `X-Signature-Ed25519` 与 `X-Signature-Timestamp`。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递。`next_turn`（兼容旧名 `steer`）会作为下一回合优先入队，不是回合内打断。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
+`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。Part C 还覆盖 Egress SSRF 拒绝、跨主机重定向不泄露凭据、响应与事件脱敏、子 Agent 深度/并发/预算熔断、`busy`/`publishCompletedAnswers` 增量查询，以及 `steer` 兼容解析与 `next_turn` 下一回合优先语义。Part C 跟进覆盖多轮模型调用合计计费、只读 `web_fetch` 与写入 `web_request`、MCP 出站允许名单、URL 占位符注入、并发 spawn 上限、升级后已完成输入的幂等结算，以及控制台/API 持久化 `allowed_hosts`。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入。Slack 与 GitHub 使用 HMAC；Discord 的 `signing_secret` 是应用公钥，按 Ed25519 校验 `X-Signature-Ed25519` 与 `X-Signature-Timestamp`。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递。`next_turn`（兼容旧名 `steer`）会作为下一回合优先入队，不是回合内打断。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。

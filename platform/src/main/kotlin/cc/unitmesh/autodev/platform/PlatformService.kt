@@ -174,6 +174,19 @@ class PlatformService(
         return publicSecret(data)
     }
 
+    fun listSecrets(principal: Principal): List<JsonObject> {
+        requireAdmin(principal)
+        return store.list("secret", principal.orgId).map { publicSecret(it.data) }
+    }
+
+    fun updateSecret(principal: Principal, secretId: String, allowedHosts: List<String>): JsonObject {
+        requireAdmin(principal)
+        val current = owned(principal, "secret", secretId)
+        val data = JsonObject(current.data + ("allowed_hosts" to kotlinx.serialization.json.JsonArray(allowedHosts.map { JsonPrimitive(it) })))
+        store.put("secret", secretId, data, principal.orgId)
+        return publicSecret(data)
+    }
+
     fun rotateSecret(principal: Principal, secretId: String, value: String): JsonObject {
         requireAdmin(principal)
         val current = owned(principal, "secret", secretId)

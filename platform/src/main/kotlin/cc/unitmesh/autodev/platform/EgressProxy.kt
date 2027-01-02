@@ -4,6 +4,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 
 internal const val SECRET_PLACEHOLDER_PREFIX = "{{secret:"
@@ -14,6 +16,7 @@ private val redirectStatuses = setOf(301, 302, 303, 307, 308)
 private val credentialHeaderNames = setOf(
     "authorization", "proxy-authorization", "x-api-key", "api-key", "webhook-signature", "cookie",
 )
+private const val PLACEHOLDER_DUMMY = "secretplaceholder"
 
 /**
  * Outbound credential proxy. Agents and tools only see `{{secret:id}}` placeholders.
@@ -55,9 +58,11 @@ class EgressProxy(
         var boundHost: String? = null
         val injected = linkedSetOf<String>()
         repeat(6) { hop ->
-            rejectDisallowedHost(agent, compiled, currentUrl)
-            UrlPolicy.checkPublicHttp(currentUrl, allowPrivate)
-            val host = hostOf(currentUrl)
+            // Validate host, allowlist, and SSRF on a placeholder-safe URL before substituting secrets.
+            val inspectUrl = inspectableHttpUrl(currentUrl)
+            rejectDisallowedHost(agent, compiled, inspectUrl)
+            UrlPolicy.checkPublicHttp(inspectUrl, allowPrivate)
+            val host = hostOf(inspectUrl)
             val injection = inject(agent, currentUrl, currentHeaders, currentBody)
             if (injection.secrets.isNotEmpty()) {
                 if (boundHost == null) boundHost = host
@@ -74,7 +79,7 @@ class EgressProxy(
             val redacted = response.copy(body = redact(agent, response.body, injected))
             if (response.status !in redirectStatuses) return redacted
             val location = response.header("location") ?: return redacted
-            val next = resolveRedirect(currentUrl, location)
+            val next = resolveRedirect(sendUrl, location)
             val nextHost = hostOf(next)
             currentUrl = next
             currentHeaders = if (nextHost != host) stripCredentials(headers) else headers
@@ -95,6 +100,10 @@ class EgressProxy(
             if (secret.isNotEmpty() && redacted.contains(secret)) {
                 redacted = redacted.replace(secret, "[redacted]")
             }
+            val encoded = encodeUrlComponent(secret)
+            if (encoded != secret && encoded.length >= 4 && redacted.contains(encoded)) {
+                redacted = redacted.replace(encoded, "[redacted]")
+            }
         }
         return redacted
     }
@@ -108,26 +117,34 @@ class EgressProxy(
         headers: Map<String, String>,
         body: String?,
     ): InjectedRequest {
+        val inspectUrl = inspectableHttpUrl(url)
         val ids = linkedSetOf<String>()
         fun collect(text: String?) {
             if (text.isNullOrBlank()) return
-            placeholderPattern.findAll(text).forEach { ids += it.groupValues[1] }
+            ids += collectSecretIds(text)
         }
         collect(url)
         headers.values.forEach(::collect)
         collect(body)
         if (ids.isEmpty()) return InjectedRequest(url, headers, body, emptyList())
-        val host = hostOf(url)
+        val host = hostOf(inspectUrl)
         val replacements = ids.associateWith { secretId -> resolveSecret(agent, secretId, host) }
-        fun replace(text: String): String {
+        fun replacePlain(text: String): String {
             var next = text
-            replacements.forEach { (id, value) -> next = next.replace(placeholder(id), value) }
+            replacements.forEach { (id, value) ->
+                placeholderForms(id).forEach { form -> next = next.replace(form, value, ignoreCase = form != placeholder(id)) }
+            }
+            rejectLeftoverPlaceholders(next)
             return next
         }
+        val injectedUrl = injectUrlPlaceholders(url, replacements)
+        if (hostOf(injectedUrl) != host) {
+            throw PlatformException(400, "Secret placeholders must not change the destination host")
+        }
         return InjectedRequest(
-            url = replace(url),
-            headers = headers.mapValues { replace(it.value) },
-            body = body?.let(::replace),
+            url = injectedUrl,
+            headers = headers.mapValues { replacePlain(it.value) },
+            body = body?.let(::replacePlain),
             secrets = replacements.values.flatMap { secret ->
                 val token = oauthToken(secret)
                 listOfNotNull(secret, token).distinct()
@@ -188,11 +205,159 @@ internal fun allowedHosts(data: JsonObject): List<String> {
     }
 }
 
-private fun hostOf(url: String): String =
-    URI(url).host?.lowercase() ?: throw PlatformException(400, "URL host is required")
+internal fun parseAllowedHosts(body: JsonObject): List<String> = allowedHosts(body)
+
+/**
+ * Return a URI-safe URL for host, allowlist, and SSRF checks. Placeholders may appear only
+ * in the path or query; they are replaced with a dummy token so Java URI parsing succeeds.
+ */
+internal fun inspectableHttpUrl(url: String): String {
+    val split = splitHttpUrl(url)
+    if (collectSecretIds(split.scheme).isNotEmpty() ||
+        collectSecretIds(split.authority).isNotEmpty() ||
+        collectSecretIds(split.fragment.orEmpty()).isNotEmpty()
+    ) {
+        throw PlatformException(400, "Secret placeholders may only appear in the URL path or query")
+    }
+    return split.rebuild(
+        path = dummyReplacePlaceholders(split.path),
+        query = split.query?.let(::dummyReplacePlaceholders),
+        fragment = split.fragment,
+    )
+}
+
+internal fun collectSecretIds(text: String): Set<String> {
+    val ids = linkedSetOf<String>()
+    var current = text
+    repeat(4) {
+        placeholderPattern.findAll(current).forEach { ids += it.groupValues[1] }
+        val decoded = percentDecode(current)
+        if (decoded == current) return ids
+        current = decoded
+    }
+    placeholderPattern.findAll(current).forEach { ids += it.groupValues[1] }
+    return ids
+}
+
+private fun dummyReplacePlaceholders(text: String): String {
+    var next = text
+    collectSecretIds(text).forEach { id ->
+        placeholderForms(id).forEach { form -> next = next.replace(form, PLACEHOLDER_DUMMY, ignoreCase = form != placeholder(id)) }
+    }
+    rejectLeftoverPlaceholders(next)
+    return next
+}
+
+private fun injectUrlPlaceholders(url: String, replacements: Map<String, String>): String {
+    if (replacements.isEmpty()) return url
+    val split = splitHttpUrl(url)
+    fun injectPart(part: String): String {
+        var next = part
+        replacements.forEach { (id, value) ->
+            val encoded = encodeUrlComponent(value)
+            placeholderForms(id).forEach { form -> next = next.replace(form, encoded, ignoreCase = form != placeholder(id)) }
+        }
+        rejectLeftoverPlaceholders(next)
+        return next
+    }
+    return split.rebuild(
+        path = injectPart(split.path),
+        query = split.query?.let(::injectPart),
+        fragment = split.fragment,
+    )
+}
+
+private fun rejectLeftoverPlaceholders(text: String) {
+    if (collectSecretIds(text).isNotEmpty()) {
+        throw PlatformException(400, "Secret placeholder could not be injected")
+    }
+}
+
+private fun placeholderForms(id: String): List<String> {
+    val literal = placeholder(id)
+    val forms = linkedSetOf(literal, percentEncodeAll(literal, uppercase = true), percentEncodeAll(literal, uppercase = false))
+    val open = listOf("{", "%7B", "%7b")
+    val close = listOf("}", "%7D", "%7d")
+    val colon = listOf(":", "%3A", "%3a")
+    for (left in open) {
+        for (right in close) {
+            for (sep in colon) {
+                forms += "$left$left" + "secret" + sep + id + "$right$right"
+            }
+        }
+    }
+    return forms.toList()
+}
+
+private fun percentEncodeAll(text: String, uppercase: Boolean): String = buildString {
+    text.forEach { ch ->
+        val hex = "%02x".format(ch.code)
+        append('%').append(if (uppercase) hex.uppercase() else hex)
+    }
+}
+
+internal fun percentDecode(text: String): String {
+    val out = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+        val ch = text[i]
+        if (ch == '%' && i + 2 < text.length) {
+            val value = text.substring(i + 1, i + 3).toIntOrNull(16)
+            if (value != null) {
+                out.append(value.toChar())
+                i += 3
+                continue
+            }
+        }
+        out.append(ch)
+        i++
+    }
+    return out.toString()
+}
+
+private fun encodeUrlComponent(value: String): String =
+    URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
+
+private data class SplitHttpUrl(
+    val scheme: String,
+    val authority: String,
+    val path: String,
+    val query: String?,
+    val fragment: String?,
+) {
+    fun rebuild(path: String = this.path, query: String? = this.query, fragment: String? = this.fragment): String = buildString {
+        append(scheme).append("://").append(authority).append(path)
+        if (query != null) append('?').append(query)
+        if (fragment != null) append('#').append(fragment)
+    }
+}
+
+private fun splitHttpUrl(url: String): SplitHttpUrl {
+    val schemeSep = url.indexOf("://")
+    if (schemeSep <= 0) throw PlatformException(400, "Only HTTP(S) URLs are allowed")
+    val scheme = url.substring(0, schemeSep)
+    val rest = url.substring(schemeSep + 3)
+    val fragmentIdx = rest.indexOf('#')
+    val withoutFragment = if (fragmentIdx >= 0) rest.substring(0, fragmentIdx) else rest
+    val fragment = if (fragmentIdx >= 0) rest.substring(fragmentIdx + 1) else null
+    val queryIdx = withoutFragment.indexOf('?')
+    val authorityAndPath = if (queryIdx >= 0) withoutFragment.substring(0, queryIdx) else withoutFragment
+    val query = if (queryIdx >= 0) withoutFragment.substring(queryIdx + 1) else null
+    val pathIdx = authorityAndPath.indexOf('/')
+    val authority = if (pathIdx >= 0) authorityAndPath.substring(0, pathIdx) else authorityAndPath
+    val path = if (pathIdx >= 0) authorityAndPath.substring(pathIdx) else ""
+    if (authority.isBlank()) throw PlatformException(400, "URL host is required")
+    return SplitHttpUrl(scheme, authority, path, query, fragment)
+}
+
+private fun hostOf(url: String): String {
+    val inspect = if (collectSecretIds(url).isEmpty()) url else inspectableHttpUrl(url)
+    return URI(inspect).host?.lowercase() ?: throw PlatformException(400, "URL host is required")
+}
 
 private fun resolveRedirect(current: String, location: String): String {
-    val resolved = URI(current).resolve(location)
+    val base = if (collectSecretIds(current).isEmpty()) current else inspectableHttpUrl(current)
+    val resolved = URI(base).resolve(location)
     return resolved.toString()
 }
 
@@ -204,6 +369,10 @@ private fun oauthToken(raw: String): String? =
 
 private fun String.withoutInjectedSecrets(secrets: Collection<String>): String {
     var next = this
-    secrets.filter { it.isNotEmpty() }.forEach { next = next.replace(it, "[redacted]") }
+    secrets.filter { it.isNotEmpty() }.forEach { secret ->
+        next = next.replace(secret, "[redacted]")
+        val encoded = encodeUrlComponent(secret)
+        if (encoded != secret) next = next.replace(encoded, "[redacted]")
+    }
     return next
 }

@@ -1,0 +1,412 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.AbortSignal
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.host.Effect
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import com.sun.net.httpserver.HttpServer
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class PlatformPartCFollowupTest {
+    @Test fun multiCallTurnCostSumsEveryModelCall() {
+        val model = Model("faux-1", "local", "openai-completions")
+        withFollowupRuntime(
+            "part-c-multicall",
+            stream = ModelStream { request, _ ->
+                val usage = buildJsonObject {
+                    put("input", 100)
+                    put("output", 50)
+                    put("totalTokens", 150)
+                }
+                if (request.messages.none { it.role == "toolResult" }) {
+                    Message.assistant(
+                        model,
+                        listOf(buildJsonObject {
+                            put("type", "toolCall"); put("id", "c1"); put("name", "get_current_time")
+                            put("arguments", buildJsonObject { })
+                        }),
+                        StopReason.TOOL_USE,
+                        usage,
+                    )
+                } else {
+                    Message.assistant(model, listOf(textBlock("done")), usage = usage)
+                }
+            },
+        ) { fixture ->
+            fixture.service.createBudget(fixture.owner, "project", fixture.project, "month", "10")
+            val agent = launchFollowupAgent(
+                fixture,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"get_current_time":{}}}""",
+            )
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-multi", "hello", "enqueue")
+                fixture.runtime.drainOnce()
+            }
+            val usage = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            val lastCallOnly = 150 / 1_000_000.0
+            val bothCalls = 300 / 1_000_000.0
+            assertTrue(usage > lastCallOnly + 1e-12, "usage $usage still looks like last-call-only billing")
+            assertEquals(bothCalls, usage, 1e-9)
+            val budget = fixture.store.list("budget", fixture.owner.orgId).first { it.data.str("scope_id") == fixture.project }
+            assertEquals(bothCalls, budget.data.str("usage")!!.toDouble(), 1e-9)
+            val input = fixture.store.get("input", "req-multi")!!
+            assertEquals(bothCalls, input.data.str("actual_cost")!!.toDouble(), 1e-9)
+        }
+    }
+
+    @Test fun webFetchRejectsWritesAndWebRequestIsWriteEffect() {
+        val hits = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/page") { exchange ->
+            hits.incrementAndGet()
+            val body = "method=${exchange.requestMethod}"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-web") { fixture ->
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{},"web_request":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val compiled = compileAgentConfig(
+                    parseConfigSource(fixture.store.get("config", record.data.str("config_id")!!)!!.data.str("source")!!, "json"),
+                )
+                val tools = runBlocking {
+                    PlatformTools(fixture.service, fixture.runtime, HttpFetch(true)).registrations(record, compiled)
+                }.associateBy { it.tool.name }
+                assertEquals(Effect.READ, tools.getValue("web_fetch").effect)
+                assertEquals(Effect.WRITE, tools.getValue("web_request").effect)
+                val url = "http://127.0.0.1:${server.address.port}/page"
+                val fetched = runBlocking {
+                    tools.getValue("web_fetch").tool.execute("g", jsonOf("url" to url, "method" to "GET"), AbortSignal()) { }
+                }
+                assertTrue(fetched.toString().contains("method=GET"), fetched.toString())
+                val rejected = assertFailsWith<IllegalStateException> {
+                    runBlocking {
+                        tools.getValue("web_fetch").tool.execute(
+                            "p", jsonOf("url" to url, "method" to "POST", "body" to "mutate"), AbortSignal(),
+                        ) { }
+                    }
+                }
+                assertTrue(rejected.message!!.contains("GET or HEAD"))
+                val posted = runBlocking {
+                    tools.getValue("web_request").tool.execute(
+                        "w", jsonOf("url" to url, "method" to "POST", "body" to "mutate"), AbortSignal(),
+                    ) { }
+                }
+                assertTrue(posted.toString().contains("method=POST"), posted.toString())
+                assertEquals(2, hits.get())
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun mcpHonorsAgentEgressAllowlist() {
+        val hits = AtomicInteger()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/mcp") { exchange ->
+            hits.incrementAndGet()
+            val response = """{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo"}]}}"""
+            exchange.sendResponseHeaders(200, response.length.toLong())
+            exchange.responseBody.use { it.write(response.toByteArray()) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-mcp") { fixture ->
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"egress":{"allowed_hosts":["allowed.example"]},"mcp":{"docs":{"url":"http://127.0.0.1:${server.address.port}/mcp"}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val compiled = compileAgentConfig(
+                    parseConfigSource(fixture.store.get("config", record.data.str("config_id")!!)!!.data.str("source")!!, "json"),
+                )
+                val tools = runBlocking {
+                    PlatformTools(fixture.service, fixture.runtime, HttpFetch(true)).registrations(record, compiled)
+                }
+                assertEquals(0, hits.get(), "tools/list must not contact a host outside egress.allowed_hosts")
+                val proxy = tools.first { it.tool.name.startsWith("mcp__docs__") }
+                val denied = assertFailsWith<PlatformException> {
+                    runBlocking { proxy.tool.execute("m", jsonOf("q" to "hi"), AbortSignal()) { } }
+                }
+                assertEquals(403, denied.status)
+                assertEquals(0, hits.get())
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun urlPlaceholdersInjectWithoutChangingHost() {
+        val seen = mutableListOf<String>()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/ok") { exchange ->
+            seen += exchange.requestURI.toString()
+            val body = "got=${exchange.requestURI.query}"
+            exchange.sendResponseHeaders(200, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+        try {
+            withFollowupRuntime("part-c-placeholder") { fixture ->
+                val secret = fixture.service.createSecret(
+                    fixture.owner, "api", "super-secret-token", allowedHosts = listOf("127.0.0.1"),
+                )
+                fixture.service.grant(fixture.owner, "secret", secret.str("id")!!, fixture.project)
+                val agent = launchFollowupAgent(
+                    fixture,
+                    """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":{}}}""",
+                )
+                val record = fixture.store.get("agent", agent)!!
+                val placeholder = placeholder(secret.str("id")!!)
+                val fetched = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record, "http://127.0.0.1:${server.address.port}/ok?key=$placeholder",
+                    )
+                }
+                assertTrue(seen.single().contains("super-secret-token") || seen.single().contains("super-secret-token".encodeURL()), seen.single())
+                assertFalse(fetched.second.contains("super-secret-token"), fetched.second)
+                seen.clear()
+                val encoded = placeholder.replace("{", "%7B").replace("}", "%7D")
+                val encodedFetch = runBlocking {
+                    fixture.runtime.fetchForAgent(
+                        record, "http://127.0.0.1:${server.address.port}/ok?key=$encoded",
+                    )
+                }
+                assertTrue(seen.single().contains("super-secret-token") || seen.single().contains("super-secret-token".encodeURL()), seen.single())
+                assertFalse(encodedFetch.second.contains("super-secret-token"), encodedFetch.second)
+                val hostPlaceholder = assertFailsWith<PlatformException> {
+                    runBlocking {
+                        fixture.runtime.fetchForAgent(record, "http://$placeholder.example/ok")
+                    }
+                }
+                assertEquals(400, hostPlaceholder.status)
+                val encodedHost = assertFailsWith<PlatformException> {
+                    runBlocking {
+                        fixture.runtime.fetchForAgent(
+                            record, "http://${encoded}.example/ok",
+                        )
+                    }
+                }
+                assertEquals(400, encodedHost.status)
+            }
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test fun spawnWritesMetadataBeforeEnqueue() {
+        withFollowupRuntime("part-c-spawn-meta", hang = true) { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"}}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            val parent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "") }
+            val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+            var visible: Record? = null
+            var inputsAtVisible = -1
+            fixture.runtime.onChildRecordVisible = { record ->
+                if (record.data.str("parent_agent_id") == parentRecord.id) {
+                    visible = record
+                    inputsAtVisible = fixture.store.list("input").count { it.data.str("agent_id") == record.id }
+                }
+            }
+            val child = runBlocking { fixture.runtime.spawn(parentRecord, compiled, "fork", "child-task") }
+            val seen = visible ?: error("child record was not observed")
+            assertEquals(child, seen.id)
+            assertEquals(parentRecord.id, seen.data.str("parent_agent_id"))
+            assertEquals(1, seen.data.int("spawn_depth"))
+            assertTrue((seen.data.long("timeout_at") ?: 0L) > 0L)
+            assertEquals(0, inputsAtVisible)
+            val stored = fixture.store.get("agent", child)!!
+            assertEquals(1, stored.data.int("spawn_depth"))
+            assertEquals(parentRecord.id, stored.data.str("parent_agent_id"))
+        }
+    }
+
+    @Test fun concurrentSpawnHonorsParentCap() {
+        withFollowupRuntime("part-c-spawn-race", hang = true) { fixture ->
+            val config = fixture.service.createConfig(
+                fixture.owner, fixture.project,
+                """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"subagents":{"fork":{"type":"self"},"concurrency":2}}""",
+                "json",
+            )
+            val compiled = compileAgentConfig(parseConfigSource(config.str("source")!!, "json"))
+            val parent = runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "") }
+            val parentRecord = fixture.store.get("agent", parent.str("id")!!)!!
+            val results = runBlocking {
+                coroutineScope {
+                    (1..6).map { index ->
+                        async(Dispatchers.Default) {
+                            runCatching { fixture.runtime.spawn(parentRecord, compiled, "fork", "child-$index") }
+                        }
+                    }.awaitAll()
+                }
+            }
+            assertEquals(2, results.count { it.isSuccess })
+            assertEquals(4, results.count { (it.exceptionOrNull() as? PlatformException)?.status == 429 })
+            val children = fixture.store.list("agent", projectId = fixture.project)
+                .filter { it.data.str("parent_agent_id") == parentRecord.id }
+            assertEquals(2, children.size)
+        }
+    }
+
+    @Test fun legacyCompletedInputsDoNotRepublishOrRecharge() {
+        withFollowupRuntime("part-c-upgrade") { fixture ->
+            val agent = launchFollowupAgent(fixture, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+            runBlocking {
+                fixture.runtime.submit(fixture.owner, fixture.project, agent, "req-old", "hello", "enqueue")
+                fixture.runtime.drainOnce()
+            }
+            val published = fixture.store.events(agent).count { it.second.str("event_kind") == "assistant_message" }
+            assertTrue(published >= 1)
+            val usageBefore = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            val input = fixture.store.get("input", "req-old")!!
+            fixture.store.put(
+                "input", "req-old",
+                JsonObject(
+                    input.data.filterKeys { key ->
+                        key !in setOf("answer_published", "estimated_cost", "usage_settled", "actual_cost", "cost_source")
+                    } + mapOf(
+                        "run_status" to kotlinx.serialization.json.JsonPrimitive("COMPLETED"),
+                        "run_completed" to kotlinx.serialization.json.JsonPrimitive(true),
+                    ),
+                ),
+                input.orgId, input.projectId,
+            )
+            runBlocking { fixture.runtime.publishCompletedAnswers() }
+            val again = fixture.store.events(agent).count { it.second.str("event_kind") == "assistant_message" }
+            assertEquals(published, again)
+            val usageAfter = fixture.store.get("usage", "usage-$agent")!!.data.str("amount")!!.toDouble()
+            assertEquals(usageBefore, usageAfter, 1e-12)
+            val settled = fixture.store.get("input", "req-old")!!
+            assertEquals(true, settled.data.bool("answer_published"))
+            assertEquals(true, settled.data.bool("usage_settled"))
+        }
+    }
+
+    @Test fun consoleSecretFormPersistsAllowedHosts() = testApplication {
+        val dir = Files.createTempDirectory("part-c-secret-form")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        application { platformApi(service, runtime) }
+        val console = client.get("/console").bodyAsText()
+        assertTrue(console.contains("allowed_hosts"))
+        assertTrue(console.contains("失败关闭") || console.contains("allowed_hosts"))
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText(),
+        ).jsonObject
+        val token = boot.str("token")!!
+        val org = boot.str("org_id")!!
+        suspend fun authed(path: String, body: String? = null) = if (body == null) {
+            client.get(path) { header(HttpHeaders.Authorization, "Bearer $token") }
+        } else client.post(path) {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        val createdResponse = authed("/api/v1/orgs/$org/secrets", """{"name":"api","value":"token-value","allowed_hosts":["api.example.com"]}""")
+        assertEquals(HttpStatusCode.OK, createdResponse.status)
+        val created = platformJson.parseToJsonElement(createdResponse.bodyAsText()).jsonObject
+        val listed = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/secrets").bodyAsText()) as JsonArray
+        assertTrue(listed.any { it.jsonObject.str("id") == created.str("id") && it.toString().contains("api.example.com") })
+        val updated = platformJson.parseToJsonElement(
+            authed("/api/v1/orgs/$org/secrets/${created.str("id")}", """{"allowed_hosts":"hooks.example.com,127.0.0.1"}""").bodyAsText(),
+        ).jsonObject
+        assertTrue(updated.toString().contains("hooks.example.com"))
+        val stored = store.get("secret", created.str("id")!!)!!
+        assertEquals(listOf("hooks.example.com", "127.0.0.1"), allowedHosts(stored.data))
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+}
+
+private class FollowupFixture(
+    val store: PlatformStore,
+    val sessions: SqliteDurableStore,
+    val service: PlatformService,
+    val runtime: PlatformRuntime,
+    val owner: Principal,
+    val project: String,
+) : AutoCloseable {
+    override fun close() {
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+}
+
+private fun withFollowupRuntime(
+    prefix: String,
+    hang: Boolean = false,
+    stream: ModelStream? = null,
+    block: (FollowupFixture) -> Unit,
+) {
+    val dir = Files.createTempDirectory(prefix)
+    val store = PlatformStore.open(dir.resolve("platform.db"))
+    val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+    val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+    val runtime = PlatformRuntime(
+        service, sessions, HttpFetch(true),
+        stream ?: ModelStream { _, _ ->
+            if (hang) awaitCancellation()
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        },
+    )
+    val boot = service.bootstrap("owner@example.com", "password", "acme")
+    val owner = service.authenticate("Bearer ${boot.str("token")}")
+    FollowupFixture(store, sessions, service, runtime, owner, boot.str("project_id")!!).use(block)
+}
+
+private fun launchFollowupAgent(fixture: FollowupFixture, source: String): String {
+    val config = fixture.service.createConfig(fixture.owner, fixture.project, source, "json")
+    return runBlocking { fixture.runtime.launch(fixture.owner, fixture.project, config.str("id"), null, "") }.str("id")!!
+}
+
+private fun String.encodeURL(): String = java.net.URLEncoder.encode(this, Charsets.UTF_8).replace("+", "%20")

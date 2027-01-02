@@ -39,6 +39,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -72,12 +74,26 @@ class PlatformRuntime(
         runBlocking { it.recoverInFlight(System.currentTimeMillis()) }
     }
     private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
+    private val spawnLocks = ConcurrentHashMap<String, Mutex>()
+    /** Test seam: observe the child record after the first persist and before task enqueue. */
+    internal var onChildRecordVisible: ((Record) -> Unit)? = null
 
     fun invalidateWorktrees(projectId: String) {
         workspaces.keys.filter { it == projectId || it.startsWith("$projectId:") }.forEach { workspaces.remove(it) }
     }
 
-    suspend fun launch(principal: Principal, projectId: String, configId: String?, profileId: String?, message: String, actor: JsonObject? = null): JsonObject {
+    suspend fun launch(
+        principal: Principal,
+        projectId: String,
+        configId: String?,
+        profileId: String?,
+        message: String,
+        actor: JsonObject? = null,
+        parentAgentId: String? = null,
+        spawnDepth: Int = 0,
+        spawnedAt: Long? = null,
+        timeoutAt: Long? = null,
+    ): JsonObject {
         service.project(principal, projectId)
         val config = resolveConfig(projectId, configId, profileId)
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
@@ -94,12 +110,15 @@ class PlatformRuntime(
             put("state", "idle")
             put("workspace", workspace.toString())
             put("instruction", compiled.instruction)
-            put("parent_agent_id", null as String?)
-            put("spawn_depth", 0)
+            put("parent_agent_id", parentAgentId)
+            put("spawn_depth", spawnDepth)
+            spawnedAt?.let { put("spawned_at", it) }
+            timeoutAt?.let { put("timeout_at", it) }
             actor?.let { put("actor", it) }
         }
         val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
         service.store.put("agent", agentId, if (currentMachine == null) data else JsonObject(data + ("current_machine_id" to JsonPrimitive(currentMachine))), principal.orgId, projectId)
+        service.store.get("agent", agentId)?.let { onChildRecordVisible?.invoke(it) }
         supervisor.provision(
             SessionSpec(
                 agentId, principal.userId ?: principal.id, "machine", workspace.toString(), "1",
@@ -252,18 +271,39 @@ class PlatformRuntime(
             val status = supervisor.status(agent.id, principal, input.id) ?: return@forEach
             if (status.status == "COMPLETED") {
                 mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
+                if (legacyCompletedWithoutNewMarkers(input)) {
+                    // Historical completed inputs already published answers and recorded usage.
+                    mergeInput(
+                        input.id,
+                        mapOf(
+                            "answer_published" to JsonPrimitive(true),
+                            "usage_settled" to JsonPrimitive(true),
+                        ),
+                    )
+                    return@forEach
+                }
                 settleUsage(agent, input.id, status.answer)
             } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
                 val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
                 mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
             }
             if (status.status != "COMPLETED") return@forEach
-            if (input.data.bool("answer_published") == true) return@forEach
+            val latest = service.store.get("input", input.id) ?: input
+            if (latest.data.bool("answer_published") == true) return@forEach
             if (!status.answer.isNullOrBlank()) {
                 event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
             }
             mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
         }
+    }
+
+    /** Old completed inputs lack the new settlement markers and must not be billed or published again. */
+    private fun legacyCompletedWithoutNewMarkers(input: Record): Boolean {
+        val latest = service.store.get("input", input.id) ?: input
+        if (latest.data.str("estimated_cost") != null) return false
+        if (latest.data.bool("usage_settled") == true) return false
+        if (latest.data.bool("answer_published") == true) return false
+        return true
     }
 
     suspend fun deliverReadyInputs(now: Long = System.currentTimeMillis()): Int {
@@ -308,13 +348,19 @@ class PlatformRuntime(
         val payload = input.data.str("text").orEmpty()
         val view = supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
             ?: throw PlatformException(404, "Agent session is not provisioned")
-        service.store.put("input", requestId, JsonObject(input.data + ("state" to JsonPrimitive("delivered"))), agent.orgId, agent.projectId)
+        val estimate = estimateTurnCost(agent, payload, null, consumeMetered = false)
+        service.store.put(
+            "input", requestId,
+            JsonObject(
+                input.data + mapOf(
+                    "state" to JsonPrimitive("delivered"),
+                    "estimated_cost" to JsonPrimitive(estimate.amount.toString()),
+                    "cost_source" to JsonPrimitive(estimate.source),
+                ),
+            ),
+            agent.orgId, agent.projectId,
+        )
         exportTrace(agent.id)
-        val estimate = estimateTurnCost(agent, payload, null)
-        mergeInput(requestId, mapOf(
-            "estimated_cost" to JsonPrimitive(estimate.amount.toString()),
-            "cost_source" to JsonPrimitive(estimate.source),
-        ))
         recordUsage(agent.orgId!!, agent.projectId!!, agent.id, estimate.amount, estimate.source, requestId)
         return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agent.id)
     }
@@ -832,32 +878,32 @@ class PlatformRuntime(
     }
 
     suspend fun spawn(parent: Record, compiled: CompiledAgentConfig, key: String, task: String): String {
-        enforceBudget(parent.orgId!!, parent.projectId!!)
-        val depth = parent.data.int("spawn_depth") ?: if (parent.data.str("parent_agent_id") != null) 1 else 0
-        if (depth >= 1) throw PlatformException(403, "Sub-agents cannot spawn further agents")
-        val cap = compiled.subagentConcurrency.coerceAtMost(maxSubagentConcurrency).coerceAtLeast(1)
-        if (activeChildren(parent) >= cap) throw PlatformException(429, "Sub-agent concurrency limit reached")
-        val spec = compiled.subagents[key]?.jsonObject ?: throw PlatformException(400, "Unknown subagent $key")
-        val principal = Principal("user", parent.data.str("principal")!!, parent.orgId, parent.data.str("principal"), "admin")
-        val configId = if (spec.str("type") == "profile") {
-            val profile = service.store.list("profile", projectId = parent.projectId).first { it.data.str("name") == spec.str("profile") }
-            profile.data.str("config_id")
-        } else parent.data.str("config_id")
-        val child = launch(principal, parent.projectId!!, configId, spec.str("profile"), task)
-        val timeout = compiled.subagentTimeoutMillis.takeIf { it > 0 } ?: subagentTimeoutMillis
-        val spawnedAt = System.currentTimeMillis()
-        service.store.put(
-            "agent", child.str("id")!!,
-            JsonObject(child + mapOf(
-                "parent_agent_id" to JsonPrimitive(parent.id),
-                "spawn_depth" to JsonPrimitive(1),
-                "spawned_at" to JsonPrimitive(spawnedAt),
-                "timeout_at" to JsonPrimitive(spawnedAt + timeout),
-            )),
-            parent.orgId, parent.projectId,
-        )
-        event(parent.projectId!!, parent.id, "subagent_spawned", jsonOf("agent_id" to child.str("id"), "key" to key))
-        return child.str("id")!!
+        val lock = spawnLocks.computeIfAbsent(parent.id) { Mutex() }
+        return lock.withLock {
+            val current = service.store.get("agent", parent.id) ?: parent
+            enforceBudget(current.orgId!!, current.projectId!!)
+            val depth = current.data.int("spawn_depth") ?: if (current.data.str("parent_agent_id") != null) 1 else 0
+            if (depth >= 1) throw PlatformException(403, "Sub-agents cannot spawn further agents")
+            val cap = compiled.subagentConcurrency.coerceAtMost(maxSubagentConcurrency).coerceAtLeast(1)
+            if (activeChildren(current) >= cap) throw PlatformException(429, "Sub-agent concurrency limit reached")
+            val spec = compiled.subagents[key]?.jsonObject ?: throw PlatformException(400, "Unknown subagent $key")
+            val principal = Principal("user", current.data.str("principal")!!, current.orgId, current.data.str("principal"), "admin")
+            val configId = if (spec.str("type") == "profile") {
+                val profile = service.store.list("profile", projectId = current.projectId).first { it.data.str("name") == spec.str("profile") }
+                profile.data.str("config_id")
+            } else current.data.str("config_id")
+            val timeout = compiled.subagentTimeoutMillis.takeIf { it > 0 } ?: subagentTimeoutMillis
+            val spawnedAt = System.currentTimeMillis()
+            val child = launch(
+                principal, current.projectId!!, configId, spec.str("profile"), task,
+                parentAgentId = current.id,
+                spawnDepth = depth + 1,
+                spawnedAt = spawnedAt,
+                timeoutAt = spawnedAt + timeout,
+            )
+            event(current.projectId!!, current.id, "subagent_spawned", jsonOf("agent_id" to child.str("id"), "key" to key))
+            child.str("id")!!
+        }
     }
 
     suspend fun readAgent(viewer: Record, agentId: String): String {
@@ -950,11 +996,11 @@ class PlatformRuntime(
         return data
     }
 
-    suspend fun mcpTools(agent: Record, server: String, config: JsonObject): List<cc.unitmesh.autodev.agent.AgentTool> {
+    suspend fun mcpTools(agent: Record, compiled: CompiledAgentConfig, server: String, config: JsonObject): List<cc.unitmesh.autodev.agent.AgentTool> {
         val url = config.str("url") ?: return emptyList()
         val headers = mcpHeaders(agent, config)
         val listed = runCatching {
-            egress.postJson(agent, url, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", headers).second
+            egress.postJson(agent, url, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", headers, compiled).second
         }.getOrNull()
         val remote = listed?.let { body ->
             runCatching {
@@ -964,13 +1010,13 @@ class PlatformRuntime(
         }.orEmpty()
         if (remote.isEmpty()) {
             return listOf(platformTool("mcp__${server}__proxy", "Call MCP server $server") { args ->
-                callMcp(agent, url, config, args.str("method") ?: "tools/call", args)
+                callMcp(agent, compiled, url, config, args.str("method") ?: "tools/call", args)
             })
         }
         return remote.map { tool ->
             val name = tool.str("name") ?: "tool"
             platformTool("mcp__${server}__$name", tool.str("description") ?: name) { args ->
-                callMcp(agent, url, config, "tools/call", buildJsonObject {
+                callMcp(agent, compiled, url, config, "tools/call", buildJsonObject {
                     put("name", name)
                     put("arguments", args)
                 })
@@ -990,11 +1036,18 @@ class PlatformRuntime(
         return mapOf("Authorization" to "Bearer ${placeholder(secretId)}")
     }
 
-    private suspend fun callMcp(agent: Record, url: String, config: JsonObject, method: String, params: JsonObject): String {
+    private suspend fun callMcp(
+        agent: Record,
+        compiled: CompiledAgentConfig,
+        url: String,
+        config: JsonObject,
+        method: String,
+        params: JsonObject,
+    ): String {
         val body = buildJsonObject {
             put("jsonrpc", "2.0"); put("id", 1); put("method", method); put("params", params)
         }
-        return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config)).second
+        return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config), compiled).second
     }
 
     fun postIntegration(integration: Record, text: String): String {
@@ -1556,10 +1609,16 @@ class PlatformRuntime(
         return jsonOf("input" to tokens, "output" to estimateTextTokens(reply.text), "totalTokens" to tokens, "estimated" to true)
     }
 
-    private fun estimateTurnCost(agent: Record, prompt: String, answer: String?): CostEstimate {
+    private fun estimateTurnCost(
+        agent: Record,
+        prompt: String,
+        answer: String?,
+        consumeMetered: Boolean = true,
+    ): CostEstimate {
         val compiled = compiledOf(agent)
         val model = compiled?.let { resolveModel(agent.orgId!!, it) }
-        val measured = meteredUsage[agent.id]?.lastOrNull()
+        val calls = if (consumeMetered) meteredUsage.remove(agent.id).orEmpty().toList() else emptyList()
+        val measured = calls.takeIf { it.isNotEmpty() }?.let(::aggregateUsage)
         val tokens = measured?.str("totalTokens")?.toIntOrNull()
             ?: (estimateTextTokens(prompt) + estimateTextTokens(answer.orEmpty()))
         val usage = measured ?: jsonOf("input" to tokens, "output" to 0, "totalTokens" to tokens)
@@ -1567,6 +1626,35 @@ class PlatformRuntime(
         if (catalog > 0.0) return CostEstimate(catalog, if (measured?.bool("estimated") == true) "estimate" else "catalog")
         val fallback = tokens / 1_000_000.0 * FALLBACK_USD_PER_MILLION
         return CostEstimate(fallback.coerceAtLeast(MIN_AUDITABLE_USD), "estimate")
+    }
+
+    private fun aggregateUsage(calls: List<JsonObject>): JsonObject {
+        var input = 0.0
+        var output = 0.0
+        var cacheRead = 0.0
+        var cacheWrite = 0.0
+        var totalTokens = 0L
+        var costTotal = 0.0
+        var estimated = false
+        calls.forEach { call ->
+            input += call.str("input")?.toDoubleOrNull() ?: 0.0
+            output += call.str("output")?.toDoubleOrNull() ?: 0.0
+            cacheRead += call.str("cacheRead")?.toDoubleOrNull() ?: 0.0
+            cacheWrite += call.str("cacheWrite")?.toDoubleOrNull() ?: 0.0
+            totalTokens += call.str("totalTokens")?.toLongOrNull() ?: 0L
+            costTotal += call.obj("cost")?.str("total")?.toDoubleOrNull() ?: 0.0
+            if (call.bool("estimated") == true) estimated = true
+        }
+        if (totalTokens <= 0L) totalTokens = (input + output + cacheRead + cacheWrite).toLong()
+        return jsonOf(
+            "input" to input,
+            "output" to output,
+            "cacheRead" to cacheRead,
+            "cacheWrite" to cacheWrite,
+            "totalTokens" to totalTokens,
+            "estimated" to estimated,
+            "cost" to jsonOf("total" to costTotal),
+        )
     }
 
     private fun settleUsage(agent: Record, requestId: String, answer: String?) {
@@ -1581,7 +1669,6 @@ class PlatformRuntime(
             "actual_cost" to JsonPrimitive(actual.amount.toString()),
             "cost_source" to JsonPrimitive(actual.source),
         ))
-        meteredUsage.remove(agent.id)
     }
 
     private data class CostEstimate(val amount: Double, val source: String)
