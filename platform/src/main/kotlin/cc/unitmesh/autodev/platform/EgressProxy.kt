@@ -481,8 +481,11 @@ private fun String.withoutInjectedSecrets(secrets: Collection<String>, replaceme
 
 internal fun redactSecret(text: String, secret: String, replacement: String): String {
     if (secret.isEmpty() || text.isEmpty()) return text
+    // Replace the raw secret first so a literal `%25` in the credential cannot be
+    // consumed as one percent-encoded `%` byte before the remaining characters match.
+    val literal = text.replace(secret, replacement)
     val secretBytes = secret.toByteArray(StandardCharsets.UTF_8)
-    var next = replaceSecretMatches(text, secretBytes, replacement, plusAsSpace = false)
+    var next = replaceSecretMatches(literal, secretBytes, replacement, plusAsSpace = false)
     next = replaceSecretMatches(next, secretBytes, replacement, plusAsSpace = true)
     return next
 }
