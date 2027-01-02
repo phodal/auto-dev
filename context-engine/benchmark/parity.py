@@ -52,7 +52,8 @@ def main():
     parser.add_argument("--source", type=Path, required=True, help="Memora git checkout containing the snapshot")
     parser.add_argument("--benchmarks", type=Path, required=True)
     args = parser.parse_args()
-    env = dict(**{k: v for k, v in __import__("os").environ.items()}, MEMORA_BIN=str(args.memora.resolve()))
+    env = dict(__import__("os").environ)
+    env["MEMORA_BIN"] = str(args.memora.resolve())
     mismatches = 0
     with TemporaryDirectory() as folder:
         tmp = Path(folder).resolve()
@@ -79,6 +80,32 @@ def main():
                 print(" autodev", hits(auto), file=sys.stderr)
             else:
                 print(f"case {i} same {len(hits(direct))} hits")
+        query = cases(args.benchmarks)[0]["query"]
+        direct_task = invoke(args.memora, direct_db, home, repo, "task-context", query, "--budget", "4096")
+        state = tmp / "autodev-state"
+        state.mkdir()
+        auto_task = json.loads(
+            subprocess.check_output(
+                [
+                    str(args.autodev),
+                    "task-context",
+                    query,
+                    "--workspace",
+                    str(repo),
+                    "--state-dir",
+                    str(state),
+                    "--budget",
+                    "4096",
+                ],
+                env=env,
+                timeout=600,
+            )
+        )
+        if direct_task != auto_task:
+            mismatches += 1
+            print("task-context differs", file=sys.stderr)
+        else:
+            print("task-context same")
     if mismatches:
         raise SystemExit(f"{mismatches} mismatches")
     print("all cases match")

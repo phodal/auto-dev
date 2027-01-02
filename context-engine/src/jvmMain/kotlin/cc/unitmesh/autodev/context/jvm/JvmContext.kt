@@ -2,6 +2,7 @@ package cc.unitmesh.autodev.context.jvm
 
 import cc.unitmesh.autodev.context.CommitRecord
 import cc.unitmesh.autodev.context.ContextEngine
+import cc.unitmesh.autodev.context.ContextSession
 import cc.unitmesh.autodev.context.ContextWorkspace
 import cc.unitmesh.autodev.context.GitHistory
 import cc.unitmesh.autodev.context.InMemoryMemoryStore
@@ -138,7 +139,10 @@ fun openJvmContextEngine(
     root: Path,
     memoryFile: Path? = null,
     workspaceName: String = root.toAbsolutePath().normalize().toString(),
-): ContextEngine {
+): ContextSession {
+    configuredMemoraBinary()?.let { binary ->
+        return openMemoraContextEngine(binary, root, memoryFile, workspaceName)
+    }
     val memory = memoryFile?.let { JvmFileMemoryStore(it) } ?: InMemoryMemoryStore()
     val exclude = memoryFile?.let { file ->
         setOf(

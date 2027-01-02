@@ -21,6 +21,9 @@ class ContextCommandsTest {
         val state = Files.createTempDirectory("cli-context-state")
         workspace.resolve("pay.rs").writeText("pub fn retry_payment() -> u8 { 2 }\n")
         workspace.resolve("charge.rs").writeText("pub fn charge() -> u8 { retry_payment() }\n")
+        git(workspace, "init", "-q")
+        git(workspace, "add", ".")
+        git(workspace, "commit", "-qm", "init")
 
         val storeOut = ByteArrayOutputStream()
         assertEquals(
@@ -74,6 +77,19 @@ class ContextCommandsTest {
         assertEquals("what", json.getValue("intent").jsonPrimitive.content)
         assertTrue(json.getValue("evidence").jsonArray.isNotEmpty())
         assertTrue(json.getValue("used_bytes").jsonPrimitive.content.toInt() <= 4096)
+    }
+
+    private fun git(root: java.nio.file.Path, vararg args: String) {
+        val command = mutableListOf(
+            "git", "-C", root.toString(),
+            "-c", "user.name=Test",
+            "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false",
+        )
+        command += args
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        check(process.waitFor() == 0) { output }
     }
 
     @Test

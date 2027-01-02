@@ -21,7 +21,7 @@ export AUTODEV3_BIN="$PWD/cli/build/install/autodev3/bin/autodev3"
 
 ## 与 Memora 基准对齐
 
-[memora-benchmarks](https://github.com/phodal/memora-benchmarks) 直接调用 Memora CLI。把 `autodev3` 当作同一入口时，先设置 `MEMORA_BIN` 指向同一份 Memora 二进制。带 `--db`、`--home` 或 `--project` 的调用会原样转给该二进制，检索命中与直接运行 Memora 一致。
+[memora-benchmarks](https://github.com/phodal/memora-benchmarks) 直接调用 Memora CLI。设置 `MEMORA_BIN` 后，`autodev3 task-context` 和记忆命令走同一份 Memora 引擎，返回的 JSON 与直接运行 Memora 一致。带 `--db`、`--home` 或 `--project` 的调用也会原样转给该二进制。未设置 `MEMORA_BIN` 时，仍使用本模块的 Kotlin 实现。
 
 ```sh
 export MEMORA_BIN=/path/to/memora

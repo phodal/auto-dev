@@ -3,8 +3,6 @@ package cc.unitmesh.autodev.cli
 import cc.unitmesh.autodev.context.MemoryKind
 import cc.unitmesh.autodev.context.MemoryRecallRequest
 import cc.unitmesh.autodev.context.TaskContextRequest
-import cc.unitmesh.autodev.context.encodeRecall
-import cc.unitmesh.autodev.context.encodeTaskContext
 import cc.unitmesh.autodev.host.jvm.openLocalContext
 import java.io.PrintStream
 import java.nio.file.Path
@@ -14,23 +12,23 @@ internal fun runContextCommand(args: List<String>, out: PrintStream): Int {
     val engine = openLocalContext(parsed.workspace, parsed.memoryFile)
     when (parsed.action) {
         ContextAction.TASK -> {
-            val packed = engine.assemble(
-                TaskContextRequest(
-                    query = parsed.query,
-                    intent = parsed.intent,
-                    budgetBytes = parsed.budgetBytes,
-                    budgetTokens = parsed.budgetTokens,
+            out.println(
+                engine.assembleText(
+                    TaskContextRequest(
+                        query = parsed.query,
+                        intent = parsed.intent,
+                        budgetBytes = parsed.budgetBytes,
+                        budgetTokens = parsed.budgetTokens,
+                    ),
                 ),
             )
-            out.println(encodeTaskContext(packed))
         }
         ContextAction.STORE -> {
             val record = engine.memoryStore().store(parsed.query, parsed.kind)
             out.println("${record.id}\t${record.state.name.lowercase()}\t${record.content}")
         }
         ContextAction.RECALL -> {
-            val result = engine.recall(MemoryRecallRequest(parsed.query, budget = parsed.budgetBytes ?: 4096))
-            out.println(encodeRecall(result))
+            out.println(engine.recallText(MemoryRecallRequest(parsed.query, budget = parsed.budgetBytes ?: 4096)))
         }
         ContextAction.INBOX -> {
             engine.memoryStore().list()

@@ -5,39 +5,51 @@ import kotlinx.serialization.json.Json
 
 private val WIRE = Json { encodeDefaults = true; explicitNulls = false }
 
+interface ContextSession {
+    fun memoryStore(): MemoryStore
+    fun index(): CodeIndexSnapshot
+    fun search(query: String, limit: Int = 8): SearchResult
+    fun recall(request: MemoryRecallRequest): MemoryRecallResult
+    fun inspect(request: MemoryRecallRequest): MemoryRecallResult
+    fun simulate(request: MemoryRecallRequest, trial: List<Long>): RecallInspection
+    fun assemble(request: TaskContextRequest): TaskContext
+    fun assembleText(request: TaskContextRequest): String = encodeTaskContext(assemble(request))
+    fun recallText(request: MemoryRecallRequest): String = encodeRecall(recall(request))
+}
+
 class ContextEngine(
     private val workspace: ContextWorkspace,
     private val history: GitHistory = GitHistory { emptyList() },
     private val memory: MemoryStore = InMemoryMemoryStore(),
     private val workspaceName: String = "default",
-) {
+) : ContextSession {
     private var cached: CodeIndex? = null
 
-    fun memoryStore(): MemoryStore = memory
+    override fun memoryStore(): MemoryStore = memory
 
-    fun index(): CodeIndexSnapshot {
+    override fun index(): CodeIndexSnapshot {
         val index = ensureIndex()
         return CodeIndexSnapshot(index.files.size, index.symbols.size, workspace.head())
     }
 
-    fun search(query: String, limit: Int = 8): SearchResult {
+    override fun search(query: String, limit: Int): SearchResult {
         validateQuery(query)
         if (limit !in 1..50) throw ContextEngineException("limit 须在 1..50")
         val hits = rankedHits(query).take(limit).map { it.toHit(ensureIndex()) }
         return SearchResult(query, hits)
     }
 
-    fun recall(request: MemoryRecallRequest): MemoryRecallResult = recallMemories(memory, request)
+    override fun recall(request: MemoryRecallRequest): MemoryRecallResult = recallMemories(memory, request)
 
-    fun inspect(request: MemoryRecallRequest): MemoryRecallResult = recall(request)
+    override fun inspect(request: MemoryRecallRequest): MemoryRecallResult = recall(request)
 
-    fun simulate(request: MemoryRecallRequest, trial: List<Long>): RecallInspection {
+    override fun simulate(request: MemoryRecallRequest, trial: List<Long>): RecallInspection {
         val actual = recallMemories(memory, request)
         val preview = recallMemories(memory, request, trial.toSet())
         return RecallInspection(actual, preview)
     }
 
-    fun assemble(request: TaskContextRequest): TaskContext {
+    override fun assemble(request: TaskContextRequest): TaskContext {
         validateQuery(request.query)
         val limits = BudgetLimits.resolve(request.budgetBytes, request.budgetTokens)
         val intent = resolveIntent(request.intent, request.query)
