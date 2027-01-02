@@ -106,7 +106,14 @@ fun exportExecutionHarness(request: HarnessExportRequest) {
     }
 }
 
-fun loadExecutionHarness(directory: Path, workspace: Path? = null): ExecutionHarness {
+fun loadExecutionHarness(directory: Path, workspace: Path? = null): ExecutionHarness =
+    parseHarness(directory, workspace).first
+
+/** Return the exact bytes decoded by the loader, without a second filesystem walk. */
+fun readHarnessTree(directory: Path, workspace: Path? = null): Map<String, String> =
+    parseHarness(directory, workspace).second
+
+private fun parseHarness(directory: Path, workspace: Path?): Pair<ExecutionHarness, Map<String, String>> {
     val input = directory.toAbsolutePath().normalize()
     require(Files.exists(input, NOFOLLOW_LINKS)) { "找不到 Harness 目录" }
     require(!Files.isSymbolicLink(input)) { "不允许使用符号链接" }
@@ -189,7 +196,7 @@ fun loadExecutionHarness(directory: Path, workspace: Path? = null): ExecutionHar
         skillFiles = skillFiles,
     ).also {
         if (it.mode == HarnessMode.CUSTOM) require(it.preamble.isNotEmpty()) { "自定义模式需要非空的 preamble.md" }
-    }
+    } to files
 }
 
 internal fun buildHarnessSnapshot(
@@ -394,7 +401,7 @@ private fun allowedDirectory(relative: String): Boolean {
     return parts.size == 2 && parts[0] == "skills" && validSkillName(parts[1])
 }
 
-private fun allowedFile(relative: String): Boolean {
+internal fun allowedFile(relative: String): Boolean {
     if (relative in REQUIRED_FILES) return true
     val parts = relative.split('/')
     if (parts.size == 2 && parts[0] == "tools" && TOOL_FILE.matches(parts[1])) return true
@@ -409,7 +416,7 @@ private fun registeredToolNames(root: Path, effects: Set<Effect>, codeMode: Bool
     return names
 }
 
-private fun requireOutside(workspace: Path, other: Path, message: String) {
+internal fun requireOutside(workspace: Path, other: Path, message: String) {
     require(other != workspace && !other.startsWith(workspace) && !workspace.startsWith(other)) { message }
 }
 

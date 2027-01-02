@@ -52,14 +52,16 @@ test("the packaged CLI rejects incomplete configuration and unsafe credential en
   assert.equal((await run(["--session", "--allow-write"])).status, 2);
 });
 
-async function captureModel(t) {
+async function captureModel(t, reply = () => ({ content: "ok" })) {
   const sent = [];
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
     sent.push({ body: JSON.parse(body), headers: request.headers });
     response.writeHead(200, { "content-type": "text/event-stream" });
-    response.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    const delta = reply(sent.at(-1).body);
+    const choices = [{ delta, finish_reason: delta.tool_calls ? "tool_calls" : "stop" }];
+    response.end("data: " + JSON.stringify({ choices }) + "\n\ndata: [DONE]\n\n");
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -182,4 +184,45 @@ test("two real CLI processes share a journal and narrow their capabilities on re
   assert.equal(await readFile(join(root, "note"), "utf8"), "after\n");
   const journal = await readFile(join(state, "demo", "session.jsonl"), "utf8");
   assert.doesNotMatch(journal + result.out + result.err + again.out + again.err, /test-value/);
+});
+
+test("harness evolve limits tools to isolated rollouts and selects an existing anonymous result", async t => {
+  const root = await mkdtemp(join(tmpdir(), "autodev-evolve-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const tasks = join(root, "tasks.json"), output = join(root, "out");
+  await writeFile(tasks, JSON.stringify([
+    { name: "demo", domain: "code", prompt: "调整内容", source: { "a.txt": "original" } },
+  ]));
+  let executions = 0, blind;
+  const { server, sent } = await captureModel(t, body => {
+    const last = body.messages.at(-1);
+    if (body.tools?.length) {
+      if (last.role === "tool") return { content: "已写入" };
+      const content = "revision-" + ++executions;
+      return { tool_calls: [call("change", "write", { path: "a.txt", content })] };
+    }
+    const data = JSON.parse(last.content);
+    if (data.deliverables) {
+      blind = data;
+      return { content: '{"choice":"A"}' };
+    }
+    if (data.chosen) return { content: "{}" };
+    return { content: '{"patch":{},"reason":"保留","evidence":[]}' };
+  });
+  const result = await run([
+    "harness", "evolve", "--tasks", tasks, "--output", output, "--k", "2", "--mode", "sequential",
+  ], { AUTODEV3_MODEL: "fixture", AUTODEV3_BASE_URL: "http://127.0.0.1:" + server.address().port + "/v1" });
+  assert.equal(result.status, 0, result.err);
+  assert.equal(executions, 8);
+  assert.equal(sent.length, 24);
+  assert.deepEqual(Object.keys(blind).sort(), ["deliverables", "source", "task"]);
+  assert.deepEqual(Object.keys(blind.deliverables).sort(), ["A", "B"]);
+  for (const { body } of sent) {
+    assert.ok(!body.tools?.some(tool => tool.function.name === "bash"));
+  }
+  const home = join(output, "tasks", "demo");
+  const adopted = JSON.parse(await readFile(join(home, "delivery.json"), "utf8"));
+  assert.match(adopted.execution, /^c[12]$/);
+  assert.equal(await readFile(join(home, adopted.execution, "deliverable.txt"), "utf8"), blind.deliverables.A);
+  assert.equal(await readFile(join(home, "source", "a.txt"), "utf8"), "original");
 });
