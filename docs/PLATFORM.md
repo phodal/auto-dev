@@ -91,6 +91,29 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。
 
+## Managed Agent 控制面
+
+`:durable` 的租约和 fencing token 是唯一执行权威。`SessionSupervisor` 只领取并投递收件箱，`PlatformRuntime.drainOnce` 把执行交给 Supervisor。`Maintenance` 只做输入投递、审批到期、webhook 和机器健康检查，不另开调度器。`:worker` 守护进程的 heartbeat / poll 只证明机器在线，不授予会话执行权。
+
+Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过期后领取同一会话。`AT_MOST_ONCE` 步骤只能核对，不能重做。无法确认副作用时进入 `UNKNOWN` 并阻塞队首。人工核对接口是 `POST .../runs/{request}/reconcile`，只记录审计结果并解除队首，不重新执行原操作。
+
+执行环境通过 `ExecutionEnv.capabilities` 声明四层恢复和隔离能力：
+
+| 字段 | 本地机器 | 出站 BYO 机器 |
+|---|---|---|
+| 历史恢复 `history_recovery` | 是 | 是，日志在控制面 |
+| 逻辑恢复 `logical_recovery` | 是 | 是 |
+| 现场恢复 `live_recovery` | `semantic_continuation` | `none` |
+| 副作用安全恢复 `side_effect_safe_recovery` | 是，靠回执 | 是，靠控制面回执 |
+| 凭据出口 `credential_egress` | 否 | 否 |
+| 网络隔离 `network_isolation` | 否 | 否 |
+
+请求 `required_capabilities` 超出目标环境时返回 409，不静默降级。远端机器离线时显式失败，并说明现场不能迁移到另一台机器或本地目录。
+
+一次 Run 分别记录三个事实：`run_completed`、`artifact_delivered`、`verification_passed`。执行完成不会自动把后两项标为通过。产物上传或验证失败可以单独重试。忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
+
+本阶段不覆盖真实多租户 microVM、Egress 凭据代理、跨重启 Worker 结果查询，以及原生 provider session 续接。这些仍属后续阶段。
+
 ## 验收范围
 
-`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析，以及 DeepSeek 目录、默认端点、配置编译和密钥注入。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环，以及文件与进程作业。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队，取消只作用于尚未投递的输入。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
+`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
