@@ -6,8 +6,15 @@ import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -54,6 +61,31 @@ class PlatformOpenApiTest {
             .obj("AgentInputRequest")!!.obj("properties")!!.obj("attachments")!!
         assertEquals("array", attachments.str("type"))
         assertEquals("#/components/schemas/ArtifactUploadRequest", attachments.obj("items")!!["\$ref"]!!.jsonPrimitive.content)
+        val inputProps = document.obj("components")!!.obj("schemas")!!.obj("AgentInputRequest")!!.obj("properties")!!
+        assertTrue(inputProps.obj("actor") != null)
+        assertTrue(inputProps.obj("required_capabilities") != null)
+        val catalogSchema = document.obj("paths")!!.obj("/api/v1/provider-catalog")!!.obj("get")!!
+            .obj("responses")!!.obj("200")!!.obj("content")!!.obj("application/json")!!.obj("schema")!!
+        assertEquals("array", catalogSchema.str("type"))
+        val sse = document.obj("paths")!!.obj("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream")!!.obj("get")!!
+            .obj("responses")!!.obj("200")!!.obj("content")!!
+        assertTrue(sse.containsKey("text/event-stream"))
+        assertEquals("user_id", document.obj("components")!!.obj("schemas")!!.obj("Principal")!!.obj("properties")!!.keys.first { it == "user_id" })
+        assertTrue("invocation_id" in document.obj("components")!!.obj("schemas")!!.obj("Invocation")!!.obj("properties")!!.keys)
+
+        val catalog = platformJson.parseToJsonElement(client.get("/api/v1/provider-catalog").bodyAsText())
+        assertTrue(catalog is JsonArray)
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText(),
+        ).jsonObject
+        val me = platformJson.parseToJsonElement(
+            client.get("/api/v1/me") { header(HttpHeaders.Authorization, "Bearer ${boot.str("token")}") }.bodyAsText(),
+        ).jsonObject
+        assertTrue(me.str("user_id") != null)
+        assertTrue(me["projects"] is JsonArray)
         runtime.close()
         sessions.close()
         store.close()

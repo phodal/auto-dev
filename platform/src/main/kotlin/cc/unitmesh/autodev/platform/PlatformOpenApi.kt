@@ -44,7 +44,7 @@ private fun openApiPaths(): JsonObject = buildJsonObject {
     path("/api/v1/login", post = op("登录", tag = "auth", secured = false, request = "LoginRequest", response = "Session"))
     path("/api/v1/me", get = op("当前主体", tag = "auth", response = "Principal"))
     path("/api/v1/me/api-keys", post = op("签发个人 API Key", tag = "auth", request = "ApiKeyRequest", response = "ApiKey"))
-    path("/api/v1/provider-catalog", get = op("内置模型供应商目录", tag = "auth", secured = false, response = "object"))
+    path("/api/v1/provider-catalog", get = op("内置模型供应商目录", tag = "auth", secured = false, response = "CatalogProvider", array = true))
 
     path("/api/v1/orgs", post = op("创建组织", tag = "orgs", request = "NameRequest", response = "Organization"))
     path("/api/v1/orgs/{org}/projects",
@@ -109,7 +109,7 @@ private fun openApiPaths(): JsonObject = buildJsonObject {
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/enter", post = op("进入脏工作区", tag = "agents", request = "WorkspaceEnterRequest", response = "Workspace", params = listOf("org", "project", "agent")))
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/workspace/destroy", post = op("销毁会话工作区", tag = "agents", request = "WorkspaceDestroyRequest", response = "Workspace", params = listOf("org", "project", "agent")))
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events", get = op("列出 Agent 事件", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent")))
-    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream", get = op("订阅 Agent 事件流", tag = "agents", response = "text", params = listOf("org", "project", "agent")))
+    path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/events/stream", get = op("订阅 Agent 事件流", tag = "agents", response = "sse", params = listOf("org", "project", "agent")))
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/turns/{turn}/trace", get = op("读取回合追踪", tag = "agents", response = "Event", array = true, params = listOf("org", "project", "agent", "turn")))
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/attachments", post = op("上传附件", tag = "agents", request = "ArtifactUploadRequest", response = "Attachment", params = listOf("org", "project", "agent")))
     path("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/artifacts/{artifact}", get = op("下载产物", tag = "agents", response = "binary", params = listOf("org", "project", "agent", "artifact")))
@@ -137,7 +137,8 @@ private fun openApiSchemas(): JsonObject = buildJsonObject {
     schema("BootstrapRequest", mapOf("email" to "string", "password" to "string", "org_name" to "string"), required = listOf("email", "password"))
     schema("LoginRequest", mapOf("email" to "string", "password" to "string", "org_id" to "string"), required = listOf("email", "password"))
     schema("Session", mapOf("token" to "string", "user_id" to "string", "org_id" to "string", "project_id" to "string"))
-    schema("Principal", mapOf("kind" to "string", "id" to "string", "org_id" to "string", "role" to "string"))
+    schema("Principal", mapOf("kind" to "string", "user_id" to "string", "org_id" to "string", "role" to "string", "project_ids" to "array", "projects" to "projects"))
+    schema("CatalogProvider", mapOf("name" to "string", "api" to "string", "base_url" to "string", "default_model" to "string"))
     schema("ApiKeyRequest", mapOf("name" to "string", "role" to "string", "project_ids" to "array"))
     schema("ApiKey", mapOf("id" to "string", "name" to "string", "token" to "string", "role" to "string"))
     schema("NameRequest", mapOf("name" to "string"), required = listOf("name"))
@@ -173,7 +174,7 @@ private fun openApiSchemas(): JsonObject = buildJsonObject {
     schema("AgentProfile", mapOf("id" to "string", "name" to "string", "config_id" to "string"))
     schema("LaunchAgentRequest", mapOf("config" to "string", "profile" to "string", "message" to "string", "actor" to "object"))
     schema("Agent", mapOf("id" to "string", "project_id" to "string", "state" to "string", "config_id" to "string"))
-    schema("AgentInputRequest", mapOf("request_id" to "string", "text" to "string", "delivery_mode" to "string", "attachments" to "attachments", "deliver_at" to "integer"))
+    schema("AgentInputRequest", mapOf("request_id" to "string", "text" to "string", "delivery_mode" to "string", "attachments" to "attachments", "deliver_at" to "integer", "actor" to "object", "required_capabilities" to "object"))
     schema("SteerRequest", mapOf("request_id" to "string", "text" to "string"), required = listOf("text"))
     schema("AgentInput", mapOf("id" to "string", "agent_id" to "string", "text" to "string", "state" to "string", "delivery_mode" to "string"))
     schema("RunFacts", mapOf("request_id" to "string", "run_completed" to "boolean", "artifact_delivered" to "boolean", "verification_passed" to "boolean", "status" to "string"))
@@ -181,7 +182,7 @@ private fun openApiSchemas(): JsonObject = buildJsonObject {
     schema("ArtifactUploadRequest", mapOf("name" to "string", "content_base64" to "string", "content_type" to "string"))
     schema("VerifyRequest", mapOf("verifier" to "string", "evidence_ref" to "string", "checked_at" to "string", "kind" to "string", "outcome" to "string"))
     schema("ChangeConfigRequest", mapOf("config_id" to "string"), required = listOf("config_id"))
-    schema("Invocation", mapOf("id" to "string", "state" to "string", "input_summary" to "string", "output_summary" to "string"))
+    schema("Invocation", mapOf("invocation_id" to "string", "session_id" to "string", "agent_id" to "string", "state" to "string", "input_summary" to "string", "output_summary" to "string"))
     schema("Workspace", mapOf("path" to "string", "dirty" to "boolean", "branch" to "string"))
     schema("WorkspaceEnterRequest", mapOf("acknowledge_dirty" to "boolean"))
     schema("WorkspaceDestroyRequest", mapOf("force" to "boolean"))
@@ -268,10 +269,11 @@ private fun content(schema: String, array: Boolean): JsonObject {
         "text" -> "text/plain"
         "html" -> "text/html"
         "binary" -> "application/octet-stream"
+        "sse" -> "text/event-stream"
         else -> "application/json"
     }
     val schemaObject = when (schema) {
-        "text", "html", "binary" -> jsonOf("type" to "string")
+        "text", "html", "binary", "sse" -> jsonOf("type" to "string")
         "object" -> jsonOf("type" to "object", "additionalProperties" to true)
         else -> jsonOf("\$ref" to "#/components/schemas/$schema")
     }
@@ -303,6 +305,7 @@ private fun kotlinx.serialization.json.JsonObjectBuilder.schema(
 private fun propertySchema(type: String): JsonObject = when (type) {
     "array" -> jsonOf("type" to "array", "items" to jsonOf("type" to "string"))
     "attachments" -> jsonOf("type" to "array", "items" to jsonOf("\$ref" to "#/components/schemas/ArtifactUploadRequest"))
+    "projects" -> jsonOf("type" to "array", "items" to jsonOf("\$ref" to "#/components/schemas/Project"))
     "object" -> jsonOf("type" to "object", "additionalProperties" to true)
     else -> jsonOf("type" to type)
 }

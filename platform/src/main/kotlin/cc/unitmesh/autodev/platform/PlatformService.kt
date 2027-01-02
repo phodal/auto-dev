@@ -417,15 +417,14 @@ class PlatformService(
         project(principal, projectId)
         if (kind !in integrationKinds) throw PlatformException(400, "Unsupported integration kind")
         rejectPlaintextIntegrationCredentials(settings)
-        settings.str("secret_id")?.let { secretId -> ownedSecret(principal, secretId) }
-        settings.str("signing_secret_id")?.let { secretId -> ownedSecret(principal, secretId) }
-        settings.str("webhook_url")?.let { url ->
-            try {
-                UrlPolicy.checkPublicHttp(url, allowPrivateNetwork)
-            } catch (failure: IllegalArgumentException) {
-                throw PlatformException(403, failure.message ?: "Integration destination is blocked")
-            }
+        val signingSecret = settings.str("signing_secret")?.takeIf { it.isNotBlank() }
+        val signingSecretId = settings.str("signing_secret_id")?.takeIf { it.isNotBlank() }
+        if (signingSecret != null && signingSecretId != null) {
+            throw PlatformException(400, "Provide either signing_secret or signing_secret_id, not both")
         }
+        settings.str("secret_id")?.let { secretId -> requireGrantedSecret(principal, projectId, secretId) }
+        signingSecretId?.let { secretId -> requireGrantedSecret(principal, projectId, secretId) }
+        settings.str("webhook_url")?.let { url -> checkIntegrationUrl(url, allowPrivateNetwork) }
         val id = newId("itg")
         val data = buildJsonObject {
             put("id", id)
@@ -445,12 +444,21 @@ class PlatformService(
         settings.str("signing_secret")?.takeIf { it.isNotBlank() }?.let { return it }
         val secretId = settings.str("signing_secret_id")?.takeIf { it.isNotBlank() } ?: return null
         val orgId = integration.orgId ?: return null
+        val projectId = integration.projectId ?: return null
+        val secret = store.get("secret", secretId) ?: return null
+        if (secret.orgId != orgId) return null
+        if (!granted(projectId, "secret", secretId)) {
+            throw PlatformException(403, "Secret is not granted to this project")
+        }
         return runCatching { secretValue(orgId, secretId) }.getOrNull()
     }
 
-    private fun ownedSecret(principal: Principal, secretId: String) {
+    private fun requireGrantedSecret(principal: Principal, projectId: String, secretId: String) {
         val secret = store.get("secret", secretId) ?: throw PlatformException(404, "Secret not found")
         if (secret.orgId != principal.orgId) throw PlatformException(404, "Secret not found")
+        if (!granted(projectId, "secret", secretId)) {
+            throw PlatformException(403, "Secret is not granted to this project")
+        }
     }
 
     private fun publicIntegration(data: JsonObject): JsonObject {

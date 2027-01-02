@@ -473,7 +473,15 @@ fun Application.platformApi(
             }
             val parsed = Integrations.parse(integration.data.str("kind") ?: "custom", body)
             val principal = Principal("org", integration.orgId!!, integration.orgId, null, "admin")
-            val launched = runtime.launch(principal, integration.projectId!!, body.str("config"), body.str("profile") ?: integration.data.obj("settings")?.str("profile_id"), parsed.text, parsed.actor)
+            val launched = runtime.launch(
+                principal,
+                integration.projectId!!,
+                body.str("config"),
+                body.str("profile") ?: integration.data.obj("settings")?.str("profile_id"),
+                parsed.text,
+                parsed.actor,
+                parsed.thread?.let { JsonObject(it + ("integration_id" to kotlinx.serialization.json.JsonPrimitive(integration.id)) + ("kind" to kotlinx.serialization.json.JsonPrimitive(parsed.kind))) },
+            )
             call.respond(launched)
         }
         post("/api/v1/orgs/{org}/projects/{project}/actors") {

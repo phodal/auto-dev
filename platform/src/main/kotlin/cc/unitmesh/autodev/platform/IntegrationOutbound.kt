@@ -1,7 +1,11 @@
 package cc.unitmesh.autodev.platform
 
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.net.URI
 
 internal val integrationKinds = setOf(
@@ -15,6 +19,8 @@ private val plaintextCredentialKeys = setOf(
 private val slackHosts = setOf("slack.com", "www.slack.com")
 private val discordHosts = setOf("discord.com", "www.discord.com", "discordapp.com")
 private val githubHosts = setOf("api.github.com")
+private const val githubUserAgent = "AutoDev-Platform/4.0"
+private const val discordUserAgent = "DiscordBot (https://github.com/phodal/auto-dev, 4.0.0)"
 
 internal data class IntegrationDelivery(
     val url: String,
@@ -29,6 +35,8 @@ internal suspend fun deliverIntegration(
     integration: Record,
     text: String,
     compiled: CompiledAgentConfig? = null,
+    thread: JsonObject? = null,
+    target: JsonObject? = null,
 ): String {
     val current = service.store.get("integration", integration.id)
         ?: throw PlatformException(404, "Integration not found")
@@ -36,12 +44,15 @@ internal suspend fun deliverIntegration(
     if (text.isBlank()) throw PlatformException(400, "text is required")
     val kind = current.data.str("kind") ?: "custom"
     val settings = current.data.obj("settings") ?: JsonObject(emptyMap())
+    val destination = resolveIntegrationTarget(current, settings, thread, target)
+    // Enforce the agent network policy before reading credentials or sending.
+    val preview = buildIntegrationDelivery(kind, destination, text, "preview-token", service.allowPrivateNetwork)
+    rejectAgentDisallowedHost(compiled, preview.url)
     val secretId = settings.str("secret_id")
         ?: throw PlatformException(400, "Integration secret_id is required")
-    val credential = resolveIntegrationSecret(service, current, secretId, destinationHost(kind, settings, service.allowPrivateNetwork))
-    val request = buildIntegrationDelivery(kind, settings, text, credential, service.allowPrivateNetwork)
+    val credential = resolveIntegrationSecret(service, current, secretId, preview.host)
+    val request = buildIntegrationDelivery(kind, destination, text, credential, service.allowPrivateNetwork)
     requireSecretHost(service, current, secretId, request.host)
-    rejectAgentDisallowedHost(compiled, request.url)
     val exchange = try {
         http.exchange(
             "POST",
@@ -55,6 +66,8 @@ internal suspend fun deliverIntegration(
         throw cancelled
     } catch (failure: IllegalArgumentException) {
         throw PlatformException(403, failure.message ?: "Integration destination is blocked")
+    } catch (_: java.net.UnknownHostException) {
+        throw PlatformException(403, "Integration destination could not be resolved")
     } catch (_: Exception) {
         throw PlatformException(502, "Integration delivery failed")
     }
@@ -83,8 +96,37 @@ internal suspend fun deliverIntegration(
     return result.toString()
 }
 
-private fun destinationHost(kind: String, settings: JsonObject, allowPrivate: Boolean): String =
-    buildIntegrationDelivery(kind, settings, "preview", "preview-token", allowPrivate).host
+private fun resolveIntegrationTarget(
+    integration: Record,
+    settings: JsonObject,
+    thread: JsonObject?,
+    target: JsonObject?,
+): JsonObject {
+    val merged = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
+    settings.forEach { (key, value) -> merged[key] = value }
+    thread?.forEach { (key, value) ->
+        val text = (value as? JsonPrimitive)?.content
+        if (key != "integration_id" && key != "kind" && !text.isNullOrBlank() && text != "null") merged[key] = value
+    }
+    if (target != null) {
+        val requestedIntegration = target.str("integration_id") ?: target.str("integration")
+        if (!requestedIntegration.isNullOrBlank() &&
+            requestedIntegration != integration.id &&
+            requestedIntegration != integration.data.str("name")
+        ) {
+            throw PlatformException(403, "Target is outside the current integration")
+        }
+        listOf("channel", "channel_id", "thread_ts", "message_id", "issue_number", "pull_number", "comment_id").forEach { key ->
+            val requested = target.str(key) ?: return@forEach
+            val allowed = setOfNotNull(settings.str(key), thread?.str(key), merged[key]?.let { (it as? JsonPrimitive)?.content })
+            if (allowed.isNotEmpty() && requested !in allowed) {
+                throw PlatformException(403, "Target is outside the current integration")
+            }
+            merged[key] = JsonPrimitive(requested)
+        }
+    }
+    return JsonObject(merged)
+}
 
 private fun resolveIntegrationSecret(
     service: PlatformService,
@@ -176,11 +218,11 @@ private fun slackDelivery(settings: JsonObject, text: String, credential: String
         "Slack channel",
     )
     val base = officialApiBase("slack", settings, "https://slack.com", slackHosts, allowPrivate)
-    val payload = jsonOf(
-        "channel" to channel,
-        "text" to text,
-        "thread_ts" to settings.str("thread_ts"),
-    )
+    val payload = buildJsonObject {
+        put("channel", channel)
+        put("text", text)
+        settings.str("thread_ts")?.takeIf { it.isNotBlank() }?.let { put("thread_ts", it) }
+    }
     return delivery("$base/api/chat.postMessage", mapOf("Authorization" to bearer(credential)), payload.toString())
 }
 
@@ -191,28 +233,45 @@ private fun discordDelivery(settings: JsonObject, text: String, credential: Stri
     )
     val base = officialApiBase("discord", settings, "https://discord.com", discordHosts, allowPrivate)
     val token = if (credential.startsWith("Bot ", ignoreCase = true)) credential else "Bot $credential"
+    val payload = buildJsonObject {
+        put("content", text)
+        put("allowed_mentions", buildJsonObject { put("parse", JsonArray(emptyList())) })
+        settings.str("message_id")?.takeIf { it.isNotBlank() }?.let { messageId ->
+            put("message_reference", buildJsonObject {
+                put("message_id", messageId)
+                put("channel_id", channel)
+            })
+        }
+    }
     return delivery(
         "$base/api/v10/channels/$channel/messages",
-        mapOf("Authorization" to token),
-        jsonOf("content" to text).toString(),
+        mapOf("Authorization" to token, "User-Agent" to discordUserAgent),
+        payload.toString(),
     )
 }
 
 private fun githubDelivery(settings: JsonObject, text: String, credential: String, allowPrivate: Boolean): IntegrationDelivery {
     val owner = requireDestinationId(settings.str("owner"), "GitHub owner")
     val repo = requireDestinationId(settings.str("repo"), "GitHub repo")
-    val issue = requireDestinationId(
+    val issue = requirePositiveIssue(
         settings.str("issue_number") ?: settings.str("pull_number") ?: settings.int("issue_number")?.toString()
             ?: settings.int("pull_number")?.toString(),
-        "GitHub issue_number or pull_number",
     )
     val base = officialApiBase("github", settings, "https://api.github.com", githubHosts, allowPrivate)
+    val commentId = settings.str("comment_id")
+    val review = settings.bool("review_comment") == true && !commentId.isNullOrBlank()
+    val path = if (review) {
+        "$base/repos/$owner/$repo/pulls/$issue/comments/${requireDestinationId(commentId, "GitHub comment_id")}/replies"
+    } else {
+        "$base/repos/$owner/$repo/issues/$issue/comments"
+    }
     return delivery(
-        "$base/repos/$owner/$repo/issues/$issue/comments",
+        path,
         mapOf(
             "Authorization" to bearer(credential),
             "Accept" to "application/vnd.github+json",
             "X-GitHub-Api-Version" to "2022-11-28",
+            "User-Agent" to githubUserAgent,
         ),
         jsonOf("body" to text).toString(),
     )
@@ -238,7 +297,6 @@ private fun officialApiBase(
 ): String {
     val override = settings.str("api_base")?.trim()?.trimEnd('/')
     if (override.isNullOrBlank()) return defaultBase
-    // Reject unofficial hosts from the URL itself so allowlist failures do not depend on DNS.
     inspectIntegrationUrl(override)
     val host = hostOfUrl(override)
     if (host !in officialHosts && !allowPrivate) {
@@ -248,7 +306,7 @@ private fun officialApiBase(
     return override
 }
 
-private fun inspectIntegrationUrl(url: String) {
+internal fun inspectIntegrationUrl(url: String) {
     val uri = try {
         URI(url)
     } catch (_: Exception) {
@@ -261,13 +319,14 @@ private fun inspectIntegrationUrl(url: String) {
     if (uri.userInfo != null) throw PlatformException(403, "URL must not contain credentials")
 }
 
-private fun checkIntegrationUrl(url: String, allowPrivate: Boolean) {
+internal fun checkIntegrationUrl(url: String, allowPrivate: Boolean) {
+    inspectIntegrationUrl(url)
     try {
         UrlPolicy.checkPublicHttp(url, allowPrivate)
-    } catch (failure: IllegalArgumentException) {
-        throw PlatformException(403, failure.message ?: "Integration destination is blocked")
-    } catch (failure: java.net.UnknownHostException) {
-        throw PlatformException(502, "Integration destination could not be resolved")
+    } catch (_: IllegalArgumentException) {
+        throw PlatformException(403, "Integration destination is blocked")
+    } catch (_: java.net.UnknownHostException) {
+        throw PlatformException(403, "Integration destination could not be resolved")
     }
 }
 
@@ -287,6 +346,14 @@ private fun hostOfUrl(url: String): String =
 private fun requireDestinationId(value: String?, label: String): String {
     val id = value?.trim().orEmpty()
     if (id.isEmpty()) throw PlatformException(400, "$label is required")
+    if (id == "." || id == "..") throw PlatformException(400, "$label is invalid")
     if (!id.matches(Regex("[A-Za-z0-9._:-]+"))) throw PlatformException(400, "$label is invalid")
+    return id
+}
+
+private fun requirePositiveIssue(value: String?): String {
+    val id = requireDestinationId(value, "GitHub issue_number or pull_number")
+    val number = id.toIntOrNull() ?: throw PlatformException(400, "GitHub issue_number or pull_number is invalid")
+    if (number <= 0) throw PlatformException(400, "GitHub issue_number or pull_number is invalid")
     return id
 }
