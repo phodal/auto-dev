@@ -105,10 +105,15 @@ class PlatformManagedAgentFaultTest {
         val loopAgent = launch(looping, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
         kotlinx.coroutines.runBlocking {
             looping.submit(boot.principal, boot.project, loopAgent, "req-loop", "hello", "enqueue")
-            repeat(4) {
+            repeat(2) { attempt ->
                 coroutineScope {
-                    val running = async(Dispatchers.Default) { runCatching { looping.drainOnce() } }
-                    delay(40)
+                    val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    val running = async(Dispatchers.Default) {
+                        runCatching { looping.drainOnce() }
+                    }
+                    val deadline = System.currentTimeMillis() + 2_000
+                    while (loopCalls.get() < attempt + 1 && System.currentTimeMillis() < deadline) delay(10)
+                    started.complete(Unit)
                     running.cancel()
                     running.join()
                 }
@@ -118,7 +123,7 @@ class PlatformManagedAgentFaultTest {
             assertEquals("FAILED", capped)
             looping.drainOnce()
             assertEquals("FAILED", looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status)
-            assertTrue(loopCalls.get() <= 4, "crash loop exceeded the attempt cap: ${loopCalls.get()}")
+            assertEquals(2, loopCalls.get())
         }
         looping.close()
         store.close()
@@ -130,12 +135,20 @@ class PlatformManagedAgentFaultTest {
         val boot = bootstrap(store, dir)
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
         val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { request, _ ->
-            if (request.messages.none { it.role == "toolResult" }) {
-                Message.assistant(model, listOf(buildJsonObject {
+            val lastUser = request.messages.indexOfLast { it.role == "user" }
+            val lastUserText = request.messages.getOrNull(lastUser)?.text.orEmpty()
+            val answered = lastUser >= 0 && request.messages.drop(lastUser + 1).any { it.role == "toolResult" }
+            when {
+                lastUserText.contains("write again") && !answered -> Message.assistant(model, listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "w2"); put("name", "write")
+                    put("arguments", buildJsonObject { put("path", "note2.txt"); put("content", "twice") })
+                }), StopReason.TOOL_USE)
+                request.messages.none { it.role == "toolResult" } -> Message.assistant(model, listOf(buildJsonObject {
                     put("type", "toolCall"); put("id", "w1"); put("name", "write")
                     put("arguments", buildJsonObject { put("path", "note.txt"); put("content", "once") })
                 }), StopReason.TOOL_USE)
-            } else Message.assistant(model, listOf(textBlock("wrote")))
+                else -> Message.assistant(model, listOf(textBlock("wrote")))
+            }
         })
         runtime.loseWriteReceipt = true
         val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"permission":{"mode":"always_allow"}}}}""")
@@ -157,6 +170,14 @@ class PlatformManagedAgentFaultTest {
             runtime.drainOnce()
             assertEquals("delivered", store.get("input", "req-next")!!.data.str("state"))
             assertEquals("COMPLETED", runtime.supervisor.status(agent, boot.principal.userId!!, "req-next")?.status)
+            runtime.loseWriteReceipt = true
+            runtime.submit(boot.principal, boot.project, agent, "req-write-2", "write again", "enqueue")
+            runCatching { runtime.drainOnce() }
+            assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write-2")?.status)
+            assertEquals("twice", Files.readString(workspace.resolve("note2.txt")))
+            runtime.drainOnce()
+            assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write-2")?.status)
+            assertEquals("twice", Files.readString(workspace.resolve("note2.txt")))
         }
         runtime.close()
         store.close()
@@ -168,15 +189,17 @@ class PlatformManagedAgentFaultTest {
         val boot = bootstrap(store, dir)
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
         val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseFirst = kotlinx.coroutines.CompletableDeferred<Unit>()
         val first = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
             entered.complete(Unit)
-            awaitCancellation()
-        }, leaseTtlMillis = 200)
+            releaseFirst.await()
+            Message.assistant(model, listOf(textBlock("late-write")))
+        }, leaseTtlMillis = 200, leaseHeartbeat = false)
         val agent = launch(first, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
         kotlinx.coroutines.runBlocking {
             first.submit(boot.principal, boot.project, agent, "req-run", "hello", "enqueue")
             coroutineScope {
-                val running = async(Dispatchers.Default) { first.drainOnce() }
+                val running = async(Dispatchers.Default) { runCatching { first.drainOnce() } }
                 entered.await()
                 Maintenance(boot.service, first, HttpFetch(true)).runOnce()
                 val mid = first.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status
@@ -184,13 +207,17 @@ class PlatformManagedAgentFaultTest {
                 val blocked = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("should-not-run"))
                 assertEquals(0, blocked.drainOnce())
                 assertEquals("RUNNING", first.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
-                running.cancel()
-                running.join()
+                delay(350)
+                val second = PlatformRuntime(boot.service, SqliteDurableStore.open(dir.resolve("sessions.db")), HttpFetch(true), reply("taken-over"))
+                second.drainOnce()
+                assertEquals("COMPLETED", second.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
+                releaseFirst.complete(Unit)
+                val late = running.await()
+                assertTrue(late.isFailure, "late write from the previous executor must be rejected")
+                assertEquals("COMPLETED", second.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
+                assertEquals(1, sessions.readEntries(agent).count { (it.entry["message"] as? kotlinx.serialization.json.JsonObject)?.str("role") == "user" })
+                second.close()
             }
-            val second = PlatformRuntime(boot.service, SqliteDurableStore.open(dir.resolve("sessions.db")), HttpFetch(true), reply("taken-over"))
-            second.drainOnce()
-            assertEquals("COMPLETED", second.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
-            second.close()
         }
         first.close()
         store.close()
@@ -266,21 +293,27 @@ class PlatformManagedAgentFaultTest {
         val store = PlatformStore.open(dir.resolve("platform.db"))
         val boot = bootstrap(store, dir)
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
-        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("done"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            delay(80)
+            Message.assistant(model, listOf(textBlock("done")))
+        })
         val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
         kotlinx.coroutines.runBlocking {
             runtime.submit(boot.principal, boot.project, agent, "req-race", "hello", "enqueue")
+            val start = kotlinx.coroutines.CompletableDeferred<Unit>()
             coroutineScope {
-                val drain = async(Dispatchers.Default) { runtime.drainOnce() }
+                val drain = async(Dispatchers.Default) { start.await(); runtime.drainOnce() }
                 val cancel = async(Dispatchers.Default) {
+                    start.await()
                     runCatching { runtime.cancelInput(boot.principal, boot.project, agent, "req-race") }
                 }
+                start.complete(Unit)
                 drain.await()
                 cancel.await()
             }
             runtime.drainOnce()
             val status = runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status
-            assertTrue(status == "COMPLETED" || status == "CANCELLED" || status == "UNKNOWN", status)
+            assertTrue(status == "COMPLETED" || status == "CANCELLED", status)
             runtime.drainOnce()
             assertEquals(status, runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status)
         }
@@ -339,12 +372,30 @@ class PlatformManagedAgentFaultTest {
             assertEquals(true, after.bool("run_completed"))
             assertEquals(false, after.bool("artifact_delivered"))
             assertEquals(false, after.bool("verification_passed"))
-            val delivery = assertFailsWith<PlatformException> {
+            val empty = assertFailsWith<PlatformException> {
                 runtime.deliverRunArtifact(boot.principal, boot.project, agent, "req-facts", "out.txt", ByteArray(0))
             }
+            assertEquals(400, empty.status)
+            runtime.persistArtifact = { _, _, _, _ -> error("uploader unavailable") }
+            val delivery = assertFailsWith<PlatformException> {
+                runtime.deliverRunArtifact(boot.principal, boot.project, agent, "req-facts", "out.txt", "ok".toByteArray())
+            }
             assertEquals(502, delivery.status)
+            runtime.persistArtifact = null
+            val missingEvidence = assertFailsWith<PlatformException> {
+                runtime.verifyRun(boot.principal, boot.project, agent, "req-facts", buildJsonObject { put("passed", false) })
+            }
+            assertEquals(400, missingEvidence.status)
             val verify = assertFailsWith<PlatformException> {
-                runtime.verifyRun(boot.principal, boot.project, agent, "req-facts", passed = false)
+                runtime.verifyRun(
+                    boot.principal, boot.project, agent, "req-facts",
+                    buildJsonObject {
+                        put("passed", false)
+                        put("verifier", "ci")
+                        put("evidence_ref", "checks/1")
+                        put("checked_at", "2027-01-02T00:00:00Z")
+                    },
+                )
             }
             assertEquals(409, verify.status)
             val facts = runtime.runFacts(boot.principal, boot.project, agent, "req-facts")
@@ -401,7 +452,41 @@ class PlatformManagedAgentFaultTest {
             runtime.submit(boot.principal, boot.project, agent, "req-cancel", "stop", "cancel")
             assertEquals("cancel", store.get("input", "req-cancel")!!.data.str("mode"))
             val head = runtime.supervisor.status(agent, boot.principal.userId!!, "req-head")?.status
-            assertTrue(head == "CANCELLED" || head == "UNKNOWN", head)
+            assertEquals("CANCELLED", head)
+        }
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun cancelDuringBlockedModelSettlesWithoutResurrection() {
+        val dir = Files.createTempDirectory("fault-inflight-cancel")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            entered.complete(Unit)
+            awaitCancellation()
+        })
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-live", "hello", "enqueue")
+            coroutineScope {
+                val running = async(Dispatchers.Default) { runCatching { runtime.drainOnce() } }
+                entered.await()
+                val accepted = runtime.cancelInput(boot.principal, boot.project, agent, "req-live")
+                assertEquals(true, accepted.bool("cancel_requested"))
+                val deadline = System.currentTimeMillis() + 3_000
+                while (runtime.supervisor.status(agent, boot.principal.userId!!, "req-live")?.status != "CANCELLED" &&
+                    System.currentTimeMillis() < deadline
+                ) delay(20)
+                running.await()
+            }
+            runtime.drainOnce()
+            runtime.publishCompletedAnswers()
+            assertEquals("CANCELLED", runtime.supervisor.status(agent, boot.principal.userId!!, "req-live")?.status)
+            runtime.drainOnce()
+            assertEquals("CANCELLED", runtime.supervisor.status(agent, boot.principal.userId!!, "req-live")?.status)
         }
         runtime.close()
         store.close()

@@ -95,7 +95,9 @@ Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并
 
 `:durable` 的租约和 fencing token 是唯一执行权威。`SessionSupervisor` 只领取并投递收件箱，`PlatformRuntime.drainOnce` 把执行交给 Supervisor。`Maintenance` 只做输入投递、审批到期、webhook 和机器健康检查，不另开调度器。`:worker` 守护进程的 heartbeat / poll 只证明机器在线，不授予会话执行权。
 
-Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过期后领取同一会话。`AT_MOST_ONCE` 步骤只能核对，不能重做。无法确认副作用时进入 `UNKNOWN` 并阻塞队首。人工核对接口是 `POST .../runs/{request}/reconcile`，只记录审计结果并解除队首，不重新执行原操作。
+Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过期后领取同一会话。`AT_MOST_ONCE` 步骤只能核对，不能重做。无法确认副作用时进入 `UNKNOWN` 并阻塞队首。人工核对接口是 `POST .../runs/{request}/reconcile`，只记录审计结果并解除队首，不重新执行原操作。核对标记绑定到本次已核对的 requestId 和当时未确认的 receipt 集合，同会话后续新的未确认回执仍会进入 `UNKNOWN`。
+
+运行中的请求通过持久 cancel signal 取消。取消方不抢占执行租约；正在运行的 executor 在步骤、模型和工具边界看到该信号后中止，并收束到 `CANCELLED`。若取消时仍有未核对的写入回执，终态保持 `UNKNOWN`。重复取消是幂等的。
 
 执行环境通过 `ExecutionEnv.capabilities` 声明四层恢复和隔离能力：
 
@@ -110,7 +112,9 @@ Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过�
 
 请求 `required_capabilities` 超出目标环境时返回 409，不静默降级。远端机器离线时显式失败，并说明现场不能迁移到另一台机器或本地目录。
 
-一次 Run 分别记录三个事实：`run_completed`、`artifact_delivered`、`verification_passed`。执行完成不会自动把后两项标为通过。产物上传或验证失败可以单独重试。忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
+一次 Run 分别记录三个事实：`run_completed`、`artifact_delivered`、`verification_passed`。执行完成不会自动把后两项标为通过。产物上传或验证失败可以单独重试。`POST .../runs/{request}/verify` 记录外部校验结果，必须带 `verifier`、`evidence_ref`、`checked_at`，并且只能在 `run_completed` 之后标记通过。`kind=attestation` 记录人工确认，不改写自动验证结果。非法 `outcome` 或 `live_recovery` 返回 400。产物接口不接受客户端故障开关；空内容返回 400。
+
+忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。`steer` 在当前回合插入；`follow_up` 等当前回合结束后优先于普通 `enqueue` 队列投递；`enqueue` 按入队顺序等待空闲。`cancel` 写入持久取消信号，不要求会话空闲。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
 
 本阶段不覆盖真实多租户 microVM、Egress 凭据代理、跨重启 Worker 结果查询，以及原生 provider session 续接。这些仍属后续阶段。
 
