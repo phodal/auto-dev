@@ -47,6 +47,8 @@ fun main(args: Array<String>) = runBlocking {
         while (true) {
             try {
                 runtime.drainOnce()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 // Keep draining later inputs after one delivery failure.
             }

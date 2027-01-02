@@ -9,6 +9,10 @@ import cc.unitmesh.autodev.ai.ToolCall
 import cc.unitmesh.autodev.ai.Transcript
 import cc.unitmesh.autodev.ai.textBlock
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -159,6 +163,64 @@ class PlatformReviewFixTest {
         assertEquals(501, failure.status)
         assertTrue(failure.message!!.contains("unavailable"))
         assertTrue(store.events(integration.id).none { it.second.str("event_kind") == "integration_post" })
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+
+    @Test fun cronTransientOfflineDoesNotDisableAndPermanentErrorsDo() {
+        val dir = Files.createTempDirectory("autodev-review-cron")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val project = boot.str("project_id")!!
+        val machine = service.createMachine(owner, "cron-box")
+        service.grant(owner, "machine", machine.str("id")!!, project)
+        service.machines.heartbeat(machine.str("id")!!)
+        val config = service.createConfig(
+            owner, project,
+            """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"machine_sources":[{"machine_name":"cron-box"}]}""",
+            "json",
+        )
+        val agent = kotlinx.coroutines.runBlocking {
+            runtime.launch(owner, project, config.str("id"), null, "")
+        }
+        service.machines.markOffline(machine.str("id")!!)
+        val cron = service.createCron(owner, project, "* * * * *", "UTC", null, agent.str("id"), "tick")
+        store.put("cron", cron.str("id")!!, JsonObject(store.get("cron", cron.str("id")!!)!!.data + ("next_run_at" to JsonPrimitive(1))), owner.orgId, project)
+        kotlinx.coroutines.runBlocking { Maintenance(service, runtime, HttpFetch(true)).runOnce() }
+        val afterTransient = store.get("cron", cron.str("id")!!)!!.data
+        assertEquals(true, afterTransient.bool("enabled") != false)
+        assertTrue(afterTransient.str("last_error").orEmpty().contains("offline") || afterTransient.str("last_error").orEmpty().isNotBlank())
+
+        store.delete("agent", agent.str("id")!!)
+        store.put("cron", cron.str("id")!!, JsonObject(store.get("cron", cron.str("id")!!)!!.data + ("next_run_at" to JsonPrimitive(1))), owner.orgId, project)
+        kotlinx.coroutines.runBlocking { Maintenance(service, runtime, HttpFetch(true)).runOnce() }
+        assertEquals(false, store.get("cron", cron.str("id")!!)!!.data.bool("enabled"))
+        runtime.close()
+        sessions.close()
+        store.close()
+    }
+
+    @Test fun maintenanceLoopPropagatesCancellation() {
+        val dir = Files.createTempDirectory("autodev-review-cancel-loop")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            Message.assistant(Model("faux-1", "local", "openai-completions"), listOf(textBlock("done")))
+        })
+        kotlinx.coroutines.runBlocking {
+            val job = launch { Maintenance(service, runtime, HttpFetch(true)).run(20) }
+            delay(40)
+            withTimeout(1_000) { job.cancelAndJoin() }
+            assertTrue(job.isCancelled)
+        }
         runtime.close()
         sessions.close()
         store.close()
