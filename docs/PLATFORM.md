@@ -114,7 +114,7 @@ Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过�
 
 一次 Run 分别记录三个事实：`run_completed`、`artifact_delivered`、`verification_passed`。执行完成不会自动把后两项标为通过。产物上传或验证失败可以单独重试。`POST .../runs/{request}/verify` 记录外部校验结果，必须带 `verifier`、`evidence_ref`、`checked_at`，并且只能在 `run_completed` 之后标记通过。`kind=attestation` 记录人工确认，不改写自动验证结果。非法 `outcome` 或 `live_recovery` 返回 400。产物接口不接受客户端故障开关；空内容返回 400。
 
-忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。`steer` 在当前回合插入；`follow_up` 等当前回合结束后优先于普通 `enqueue` 队列投递；`enqueue` 按入队顺序等待空闲。`cancel` 写入持久取消信号，不要求会话空闲。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
+忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。`steer` 会尽快排入 Durable 收件箱，在当前回合结束后作为下一回合投递，不会改写正在执行的工具调用。`follow_up` 等当前回合结束后优先于普通 `enqueue` 队列投递；`enqueue` 按入队顺序等待空闲。`cancel` 写入持久取消信号，不要求会话空闲。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
 
 本阶段不覆盖真实多租户 microVM、Egress 凭据代理、跨重启 Worker 结果查询，以及原生 provider session 续接。这些仍属后续阶段。
 

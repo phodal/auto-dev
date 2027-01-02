@@ -2,11 +2,25 @@ services:
   platform:
     image: eclipse-temurin:21-jdk
     working_dir: /workspace
+    environment:
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_SDK_ROOT: /opt/android-sdk
     volumes:
       - .:/workspace
       - platform-data:/data
+      - android-sdk:/opt/android-sdk
     command: >
-      bash -lc "./gradlew :platform:installDist &&
+      bash -lc "if [ ! -x /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager ]; then
+        apt-get update && apt-get install -y unzip wget &&
+        mkdir -p /opt/android-sdk/cmdline-tools &&
+        wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/sdk.zip &&
+        unzip -q /tmp/sdk.zip -d /opt/android-sdk/cmdline-tools &&
+        mv /opt/android-sdk/cmdline-tools/cmdline-tools /opt/android-sdk/cmdline-tools/latest;
+      fi &&
+      yes | /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=/opt/android-sdk
+        'platforms;android-36' 'platforms;android-37.0' >/dev/null &&
+      echo sdk.dir=/opt/android-sdk > local.properties &&
+      ./gradlew :platform:installDist &&
       ./platform/build/install/autodev4-platform/bin/autodev4-platform
       --data-dir /data --host 0.0.0.0 --port 8080 --faux"
     ports:
@@ -14,3 +28,4 @@ services:
 
 volumes:
   platform-data:
+  android-sdk:

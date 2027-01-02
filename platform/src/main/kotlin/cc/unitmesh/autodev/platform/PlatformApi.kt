@@ -385,6 +385,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
 
         post("/daemon/v1/connect") {
             val machine = service.authenticateMachine(call.request.header(HttpHeaders.Authorization)?.removePrefix("Bearer ").orEmpty())
+            service.machines.heartbeat(machine.id)
             call.respond(jsonOf("machine_id" to machine.id, "poll_seconds" to 1))
         }
         post("/daemon/v1/poll") {

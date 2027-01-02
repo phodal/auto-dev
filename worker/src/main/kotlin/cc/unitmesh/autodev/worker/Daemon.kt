@@ -16,6 +16,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -53,12 +54,22 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                     continue
                 }
                 val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
+                val heartbeat = kotlinx.coroutines.CoroutineScope(kotlin.coroutines.coroutineContext).launch {
+                    while (true) {
+                        delay(10_000)
+                        runCatching {
+                            client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+                        }
+                    }
+                }
                 val result = try {
                     executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
+                } finally {
+                    heartbeat.cancel()
                 }
                 var submitted = false
                 repeat(8) {

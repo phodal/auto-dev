@@ -795,6 +795,11 @@ class PlatformRuntime(
     private fun mcpHeaders(agent: Record, config: JsonObject): Map<String, String> {
         val auth = config.obj("auth") ?: return emptyMap()
         val secretId = auth.str("secret_id") ?: return emptyMap()
+        val secret = service.store.get("secret", secretId) ?: throw PlatformException(404, "Secret not found")
+        if (secret.orgId != agent.orgId) throw PlatformException(404, "Secret not found")
+        if (!service.granted(agent.projectId!!, "secret", secretId)) {
+            throw PlatformException(403, "Secret is not granted to this project")
+        }
         val raw = service.secretValue(agent.orgId!!, secretId)
         val token = if (auth.str("type") == "oauth") {
             runCatching { platformJson.parseToJsonElement(raw).jsonObject.str("access_token") }.getOrNull() ?: raw
