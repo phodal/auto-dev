@@ -3,6 +3,9 @@ package cc.unitmesh.autodev.worker
 import cc.unitmesh.autodev.ai.AbortSignal
 import cc.unitmesh.autodev.coding.tools.GrepQuery
 import cc.unitmesh.autodev.coding.tools.OperationContext
+import cc.unitmesh.autodev.durable.InvocationState
+import cc.unitmesh.autodev.durable.InvocationStore
+import cc.unitmesh.autodev.durable.MemoryInvocationStore
 import cc.unitmesh.autodev.host.jvm.JvmFileOperations
 import cc.unitmesh.autodev.host.jvm.JvmProcessOperations
 import cc.unitmesh.autodev.host.jvm.JvmSearchOperations
@@ -20,13 +23,20 @@ import io.ktor.server.response.respond
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
-data class PathRequest(val path: String, val callId: String = "worker")
+data class PathRequest(
+    val path: String,
+    val callId: String = "worker",
+    val invocationId: String? = null,
+    val sessionId: String? = null,
+    val agentId: String? = null,
+)
 
 @Serializable
 data class WriteRequest(
@@ -34,10 +44,21 @@ data class WriteRequest(
     val content: String,
     val expectedContent: String? = null,
     val callId: String = "worker",
+    val invocationId: String? = null,
+    val sessionId: String? = null,
+    val agentId: String? = null,
 )
 
 @Serializable
-data class FindRequest(val path: String, val pattern: String, val maxResults: Int, val callId: String = "worker")
+data class FindRequest(
+    val path: String,
+    val pattern: String,
+    val maxResults: Int,
+    val callId: String = "worker",
+    val invocationId: String? = null,
+    val sessionId: String? = null,
+    val agentId: String? = null,
+)
 
 @Serializable
 data class GrepRequest(
@@ -49,6 +70,9 @@ data class GrepRequest(
     val contextLines: Int = 0,
     val maxResults: Int,
     val callId: String = "worker",
+    val invocationId: String? = null,
+    val sessionId: String? = null,
+    val agentId: String? = null,
 )
 
 @Serializable
@@ -57,6 +81,8 @@ data class ProcessRequest(
     val timeoutSeconds: Double? = null,
     val callId: String = "worker",
     val invocationId: String = callId,
+    val sessionId: String? = null,
+    val agentId: String? = null,
 )
 
 @Serializable
@@ -87,7 +113,12 @@ data class GrepHit(val path: String, val lineNumber: Int, val text: String, val 
 data class ProcessResponse(val exitCode: Int?, val output: String)
 
 /** Remote execution plane. Authorization and receipts stay on the control-plane host. */
-fun Application.worker(workspace: Path, bearerToken: String? = null, allowShell: Boolean = false) {
+fun Application.worker(
+    workspace: Path,
+    bearerToken: String? = null,
+    allowShell: Boolean = false,
+    invocations: InvocationStore = MemoryInvocationStore(),
+) {
     require(bearerToken == null || (bearerToken.isNotBlank() && bearerToken.all { it.code in 33..126 })) {
         "Worker token must contain printable ASCII without whitespace"
     }
@@ -105,37 +136,78 @@ fun Application.worker(workspace: Path, bearerToken: String? = null, allowShell:
     val running = ConcurrentHashMap<String, AbortSignal>()
     val cancelled = ConcurrentHashMap<String, Long>()
     val processLock = Any()
+    runBlocking { invocations.recoverInFlight(System.currentTimeMillis()) }
     monitor.subscribe(ApplicationStopped) { running.values.forEach { it.abort() } }
     routing {
         get("/v1/health") { call.respond(HttpStatusCode.OK, "ready") }
+        get("/v1/invocations/{invocationId}") {
+            val id = call.parameters["invocationId"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            val row = invocations.get(id) ?: return@get call.respond(HttpStatusCode.NotFound)
+            call.respond(row.view())
+        }
+        get("/v1/invocations") {
+            val sessionId = call.request.queryParameters["sessionId"]
+            val agentId = call.request.queryParameters["agentId"]
+            val rows = when {
+                !sessionId.isNullOrBlank() -> invocations.listBySession(sessionId)
+                !agentId.isNullOrBlank() -> invocations.listByAgent(agentId)
+                else -> return@get call.respond(HttpStatusCode.BadRequest, "sessionId or agentId is required")
+            }
+            call.respond(InvocationListResponse(rows.map { it.view() }))
+        }
         post("/v1/files/read") {
             val body = call.receive<PathRequest>()
-            val content = files.read(body.path, OperationContext(body.callId, AbortSignal()))
+            val id = resolveInvocationId(body.invocationId, body.callId)
+            val content = invocations.record(id, "files.read", body.path, body.sessionId, body.agentId, body.callId) {
+                val text = files.read(body.path, OperationContext(body.callId, AbortSignal()))
+                text to Finish(InvocationState.COMPLETED, outputSummary = text)
+            }
             call.respond(TextResponse(content))
         }
         post("/v1/files/readBytes") {
             val body = call.receive<PathRequest>()
-            val content = files.readBytes(body.path, OperationContext(body.callId, AbortSignal()))
+            val id = resolveInvocationId(body.invocationId, body.callId)
+            val content = invocations.record(id, "files.readBytes", body.path, body.sessionId, body.agentId, body.callId) {
+                val bytes = files.readBytes(body.path, OperationContext(body.callId, AbortSignal()))
+                bytes to Finish(InvocationState.COMPLETED, outputSummary = "bytes=${bytes.size}")
+            }
             call.respond(BytesResponse(java.util.Base64.getEncoder().encodeToString(content)))
         }
         post("/v1/files/write") {
             val body = call.receive<WriteRequest>()
-            files.write(body.path, body.content, body.expectedContent, OperationContext(body.callId, AbortSignal()))
+            val id = resolveInvocationId(body.invocationId, body.callId)
+            invocations.record(id, "files.write", "${body.path} bytes=${body.content.length}", body.sessionId, body.agentId, body.callId) {
+                files.write(body.path, body.content, body.expectedContent, OperationContext(body.callId, AbortSignal()))
+                Unit to Finish(InvocationState.COMPLETED, outputSummary = "wrote ${body.path}")
+            }
             call.respond(HttpStatusCode.NoContent)
         }
         post("/v1/search/list") {
             val body = call.receive<PathRequest>()
-            val entries = search.list(body.path, OperationContext(body.callId, AbortSignal()))
+            val id = resolveInvocationId(body.invocationId, body.callId)
+            val entries = invocations.record(id, "search.list", body.path, body.sessionId, body.agentId, body.callId) {
+                val listed = search.list(body.path, OperationContext(body.callId, AbortSignal()))
+                listed to Finish(InvocationState.COMPLETED, outputSummary = "entries=${listed.size}")
+            }
             call.respond(ListResponse(entries.map { ListEntry(it.name, it.isDirectory) }))
         }
         post("/v1/search/find") {
             val body = call.receive<FindRequest>()
-            call.respond(PathsResponse(search.find(body.path, body.pattern, body.maxResults, OperationContext(body.callId, AbortSignal()))))
+            val id = resolveInvocationId(body.invocationId, body.callId)
+            val paths = invocations.record(id, "search.find", "${body.path} ${body.pattern}", body.sessionId, body.agentId, body.callId) {
+                val found = search.find(body.path, body.pattern, body.maxResults, OperationContext(body.callId, AbortSignal()))
+                found to Finish(InvocationState.COMPLETED, outputSummary = "paths=${found.size}")
+            }
+            call.respond(PathsResponse(paths))
         }
         post("/v1/search/grep") {
             val body = call.receive<GrepRequest>()
+            val id = resolveInvocationId(body.invocationId, body.callId)
             val query = GrepQuery(body.pattern, body.glob, body.ignoreCase, body.literal, body.contextLines)
-            val lines = search.grep(body.path, query, body.maxResults, OperationContext(body.callId, AbortSignal()))
+            val lines = invocations.record(id, "search.grep", "${body.path} ${body.pattern}", body.sessionId, body.agentId, body.callId) {
+                val hits = search.grep(body.path, query, body.maxResults, OperationContext(body.callId, AbortSignal()))
+                hits to Finish(InvocationState.COMPLETED, outputSummary = "hits=${hits.size}")
+            }
             call.respond(GrepResponse(lines.map { GrepHit(it.path, it.lineNumber, it.text, it.isMatch) }))
         }
         post("/v1/process/run") {
@@ -154,10 +226,18 @@ fun Application.worker(workspace: Path, bearerToken: String? = null, allowShell:
             if (!registered) return@post call.respond(HttpStatusCode.Conflict, "Invocation is already running")
             try {
                 val output = BoundedProcessOutput()
-                val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, signal)) {
-                    output.append(it)
+                val recorded = invocations.record(key, "process.run", body.command, body.sessionId, body.agentId, body.callId) {
+                    val code = process.run(body.command, body.timeoutSeconds, OperationContext(body.callId, signal)) {
+                        output.append(it)
+                    }
+                    val text = output.text()
+                    ProcessResponse(code, text) to Finish(
+                        if (signal.aborted) InvocationState.CANCELLED else InvocationState.COMPLETED,
+                        exitCode = code,
+                        outputSummary = text,
+                    )
                 }
-                call.respond(ProcessResponse(code, output.text()))
+                call.respond(recorded)
             } finally {
                 running.remove(key, signal)
                 cancelled.remove(key)

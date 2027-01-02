@@ -2,6 +2,9 @@ package cc.unitmesh.autodev.worker
 
 import cc.unitmesh.autodev.coding.tools.GrepQuery
 import cc.unitmesh.autodev.coding.tools.OperationContext
+import cc.unitmesh.autodev.durable.InvocationState
+import cc.unitmesh.autodev.durable.InvocationStore
+import cc.unitmesh.autodev.durable.MemoryInvocationStore
 import cc.unitmesh.autodev.host.jvm.JvmFileOperations
 import cc.unitmesh.autodev.host.jvm.JvmProcessOperations
 import cc.unitmesh.autodev.host.jvm.JvmSearchOperations
@@ -33,7 +36,13 @@ import java.nio.file.Path
 import java.util.Base64
 
 /** Outbound machine daemon. It dials the platform and never requires an inbound port. */
-suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShell: Boolean) {
+suspend fun runDaemon(
+    baseUrl: String,
+    token: String,
+    workspace: Path,
+    allowShell: Boolean,
+    invocations: InvocationStore = MemoryInvocationStore(),
+) {
     val endpoint = java.net.URI(baseUrl)
     val loopback = endpoint.host in setOf("127.0.0.1", "localhost", "[::1]")
     require(endpoint.scheme == "https" || (endpoint.scheme == "http" && loopback)) {
@@ -45,6 +54,7 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
     val process = if (allowShell) JvmProcessOperations(workspace) else null
     val json = Json { ignoreUnknownKeys = true }
     val running = java.util.concurrent.ConcurrentHashMap<String, AbortSignal>()
+    invocations.recoverInFlight(System.currentTimeMillis())
     try {
         var connected = false
         while (true) {
@@ -99,7 +109,9 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                         }
                     } else null
                     try {
-                        executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
+                        executeDaemonJob(
+                            job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running, invocations,
+                        )
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -141,15 +153,43 @@ internal suspend fun executeDaemonJob(
     search: JvmSearchOperations,
     process: JvmProcessOperations?,
     running: MutableMap<String, AbortSignal> = mutableMapOf(),
+    invocations: InvocationStore = MemoryInvocationStore(),
 ): JsonObject {
     val callId = payload.str("callId") ?: "daemon"
-    val invocationId = payload.str("invocationId") ?: callId
+    val invocationId = payload.str("invocationId")
+        ?: payload.str("callId")?.takeIf { it.isNotBlank() && it != "daemon" }
+        ?: java.util.UUID.randomUUID().toString()
     val context = OperationContext(callId, AbortSignal())
     if (kind == "process.cancel") {
         running[invocationId]?.abort()
         return buildJsonObject { put("ok", true) }
     }
     if (kind == "process.run") running[invocationId] = context.signal
+    val sessionId = payload.str("sessionId")
+    val agentId = payload.str("agentId")
+    val summary = payload.str("command") ?: payload.str("path") ?: kind
+    return invocations.record(invocationId, kind, summary, sessionId, agentId, callId) {
+        val result = executeDaemonJobBody(kind, payload, files, search, process, running, invocationId, context)
+        val ok = result["ok"]?.jsonPrimitive?.content != "false"
+        result to Finish(
+            if (ok) InvocationState.COMPLETED else InvocationState.FAILED,
+            exitCode = result.str("exitCode")?.toIntOrNull(),
+            outputSummary = result.str("output") ?: result.str("content"),
+            error = result.str("error"),
+        )
+    }
+}
+
+private suspend fun executeDaemonJobBody(
+    kind: String,
+    payload: JsonObject,
+    files: JvmFileOperations,
+    search: JvmSearchOperations,
+    process: JvmProcessOperations?,
+    running: MutableMap<String, AbortSignal>,
+    invocationId: String,
+    context: OperationContext,
+): JsonObject {
     return when (kind) {
         "files.read" -> buildJsonObject { put("ok", true); put("content", files.read(payload.str("path")!!, context)) }
         "files.readBytes" -> buildJsonObject { put("ok", true); put("content", Base64.getEncoder().encodeToString(files.readBytes(payload.str("path")!!, context))) }

@@ -21,7 +21,11 @@ import cc.unitmesh.autodev.host.jvm.supervisor.HostCapabilities
 import cc.unitmesh.autodev.host.jvm.supervisor.HostFactory
 import cc.unitmesh.autodev.host.jvm.supervisor.SessionSpec
 import cc.unitmesh.autodev.host.jvm.supervisor.SessionSupervisor
+import cc.unitmesh.autodev.host.jvm.GitWorktreeWorkspace
+import cc.unitmesh.autodev.host.jvm.WorkspaceConflict
 import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import cc.unitmesh.autodev.storage.sqlite.SqliteInvocationStore
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -53,6 +57,10 @@ class PlatformRuntime(
     internal var writeEntered: kotlinx.coroutines.CompletableDeferred<Unit>? = null
     /** Test seam: fail artifact persistence without exposing a public API switch. */
     internal var persistArtifact: ((Record, String, ByteArray, String) -> String)? = null
+    internal val invocations = SqliteInvocationStore.open(service.dataDir.resolve("invocations.db")).also {
+        runBlocking { it.recoverInFlight(System.currentTimeMillis()) }
+    }
+    private val workspaces = ConcurrentHashMap<String, GitWorktreeWorkspace>()
 
     suspend fun launch(principal: Principal, projectId: String, configId: String?, profileId: String?, message: String, actor: JsonObject? = null): JsonObject {
         service.project(principal, projectId)
@@ -318,7 +326,7 @@ class PlatformRuntime(
         val agent = service.store.get("agent", spec.sessionId) ?: error("Unknown agent ${spec.sessionId}")
         val config = service.store.get("config", agent.data.str("config_id")!!) ?: error("Missing agent config")
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
-        val env = environment(spec, agent, compiled)
+        val env = RecordingExecutionEnv(environment(spec, agent, compiled), invocations, spec.sessionId, agent.id)
         val registrations = mutableListOf<Registration>()
         if (toolEnabled(compiled, "read", default = true)) registrations += Registration(createReadTool(env.files), Effect.READ, "1")
         if (toolEnabled(compiled, "ls", default = true)) registrations += Registration(createLsTool(env.search), Effect.READ, "1")
@@ -901,12 +909,77 @@ class PlatformRuntime(
         return service.ownedProject(projectId, "config", id)
     }
 
+    fun workspaceStatus(principal: Principal, projectId: String, agentId: String): JsonObject {
+        val agent = agent(principal, projectId, agentId)
+        val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo，当前工作区不是 git worktree")
+        val status = manager.status(agentId)
+        return jsonOf(
+            "agent_id" to agent.id,
+            "path" to status.path.toString(),
+            "branch" to status.branch,
+            "dirty" to status.dirty,
+            "porcelain" to status.porcelain,
+        )
+    }
+
+    fun enterWorkspace(principal: Principal, projectId: String, agentId: String, acknowledgeDirty: Boolean): JsonObject {
+        agent(principal, projectId, agentId)
+        val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo")
+        return try {
+            val status = manager.enter(agentId, acknowledgeDirty)
+            jsonOf("path" to status.path.toString(), "dirty" to status.dirty, "branch" to status.branch)
+        } catch (conflict: WorkspaceConflict) {
+            throw PlatformException(409, conflict.message ?: "工作区冲突")
+        }
+    }
+
+    fun destroyWorkspace(principal: Principal, projectId: String, agentId: String, force: Boolean): JsonObject {
+        agent(principal, projectId, agentId)
+        val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo")
+        return try {
+            manager.destroy(agentId, force)
+            jsonOf("destroyed" to true, "agent_id" to agentId)
+        } catch (conflict: WorkspaceConflict) {
+            throw PlatformException(409, conflict.message ?: "工作区冲突")
+        }
+    }
+
+    fun listInvocations(principal: Principal, projectId: String, agentId: String? = null, sessionId: String? = null) = runBlocking {
+        if (agentId != null) {
+            agent(principal, projectId, agentId)
+            invocations.listByAgent(agentId)
+        } else {
+            val session = sessionId ?: throw PlatformException(400, "session 或 agent 必须提供")
+            agent(principal, projectId, session)
+            invocations.listBySession(session)
+        }
+    }
+
+    fun getInvocation(principal: Principal, projectId: String, invocationId: String) = runBlocking {
+        service.project(principal, projectId)
+        val row = invocations.get(invocationId) ?: throw PlatformException(404, "Invocation not found")
+        val owner = row.agentId ?: row.sessionId ?: throw PlatformException(404, "Invocation not found")
+        agent(principal, projectId, owner)
+        row
+    }
+
+    private fun worktreeManager(projectId: String): GitWorktreeWorkspace? {
+        val repo = service.store.get("project", projectId)?.data?.str("source_repo") ?: return null
+        return workspaces.computeIfAbsent(projectId) {
+            GitWorktreeWorkspace(Path.of(repo), service.dataDir.resolve("worktrees").resolve(projectId))
+        }
+    }
+
     private fun bindWorkspace(principal: Principal, projectId: String, agentId: String, compiled: CompiledAgentConfig): Path {
         val agent = Record("agent", agentId, principal.orgId, projectId, jsonOf("id" to agentId), 0)
         val bound = mutableListOf<Record>()
+        val worktree = worktreeManager(projectId)
         if (compiled.machines.isEmpty()) {
-            val workspace = service.dataDir.resolve("workspaces").resolve(agentId)
-            Files.createDirectories(workspace)
+            val workspace = if (worktree != null) {
+                worktree.create(agentId).path
+            } else {
+                service.dataDir.resolve("workspaces").resolve(agentId).also { Files.createDirectories(it) }
+            }
             val id = newId("mch")
             val data = jsonOf("id" to id, "name" to id, "source_kind" to "local", "workspace" to workspace.toString(), "lifecycle_state" to "active")
             service.store.put("machine", id, data, principal.orgId)
@@ -933,7 +1006,14 @@ class PlatformRuntime(
         }
         bound.forEach { bind(agent, it.id) }
         service.store.put("agent", agentId, jsonOf("id" to agentId, "current_machine_id" to current.id), principal.orgId, projectId)
-        return Path.of(current.data.str("workspace") ?: service.dataDir.resolve("workspaces").resolve(agentId).toString()).also { Files.createDirectories(it) }
+        val fallback = if (current.data.str("source_kind") != "byo") {
+            worktree?.create(agentId)?.path ?: service.dataDir.resolve("workspaces").resolve(agentId)
+        } else {
+            service.dataDir.resolve("workspaces").resolve(agentId)
+        }
+        return Path.of(current.data.str("workspace") ?: fallback.toString()).also {
+            if (current.data.str("source_kind") == "byo" || worktree == null) Files.createDirectories(it)
+        }
     }
 
     fun switchMachine(agent: Record, machineId: String): JsonObject {
@@ -1236,6 +1316,7 @@ class PlatformRuntime(
 
     override fun close() {
         sessions.close()
+        invocations.close()
     }
 
     private companion object {

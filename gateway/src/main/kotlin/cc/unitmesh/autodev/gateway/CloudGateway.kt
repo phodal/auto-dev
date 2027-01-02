@@ -27,6 +27,7 @@ private val principalKey = AttributeKey<String>("session-principal")
 /** Install on a separate listener. The caller must authenticate each request, including SSE reconnects. */
 fun Application.cloudGateway(
     supervisor: SessionSupervisor,
+    sseQueueCapacity: Int = DEFAULT_SSE_QUEUE_CAPACITY,
     authenticate: suspend (ApplicationCall) -> String?,
 ) {
     install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
@@ -81,12 +82,12 @@ fun Application.cloudGateway(
                     Delivery.ACCEPTED, Delivery.DUPLICATE -> call.respond(HttpStatusCode.OK, result.name)
                 }
             }
-            watchSession(supervisor.store)
+            watchSession(supervisor.store, sseQueueCapacity)
         }
         // Preserve the original watch URL for reconnecting clients without exposing lease or takeover.
         route("/sessions/{id}") {
             install(access)
-            watchSession(supervisor.store)
+            watchSession(supervisor.store, sseQueueCapacity)
         }
     }
 }

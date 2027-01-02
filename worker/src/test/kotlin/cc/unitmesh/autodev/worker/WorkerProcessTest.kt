@@ -39,6 +39,7 @@ class WorkerProcessTest {
         val command = mutableListOf(
             java, "-cp", System.getProperty("java.class.path"), "cc.unitmesh.autodev.worker.WorkerMainKt",
             "--workspace", directory.toString(),
+            "--state-dir", directory.resolve("state").toString(),
         )
         if (allowShell) command.add("--allow-shell")
         val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).apply {

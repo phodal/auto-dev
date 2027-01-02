@@ -21,7 +21,7 @@ A 阶段历史基线来自 `autodev4` 的 `5d8cefd38`。当前受管会话见[�
 
 本地 Gateway 对已注册 Host 调用 `resumeIfNeeded()`。受管会话使用单独的鉴权入口，Supervisor 可在没有预注册 Host 时受理和恢复。无 Host 时接管路径获取租约、调用 `resumeUnfinished()` 后释放租约。后者可以修正任务状态，无法凭空恢复模型、授权器、工作区和进程。
 
-Worker 在进程内按 invocation ID 记录运行中的任务，结束时删除。取消接口返回代表收到取消请求。实际进程是否退出需另行观察。现有同机独立 Worker 进程测试覆盖并发拒重、取消后的延迟效果和断开连接，无跨重启的外部结果查询保证。
+Worker 把 invocation 状态、输入摘要、起止时间、退出码和输出摘要写入 SQLite。进程内仍按 invocation ID 跟踪正在运行的任务以便取消。重启后，原先 `RUNNING` 的记录变为显式 `UNKNOWN`。取消接口返回代表收到取消请求。实际进程是否退出需另行观察。现有同机独立 Worker 进程测试覆盖并发拒重、取消后的延迟效果、断开连接，以及重启后查询到 `UNKNOWN`。
 
 ## 证据索引
 
@@ -36,7 +36,7 @@ Worker 在进程内按 invocation ID 记录运行中的任务，结束时删除�
 | 未知副作用 | `SqliteDurableStoreTest.receiptUnknownAndConflictSurviveRestart`、`SessionDirectoryTest.unstartedClaimCanBeReleasedAndUnknownIntentsSurviveRestart`。`SqliteSessionTest.killedProcessReplaysReadAndDoesNotRepeatWriteOrProcess` 的子进程预置未完成记录，未真正执行该次写入。文件后端的 `conformance/cli-recovery.test.mjs` 另有真实 Shell 和 `SIGKILL` 验证 |
 | 提交重试 | `DurableRecoveryTest.requestIdReturnsTheOriginalSubmissionWithoutASecondRun`、`GatewayTest.submitIsIdempotentForTheSameRequestId` 验证同一提交只调用一次模型。原有用例未断言重试返回原始 attempt、原始结果或取消状态 |
 | 重连游标 | `GatewayTest.lateJoinWatchSendsSnapshotThenDeltaAndReconnectsFromAfterSeq` 在 Ktor 测试宿主内验证 snapshot、delta 与单次重连。同一 journal 游标下的纯分支切换需要单独确认 |
-| 真实 Worker | `WorkerProcessTest.duplicateLiveInvocationIsRejectedAndCannotHideTheFirstCancellationTarget` 检查正在执行的重复 ID，`disconnectedWorkerDoesNotFallBackToTheLocalWorkspace` 检查断连。没有证明进程重启后仍能去重 |
+| 真实 Worker | `WorkerProcessTest.duplicateLiveInvocationIsRejectedAndCannotHideTheFirstCancellationTarget` 检查正在执行的重复 ID，`disconnectedWorkerDoesNotFallBackToTheLocalWorkspace` 检查断连。`WorkerInvocationRestartTest.restartMakesAnInFlightInvocationExplicitlyUnknown` 在杀掉 Worker 后重启，查询到进行中的调用为 `UNKNOWN` |
 | PostgreSQL | `PostgresContractTest.schemaDeclaresLeaseJournalReceiptMemoAndTaskTables` 检查 DDL。`livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured` 需真实连接。它写入并读回一次提交，未对重试进行第二次写入 |
 
 ## A 阶段复现的响应重放缺陷（已在 B 阶段修复）

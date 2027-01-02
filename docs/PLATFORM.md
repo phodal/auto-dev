@@ -49,6 +49,10 @@ Agent 配置示例见 [`examples/platform-agent/deepseek-agent.json`](../example
 
 本地 CLI 仍可用仓库根目录的 `.env` 与 `DEEPSEEK_API_KEY`，见[使用说明](usage.md)。平台路径不读取该文件，只使用组织 secret。真实模型验收可运行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`，脚本只从环境读取密钥，默认测试与 CI 不执行该付费调用。
 
+## 调用日志、事件流与工作区
+
+平台把本地和远端机器上的文件、搜索与进程调用记入 `invocations.db`。查询结果包含 `state`、`input_summary`、`started_at`、`ended_at`、`exit_code`、`output_summary` 和 `error`。`RUNNING` 表示仍在执行；Worker 或平台重启后，未完成记录变为 `UNKNOWN`，需要先核对再决定是否重试。
+
 ## 机器
 
 自带机器先在 API 创建记录，保存一次性 token，再在目标机器运行：
@@ -116,7 +120,18 @@ Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过�
 
 忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。`steer` 会尽快排入 Durable 收件箱，在当前回合结束后作为下一回合投递，不会改写正在执行的工具调用。`follow_up` 等当前回合结束后优先于普通 `enqueue` 队列投递；`enqueue` 按入队顺序等待空闲。`cancel` 写入持久取消信号，不要求会话空闲。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
 
-本阶段不覆盖真实多租户 microVM、Egress 凭据代理、跨重启 Worker 结果查询，以及原生 provider session 续接。这些仍属后续阶段。
+Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态、输入摘要、起止时间、退出码和输出摘要。进程重启后，仍为 `RUNNING` 的调用会变成显式 `UNKNOWN`，不会静默消失。查询接口：
+
+- `GET /api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations`
+- `GET /api/v1/orgs/{org}/projects/{project}/agents/{agent}/invocations/{invocation}`
+- `GET /api/v1/orgs/{org}/projects/{project}/sessions/{session}/invocations`
+- Worker：`GET /v1/invocations/{invocationId}`，以及 `GET /v1/invocations?sessionId=` / `agentId=`
+
+事件 SSE 为每个客户端维护独立有界队列。慢客户端只影响自己；队列溢出时发送 `event: gap` 与 `{"type":"resync","reason":"overflow"}`，然后断开该连接。每个事件带单调 `id`。重连使用 `Last-Event-ID`、`after_sequence` 或 `after_offset`，从该偏移之后精确重放。
+
+项目可设置 `source_repo`。启动本地 Agent 时，平台为该会话创建独立 git worktree 和分支 `autodev/{agentId}`。两个会话可以同时改文件，互不共享工作树。查看状态：`GET .../agents/{agent}/workspace`。进入脏工作区需要 `POST .../workspace/enter` 且 `acknowledge_dirty=true`。销毁默认拒绝未提交改动，只有 `force=true` 才继续。平台不会改动或删除自己没有创建的 worktree 或分支。
+
+本阶段仍不覆盖真实多租户 microVM、Egress 凭据代理，以及原生 provider session 续接。
 
 ## 验收范围
 
