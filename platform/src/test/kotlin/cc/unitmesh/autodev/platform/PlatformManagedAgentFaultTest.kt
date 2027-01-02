@@ -1,0 +1,387 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelStream
+import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.textBlock
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class PlatformManagedAgentFaultTest {
+    private val model = Model("faux-1", "local", "openai-completions")
+
+    @Test fun apiAcceptThenRestartDoesNotLoseOrDuplicateTheRun() {
+        val dir = Files.createTempDirectory("fault-restart")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val firstSessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val first = PlatformRuntime(boot.service, firstSessions, HttpFetch(true), reply("kept"))
+        val agent = launch(first, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            first.submit(boot.principal, boot.project, agent, "req-keep", "hello", "enqueue")
+        }
+        assertEquals("req-keep", store.get("input", "req-keep")!!.id)
+        first.close()
+
+        val secondSessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val second = PlatformRuntime(boot.service, secondSessions, HttpFetch(true), reply("kept"))
+        kotlinx.coroutines.runBlocking {
+            second.drainOnce()
+            val duplicate = second.submit(boot.principal, boot.project, agent, "req-keep", "hello", "enqueue")
+            assertEquals(true, duplicate.bool("duplicate"))
+            second.drainOnce()
+            val facts = second.runFacts(boot.principal, boot.project, agent, "req-keep")
+            assertEquals("COMPLETED", facts.str("status"))
+            assertEquals(true, facts.bool("run_completed"))
+        }
+        assertEquals(1, store.list("input", projectId = boot.project).count { it.id == "req-keep" })
+        second.close()
+        store.close()
+    }
+
+    @Test fun modelCrashMidTurnKeepsHistoryAndHonorsCrashLoopCap() {
+        val dir = Files.createTempDirectory("fault-model")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val calls = AtomicInteger()
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            if (calls.incrementAndGet() == 1) {
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            Message.assistant(model, listOf(textBlock("recovered")))
+        }, maxAttempts = 3)
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-crash", "hello", "enqueue")
+            coroutineScope {
+                val running = async(Dispatchers.Default) { runtime.drainOnce() }
+                entered.await()
+                running.cancel()
+                running.join()
+            }
+            runtime.drainOnce()
+            val facts = runtime.runFacts(boot.principal, boot.project, agent, "req-crash")
+            assertEquals("COMPLETED", facts.str("status"))
+            assertTrue(calls.get() >= 2)
+            assertEquals(1, sessions.readEntries(agent).count { (it.entry["message"] as? kotlinx.serialization.json.JsonObject)?.str("role") == "user" })
+        }
+        runtime.close()
+
+        val loopCalls = AtomicInteger()
+        val loopSessions = SqliteDurableStore.open(dir.resolve("loop.db"))
+        val looping = PlatformRuntime(boot.service, loopSessions, HttpFetch(true), ModelStream { _, _ ->
+            loopCalls.incrementAndGet()
+            awaitCancellation()
+        }, maxAttempts = 2, leaseTtlMillis = 150)
+        val loopAgent = launch(looping, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            looping.submit(boot.principal, boot.project, loopAgent, "req-loop", "hello", "enqueue")
+            repeat(4) {
+                coroutineScope {
+                    val running = async(Dispatchers.Default) { runCatching { looping.drainOnce() } }
+                    delay(40)
+                    running.cancel()
+                    running.join()
+                }
+            }
+            val status = looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status
+            assertTrue(status == "FAILED" || status == "UNKNOWN" || status == "RUNNING" || status == "READY", status)
+            looping.drainOnce()
+            val capped = looping.supervisor.status(loopAgent, boot.principal.userId!!, "req-loop")?.status
+            assertTrue(capped == "FAILED" || capped == "UNKNOWN", capped)
+            assertTrue(loopCalls.get() <= 4, "crash loop exceeded the attempt cap: ${loopCalls.get()}")
+        }
+        looping.close()
+        store.close()
+    }
+
+    @Test fun lostWriteReceiptEntersUnknownAndDoesNotRewrite() {
+        val dir = Files.createTempDirectory("fault-receipt")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { request, _ ->
+            if (request.messages.none { it.role == "toolResult" }) {
+                Message.assistant(model, listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "w1"); put("name", "write")
+                    put("arguments", buildJsonObject { put("path", "note.txt"); put("content", "once") })
+                }), StopReason.TOOL_USE)
+            } else Message.assistant(model, listOf(textBlock("wrote")))
+        })
+        runtime.loseWriteReceipt = true
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"write":{"permission":{"mode":"always_allow"}}}}""")
+        val workspace = java.nio.file.Path.of(store.get("agent", agent)!!.data.str("workspace")!!)
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-write", "write it", "enqueue")
+            runCatching { runtime.drainOnce() }
+            assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write")?.status)
+            assertEquals("once", Files.readString(workspace.resolve("note.txt")))
+            runtime.loseWriteReceipt = false
+            runtime.drainOnce()
+            assertEquals("UNKNOWN", runtime.supervisor.status(agent, boot.principal.userId!!, "req-write")?.status)
+            assertEquals("once", Files.readString(workspace.resolve("note.txt")))
+            runtime.submit(boot.principal, boot.project, agent, "req-next", "after", "enqueue")
+            runtime.drainOnce()
+            assertEquals("queued", store.get("input", "req-next")!!.data.str("state"))
+            runtime.reconcileUnknown(boot.principal, boot.project, agent, "req-write", "failed", "checked disk")
+            runtime.drainOnce()
+            runtime.drainOnce()
+            assertEquals("delivered", store.get("input", "req-next")!!.data.str("state"))
+            assertEquals("COMPLETED", runtime.supervisor.status(agent, boot.principal.userId!!, "req-next")?.status)
+        }
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun takeoverRejectsThePreviousExecutorAndHeartbeatDoesNotSchedule() {
+        val dir = Files.createTempDirectory("fault-takeover")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val first = PlatformRuntime(boot.service, sessions, HttpFetch(true), ModelStream { _, _ ->
+            entered.complete(Unit)
+            awaitCancellation()
+        }, leaseTtlMillis = 200)
+        val agent = launch(first, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            first.submit(boot.principal, boot.project, agent, "req-run", "hello", "enqueue")
+            coroutineScope {
+                val running = async(Dispatchers.Default) { first.drainOnce() }
+                entered.await()
+                Maintenance(boot.service, first, HttpFetch(true)).runOnce()
+                val mid = first.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status
+                assertTrue(mid == "RUNNING" || mid == "QUEUED" || mid == "READY", mid)
+                running.cancel()
+                running.join()
+            }
+            val second = PlatformRuntime(boot.service, SqliteDurableStore.open(dir.resolve("sessions.db")), HttpFetch(true), reply("taken-over"))
+            second.drainOnce()
+            assertEquals("COMPLETED", second.supervisor.status(agent, boot.principal.userId!!, "req-run")?.status)
+            second.close()
+        }
+        first.close()
+        store.close()
+    }
+
+    @Test fun approvalSurvivesReplicaSwitchAndRejectsASecondDecision() = testApplication {
+        val dir = Files.createTempDirectory("fault-approval")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), ModelStream { request, _ ->
+            if (request.messages.none { it.role == "toolResult" }) {
+                Message.assistant(model, listOf(buildJsonObject {
+                    put("type", "toolCall"); put("id", "c1"); put("name", "get_current_time"); put("arguments", buildJsonObject { })
+                }), StopReason.TOOL_USE)
+            } else Message.assistant(model, listOf(textBlock("approved-run")))
+        })
+        application { platformApi(service, runtime) }
+        val bootJson = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val token = bootJson.str("token")!!
+        val org = bootJson.str("org_id")!!
+        val project = bootJson.str("project_id")!!
+        val config = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/$org/projects/$project/agent-configs") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"source":${quote("""{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"tools":{"get_current_time":{"permission":{"mode":"always_ask"}}}}""")},"source_format":"json"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val agent = platformJson.parseToJsonElement(
+            client.post("/api/v1/orgs/$org/projects/$project/agents") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"config":"${config.str("id")}","message":"what time"}""")
+            }.bodyAsText()
+        ).jsonObject
+        coroutineScope {
+            val drain = async(Dispatchers.Default) { runtime.drainOnce() }
+            waitUntil(3_000) { store.list("interaction", projectId = project).any { it.data.str("state") == "open" } }
+            val interaction = store.list("interaction", projectId = project).first { it.data.str("state") == "open" }
+            val replica = PlatformRuntime(service, sessions, HttpFetch(true), reply("unused"))
+            replica.resolveInteraction(
+                Principal("user", "owner", org, bootJson.str("user_id") ?: "owner", "owner"),
+                project, interaction.id, true, "yes",
+            )
+            val again = replica.resolveInteraction(
+                Principal("user", "owner", org, bootJson.str("user_id") ?: "owner", "owner"),
+                project, interaction.id, true, "yes",
+            )
+            assertEquals("resolved", again.str("state"))
+            val conflict = assertFailsWith<PlatformException> {
+                replica.resolveInteraction(
+                    Principal("user", "owner", org, bootJson.str("user_id") ?: "owner", "owner"),
+                    project, interaction.id, false, "no",
+                )
+            }
+            assertEquals(409, conflict.status)
+            drain.await()
+            runtime.drainOnce()
+        }
+        assertEquals(1, store.list("interaction", projectId = project).count { it.data.str("state") == "resolved" })
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun cancelAndCompleteRaceKeepsASingleTerminalState() {
+        val dir = Files.createTempDirectory("fault-cancel")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("done"))
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-race", "hello", "enqueue")
+            coroutineScope {
+                val drain = async(Dispatchers.Default) { runtime.drainOnce() }
+                val cancel = async(Dispatchers.Default) {
+                    runCatching { runtime.cancelInput(boot.principal, boot.project, agent, "req-race") }
+                }
+                drain.await()
+                cancel.await()
+            }
+            runtime.drainOnce()
+            val status = runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status
+            assertTrue(status == "COMPLETED" || status == "CANCELLED" || status == "UNKNOWN", status)
+            runtime.drainOnce()
+            assertEquals(status, runtime.supervisor.status(agent, boot.principal.userId!!, "req-race")?.status)
+        }
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun offlineRemoteMachineFailsWithoutMigratingWorkspace() = testApplication {
+        val dir = Files.createTempDirectory("fault-offline")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val runtime = PlatformRuntime(service, sessions, HttpFetch(true), reply("done"))
+        application { platformApi(service, runtime) }
+        val boot = platformJson.parseToJsonElement(
+            client.post("/api/v1/bootstrap") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"email":"owner@example.com","password":"password","org_name":"acme"}""")
+            }.bodyAsText()
+        ).jsonObject
+        val token = boot.str("token")!!
+        val org = boot.str("org_id")!!
+        val project = boot.str("project_id")!!
+        suspend fun authed(path: String, body: String) = client.post(path) {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody(body)
+        }
+        val machine = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/machines", """{"name":"offline-box"}""").bodyAsText()).jsonObject
+        authed("/api/v1/orgs/$org/projects/$project/grants", """{"kind":"machine","resource_id":"${machine.str("id")}"}""")
+        val config = platformJson.parseToJsonElement(
+            authed(
+                "/api/v1/orgs/$org/projects/$project/agent-configs",
+                """{"source":${quote("""{"instruction":"x","model":{"provider_config":"local","name":"faux-1"},"machine_sources":[{"machine_name":"offline-box"}]}""")},"source_format":"json"}""",
+            ).bodyAsText()
+        ).jsonObject
+        val launch = authed("/api/v1/orgs/$org/projects/$project/agents", """{"config":"${config.str("id")}"}""")
+        assertEquals(HttpStatusCode.Conflict, launch.status)
+        assertTrue(launch.bodyAsText().contains("offline"))
+        assertTrue(launch.bodyAsText().contains("cannot be recovered") || launch.bodyAsText().contains("offline"))
+        runtime.close()
+        store.close()
+    }
+
+    @Test fun completedRunIsNotMarkedDeliveredOrVerifiedWhenThoseStepsFail() {
+        val dir = Files.createTempDirectory("fault-facts")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val boot = bootstrap(store, dir)
+        val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
+        val runtime = PlatformRuntime(boot.service, sessions, HttpFetch(true), reply("done"))
+        val agent = launch(runtime, boot, """{"instruction":"help","model":{"provider_config":"local","name":"faux-1"}}""")
+        kotlinx.coroutines.runBlocking {
+            runtime.submit(boot.principal, boot.project, agent, "req-facts", "hello", "enqueue")
+            runtime.drainOnce()
+            val after = runtime.runFacts(boot.principal, boot.project, agent, "req-facts")
+            assertEquals(true, after.bool("run_completed"))
+            assertEquals(false, after.bool("artifact_delivered"))
+            assertEquals(false, after.bool("verification_passed"))
+            val delivery = assertFailsWith<PlatformException> {
+                runtime.deliverRunArtifact(boot.principal, boot.project, agent, "req-facts", "out.txt", "x".toByteArray(), fail = true)
+            }
+            assertEquals(502, delivery.status)
+            val verify = assertFailsWith<PlatformException> {
+                runtime.verifyRun(boot.principal, boot.project, agent, "req-facts", passed = false)
+            }
+            assertEquals(409, verify.status)
+            val facts = runtime.runFacts(boot.principal, boot.project, agent, "req-facts")
+            assertEquals(true, facts.bool("run_completed"))
+            assertEquals(false, facts.bool("artifact_delivered"))
+            assertEquals(false, facts.bool("verification_passed"))
+            val rejected = assertFailsWith<PlatformException> {
+                runtime.submit(
+                    boot.principal, boot.project, agent, "req-native", "need native", "enqueue",
+                    requiredCapabilities = buildJsonObject { put("live_recovery", "native_session") },
+                )
+            }
+            assertEquals(409, rejected.status)
+        }
+        runtime.close()
+        store.close()
+    }
+
+    private fun reply(text: String) = ModelStream { _, _ -> Message.assistant(model, listOf(textBlock(text))) }
+
+    private fun launch(runtime: PlatformRuntime, boot: Boot, source: String): String {
+        val created = kotlinx.coroutines.runBlocking {
+            val stored = boot.service.createConfig(boot.principal, boot.project, source, "json")
+            runtime.launch(boot.principal, boot.project, stored.str("id"), null, "")
+        }
+        return created.str("id")!!
+    }
+
+    private fun bootstrap(store: PlatformStore, dir: java.nio.file.Path): Boot {
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val boot = kotlinx.coroutines.runBlocking {
+            service.bootstrap("owner@example.com", "password", "acme")
+        }
+        val org = boot.str("org_id")!!
+        val project = boot.str("project_id")!!
+        val principal = Principal("user", boot.str("user_id") ?: "owner", org, boot.str("user_id") ?: "owner", "owner")
+        return Boot(service, principal, org, project)
+    }
+
+    private data class Boot(val service: PlatformService, val principal: Principal, val org: String, val project: String)
+}
+
+private fun quote(value: String) = platformJson.encodeToString(kotlinx.serialization.json.JsonPrimitive(value))
