@@ -1238,10 +1238,8 @@ class PlatformRuntime(
         return egress.postJson(agent, url, body.toString(), mcpHeaders(agent, config), compiled).second
     }
 
-    fun postIntegration(integration: Record, text: String): String {
-        val kind = integration.data.str("kind") ?: "custom"
-        throw PlatformException(501, "Integration outbound delivery is unavailable for $kind")
-    }
+    suspend fun postIntegration(integration: Record, text: String): String =
+        deliverIntegration(service, http, integration, text)
 
     fun event(projectId: String, agentId: String, kind: String, payload: JsonObject) {
         val agent = service.store.get("agent", agentId)

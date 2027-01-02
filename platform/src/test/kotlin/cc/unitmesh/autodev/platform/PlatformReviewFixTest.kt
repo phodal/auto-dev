@@ -141,7 +141,7 @@ class PlatformReviewFixTest {
         assertEquals("call-2", decoded.calls.single().id)
     }
 
-    @Test fun integrationPostDoesNotClaimDelivery() {
+    @Test fun integrationPostDeliversToLocalFake() {
         val dir = Files.createTempDirectory("autodev-review-integration-post")
         val store = PlatformStore.open(dir.resolve("platform.db"))
         val sessions = SqliteDurableStore.open(dir.resolve("sessions.db"))
@@ -151,21 +151,42 @@ class PlatformReviewFixTest {
         })
         val boot = service.bootstrap("owner@example.com", "password", "acme")
         val owner = service.authenticate("Bearer ${boot.str("token")}")
-        val created = service.createIntegration(
-            owner,
-            boot.str("project_id")!!,
-            "slackbot",
-            "slack_thread",
-            jsonOf("signing_secret" to "slack-secret"),
-        )
-        val integration = store.get("integration", created.str("id")!!)!!
-        val failure = assertFailsWith<PlatformException> { runtime.postIntegration(integration, "hello") }
-        assertEquals(501, failure.status)
-        assertTrue(failure.message!!.contains("unavailable"))
-        assertTrue(store.events(integration.id).none { it.second.str("event_kind") == "integration_post" })
-        runtime.close()
-        sessions.close()
-        store.close()
+        val received = java.util.concurrent.atomic.AtomicReference("")
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/chat.postMessage") { exchange ->
+            received.set(exchange.requestBody.readBytes().decodeToString())
+            val body = """{"ok":true}"""
+            exchange.sendResponseHeaders(200, body.toByteArray().size.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+        try {
+            val secret = service.createSecret(owner, "slack", "slack-bot-token", allowedHosts = listOf("127.0.0.1"))
+            service.grant(owner, "secret", secret.str("id")!!, boot.str("project_id")!!)
+            val created = service.createIntegration(
+                owner,
+                boot.str("project_id")!!,
+                "slackbot",
+                "slack_thread",
+                jsonOf(
+                    "signing_secret" to "slack-secret",
+                    "secret_id" to secret.str("id"),
+                    "channel" to "C123",
+                    "api_base" to "http://127.0.0.1:${server.address.port}",
+                ),
+            )
+            val integration = store.get("integration", created.str("id")!!)!!
+            val result = kotlinx.coroutines.runBlocking { runtime.postIntegration(integration, "hello") }
+            assertTrue(result.contains("delivered"))
+            assertTrue(received.get().contains("hello"))
+            assertTrue(store.events(integration.id).any { it.second.str("event_kind") == "integration_post" })
+            assertTrue(store.events(integration.id).none { it.second.toString().contains("slack-bot-token") })
+        } finally {
+            server.stop(0)
+            runtime.close()
+            sessions.close()
+            store.close()
+        }
     }
 
     @Test fun cronTransientOfflineDoesNotDisableAndPermanentErrorsDo() {

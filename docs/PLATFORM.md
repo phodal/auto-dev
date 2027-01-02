@@ -66,7 +66,7 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 
 ## API 与 MCP
 
-- OpenAPI 摘要：`GET /api/openapi.json`
+- OpenAPI：`GET /api/openapi.json`（覆盖现有公开路由，并给出稳定 JSON 请求/响应 schema）
 - 启动 Agent：`POST /api/v1/orgs/{org}/projects/{project}/agents`
 - 发送输入：`POST .../agents/{agent}/inputs`
 - 事件：`GET .../events` 与 `GET .../events/stream`
@@ -95,7 +95,29 @@ Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`
 
 `run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。容器机器上的 `run_command` 进入该容器的执行环境，不会在平台宿主机上启动 shell。
 
-Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。`int__<name>__post_message` 在供应商出站投递接通前返回明确的能力错误，不会把本地事件记成已发送。
+Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`，Discord 使用应用公钥校验 Ed25519 签名。入站 `signing_secret` 仍可写在集成 settings 中，也可以改用组织 secret 的 `signing_secret_id`。
+
+出站投递由 `int__<name>__post_message` 和平台内部的集成发送路径完成。凭据只通过组织 secret 引用：先 `POST /api/v1/orgs/{org}/secrets` 写入 token 或 webhook 密钥，并声明 `allowed_hosts`，再 grant 给项目，最后在集成 settings 里填写 `secret_id`。平台不会把真实 token 写进事件、工具结果或日志。缺少 `secret_id`、密钥未授权、集成被禁用，或供应商返回失败时，调用显式失败，不会记成已发送。
+
+```json
+{
+  "name": "slackbot",
+  "kind": "slack_thread",
+  "settings": {
+    "signing_secret_id": "<inbound-secret-id>",
+    "secret_id": "<bot-token-secret-id>",
+    "channel": "C123"
+  }
+}
+```
+
+- Slack：`secret_id` 指向 bot token，必填 `channel`；默认请求 `https://slack.com/api/chat.postMessage`。
+- Discord：`secret_id` 指向 bot token，必填 `channel_id`；默认请求 Discord API `/channels/{channel_id}/messages`。
+- Agent 配置需要启用对应的 `int__<name>__post_message` 工具后，模型才能调用出站投递。
+- GitHub：`secret_id` 指向 token，必填 `owner`、`repo` 和 `issue_number` 或 `pull_number`；默认在对应 issue/PR 下创建评论。
+- 自定义：必填 `webhook_url` 与 `secret_id`，平台对 JSON 正文做 HMAC，并放在 `Webhook-Signature`。
+
+Slack / Discord / GitHub 的目标主机固定为官方 API。`api_base` 只允许官方主机，或在 `--allow-private-network` 下指向本地测试服务，避免把适配器变成开放代理。自定义 webhook 与其它出站 HTTP 一样走 SSRF 检查；密钥的 `allowed_hosts` 为空或不包含目标主机时失败关闭。默认测试用本地假 HTTP 服务验收投递合同。真实 Slack / Discord / GitHub App 账号验收尚未执行。
 
 ## Managed Agent 控制面
 
@@ -169,4 +191,4 @@ API Key 支持 `org_id`、可选 `project_ids` 允许名单，以及角色 `admi
 
 ## 验收范围
 
-`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、容器隔离参数与销毁、版本不匹配 409、MachineHub 租约接管与 fencing、旧密钥默认角色、viewer 只读、保留策略 dry-run、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。Part C 还覆盖 Egress SSRF 拒绝、跨主机重定向不泄露凭据、响应与事件脱敏、子 Agent 深度/并发/预算熔断、`busy`/`publishCompletedAnswers` 增量查询，以及 `steer` 兼容解析与 `next_turn` 下一回合优先语义。Part C 跟进覆盖多轮模型调用合计计费、只读 `web_fetch` 与写入 `web_request`、MCP 出站允许名单、URL 占位符注入、并发 spawn 上限、升级后已完成输入的幂等结算，以及控制台/API 持久化 `allowed_hosts`。审查收口还覆盖跨主机重定向不转发查询密钥、升级时仍在执行的旧输入完成后发布并结算，以及连续回合不交叉计费。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入。Slack 与 GitHub 使用 HMAC；Discord 的 `signing_secret` 是应用公钥，按 Ed25519 校验 `X-Signature-Ed25519` 与 `X-Signature-Timestamp`。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递。`next_turn`（兼容旧名 `steer`）会作为下一回合优先入队，不是回合内打断。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
+`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、容器隔离参数与销毁、版本不匹配 409、MachineHub 租约接管与 fencing、旧密钥默认角色、viewer 只读、保留策略 dry-run、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。Part C 还覆盖 Egress SSRF 拒绝、跨主机重定向不泄露凭据、响应与事件脱敏、子 Agent 深度/并发/预算熔断、`busy`/`publishCompletedAnswers` 增量查询，以及 `steer` 兼容解析与 `next_turn` 下一回合优先语义。Part C 跟进覆盖多轮模型调用合计计费、只读 `web_fetch` 与写入 `web_request`、MCP 出站允许名单、URL 占位符注入、并发 spawn 上限、升级后已完成输入的幂等结算，以及控制台/API 持久化 `allowed_hosts`。审查收口还覆盖跨主机重定向不转发查询密钥、升级时仍在执行的旧输入完成后发布并结算，以及连续回合不交叉计费。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本切片的出站集成测试只使用本地假 HTTP 服务，没有接入真实第三方账号。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入。Slack 与 GitHub 使用 HMAC；Discord 的 `signing_secret` 是应用公钥，按 Ed25519 校验 `X-Signature-Ed25519` 与 `X-Signature-Timestamp`。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递。`next_turn`（兼容旧名 `steer`）会作为下一回合优先入队，不是回合内打断。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。

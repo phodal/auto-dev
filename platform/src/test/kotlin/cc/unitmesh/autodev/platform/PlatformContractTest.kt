@@ -49,7 +49,13 @@ class PlatformContractTest {
         }
 
         assertEquals(HttpStatusCode.OK, client.get("/console").status)
-        assertTrue(client.get("/api/openapi.json").bodyAsText().contains("Launch an agent"))
+        val openApi = client.get("/api/openapi.json").bodyAsText()
+        assertTrue(openApi.contains("/api/v1/login"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/projects/{project}/agents"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/machines"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/secrets"))
+        assertTrue(openApi.contains("/api/v1/orgs/{org}/projects/{project}/integrations"))
+        assertTrue(openApi.contains("LaunchAgentRequest"))
         assertTrue(client.get("/healthz").bodyAsText().contains("ok"))
 
         val orgKey = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/api-keys", """{"name":"svc"}""").bodyAsText()).jsonObject

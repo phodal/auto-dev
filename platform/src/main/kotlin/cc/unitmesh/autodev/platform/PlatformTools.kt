@@ -175,7 +175,7 @@ class PlatformTools(
                     ToolResult.text(runtime.postIntegration(integration, args.str("text") ?: args.str("message").orEmpty()))
                 } catch (failure: PlatformException) {
                     ToolResult(buildJsonObject {
-                        put("content", kotlinx.serialization.json.JsonArray(listOf(cc.unitmesh.autodev.ai.textBlock(failure.message ?: "Integration outbound delivery is unavailable"))))
+                        put("content", kotlinx.serialization.json.JsonArray(listOf(cc.unitmesh.autodev.ai.textBlock(failure.message ?: "Integration outbound delivery failed"))))
                         put("isError", true)
                     })
                 }

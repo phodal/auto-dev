@@ -415,6 +415,17 @@ class PlatformService(
     fun createIntegration(principal: Principal, projectId: String, name: String, kind: String, settings: JsonObject): JsonObject {
         requireOperate(principal)
         project(principal, projectId)
+        if (kind !in integrationKinds) throw PlatformException(400, "Unsupported integration kind")
+        rejectPlaintextIntegrationCredentials(settings)
+        settings.str("secret_id")?.let { secretId -> ownedSecret(principal, secretId) }
+        settings.str("signing_secret_id")?.let { secretId -> ownedSecret(principal, secretId) }
+        settings.str("webhook_url")?.let { url ->
+            try {
+                UrlPolicy.checkPublicHttp(url, allowPrivateNetwork)
+            } catch (failure: IllegalArgumentException) {
+                throw PlatformException(403, failure.message ?: "Integration destination is blocked")
+            }
+        }
         val id = newId("itg")
         val data = buildJsonObject {
             put("id", id)
@@ -423,9 +434,28 @@ class PlatformService(
             put("settings", settings)
             put("project_id", projectId)
             put("state", "connected")
+            put("enabled", true)
         }
         store.put("integration", id, data, principal.orgId, projectId)
-        return data
+        return publicIntegration(data)
+    }
+
+    fun integrationSigningSecret(integration: Record): String? {
+        val settings = integration.data.obj("settings") ?: return null
+        settings.str("signing_secret")?.takeIf { it.isNotBlank() }?.let { return it }
+        val secretId = settings.str("signing_secret_id")?.takeIf { it.isNotBlank() } ?: return null
+        val orgId = integration.orgId ?: return null
+        return runCatching { secretValue(orgId, secretId) }.getOrNull()
+    }
+
+    private fun ownedSecret(principal: Principal, secretId: String) {
+        val secret = store.get("secret", secretId) ?: throw PlatformException(404, "Secret not found")
+        if (secret.orgId != principal.orgId) throw PlatformException(404, "Secret not found")
+    }
+
+    private fun publicIntegration(data: JsonObject): JsonObject {
+        val settings = data.obj("settings") ?: JsonObject(emptyMap())
+        return JsonObject(data + ("settings" to publicIntegrationSettings(settings)))
     }
 
     fun createActor(principal: Principal, projectId: String, provider: String, tenant: String, user: String, name: String): JsonObject {

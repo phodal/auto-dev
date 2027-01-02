@@ -59,7 +59,7 @@ fun Application.platformApi(
             val agents = service.store.list("agent").size
             call.respondText("autodev_agents $agents\nautodev_machines ${service.store.list("machine").size}\n")
         }
-        get("/api/openapi.json") { call.respondText(openApi(), ContentType.Application.Json) }
+        get("/api/openapi.json") { call.respondText(platformOpenApi(), ContentType.Application.Json) }
         get("/") { call.respondText(consoleHtml(), ContentType.Text.Html) }
         get("/console") { call.respondText(consoleHtml(), ContentType.Text.Html) }
 
@@ -447,7 +447,7 @@ fun Application.platformApi(
         post("/api/v1/orgs/{org}/projects/{project}/integrations/{id}/events") {
             val integration = service.store.get("integration", call.parameters["id"]!!) ?: throw PlatformException(404, "Integration not found")
             val raw = call.receiveText()
-            val secret = integration.data.obj("settings")?.str("signing_secret")
+            val secret = service.integrationSigningSecret(integration)
             if (secret.isNullOrBlank()) throw PlatformException(401, "Integration signing_secret is required")
             val body = platformJson.parseToJsonElement(raw).jsonObject
             val kind = integration.data.str("kind").orEmpty()
@@ -679,26 +679,6 @@ async function approve(){
 setInterval(refresh, 2000);
 </script>
 </body></html>
-""".trimIndent()
-
-private fun openApi() = """
-{"openapi":"3.0.3","info":{"title":"AutoDev Platform API","version":"4.0.0"},
-"paths":{
-"/api/v1/bootstrap":{"post":{"summary":"Bootstrap the first organization"}},
-"/api/v1/login":{"post":{"summary":"Login"}},
-"/api/v1/orgs/{org}/projects/{project}/agents":{"post":{"summary":"Launch an agent"}},
-"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs":{"post":{"summary":"Send input"}},
-"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}":{"get":{"summary":"Read run completion, artifact delivery and verification facts"}},
-"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/runs/{request}/reconcile":{"post":{"summary":"Audit an UNKNOWN or FAILED head and unblock the queue"}},
-"/api/v1/orgs/{org}/projects/{project}/agents/{agent}/config":{"post":{"summary":"Change a running agent config"}},
-"/api/v1/orgs/{org}/projects/{project}/interactions/{id}/resolve":{"post":{"summary":"Resolve an interaction"}},
-"/api/v1/orgs/{org}/machines":{"post":{"summary":"Register a BYO machine"}},
-"/api/v1/orgs/{org}/secrets":{"get":{"summary":"List secrets"},"post":{"summary":"Create a secret"}},
-"/api/v1/orgs/{org}/secrets/{id}":{"post":{"summary":"Update secret allowed_hosts"}},
-"/api/v1/orgs/{org}/projects/{project}/webhooks":{"post":{"summary":"Create an event webhook"}},
-"/mcp":{"post":{"summary":"Platform MCP server"}},
-"/daemon/v1/poll":{"post":{"summary":"Machine daemon poll"}}
-}}
 """.trimIndent()
 
 private const val SSE_KEEPALIVE_MILLIS = 15_000L
