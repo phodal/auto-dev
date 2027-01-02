@@ -144,7 +144,9 @@ class PlatformCoverageTest {
         val child = runtime.spawn(agentRecord, compiled, "fork", "investigate")
         runtime.messageAgent(agentRecord, child, "please continue")
         val childView = runtime.readAgent(agentRecord, child)
-        assertTrue(childView.contains("please continue"))
+        assertTrue(childView.contains("\"status\""))
+        assertTrue(childView.contains("\"cost\""))
+        assertTrue(!childView.contains("event_kind"))
         runtime.stopAgent(agentRecord, child)
 
         runtime.close()

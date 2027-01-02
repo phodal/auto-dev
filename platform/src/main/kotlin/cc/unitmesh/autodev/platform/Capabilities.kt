@@ -7,15 +7,22 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal val busyInputModes = setOf("steer", "steering", "follow_up", "follow-up", "cancel", "enqueue", "queued")
+internal val nextTurnModes = setOf("next_turn", "priority", "steer", "steering")
+internal val busyInputModes = nextTurnModes + setOf("follow_up", "follow-up", "cancel", "enqueue", "queued")
 
+/**
+ * `next_turn` / `priority` mean next-turn priority delivery after the current turn ends.
+ * They are not in-turn interruption. Legacy `steer` / `steering` parse to the same mode.
+ */
 internal fun normalizeBusyMode(raw: String): String = when (raw.lowercase()) {
-    "steer", "steering" -> "steer"
+    "next_turn", "priority", "steer", "steering" -> "next_turn"
     "follow_up", "follow-up", "followup" -> "follow_up"
     "cancel" -> "cancel"
     "enqueue", "queued" -> "enqueue"
     else -> throw PlatformException(400, "Unknown delivery_mode $raw")
 }
+
+internal fun isNextTurnMode(mode: String?): Boolean = mode != null && mode.lowercase() in nextTurnModes
 
 internal fun EnvironmentCapabilities.toJson() = buildJsonObject {
     put("history_recovery", historyRecovery)

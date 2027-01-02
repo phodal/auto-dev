@@ -120,8 +120,13 @@ class PlatformContractTest {
         val peer = platformJson.parseToJsonElement(
             authed("/api/v1/orgs/$org/projects/$project/agents", """{"config":"${config2.str("id")}"}""").bodyAsText()
         ).jsonObject
+        runtime.grantAgentAccess(agentRecord.id, peer.str("id")!!)
         runtime.messageAgent(agentRecord, peer.str("id")!!, "please review")
-        assertTrue(runtime.readAgent(agentRecord, peer.str("id")!!).contains("please review"))
+        val peerView = runtime.readAgent(agentRecord, peer.str("id")!!)
+        assertTrue(peerView.contains("agent_id"))
+        assertTrue(peerView.contains("status"))
+        assertTrue(peerView.contains("cost"))
+        assertTrue(!peerView.contains("event_kind"))
 
         val pool = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/machine-pools", """{"name":"local-pool","provider":"local"}""").bodyAsText()).jsonObject
         val created = runtime.createPoolMachine(agentRecord, pool.str("id"))

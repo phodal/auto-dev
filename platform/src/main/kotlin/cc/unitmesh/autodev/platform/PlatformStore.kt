@@ -69,8 +69,12 @@ class PlatformStore private constructor(private val connection: Connection) : Au
         }
     }
 
+    private val recordQueryCount = java.util.concurrent.atomic.AtomicLong()
+    val recordQueries: Long get() = recordQueryCount.get()
+
     @Synchronized
     fun list(kind: String, orgId: String? = null, projectId: String? = null): List<Record> {
+        recordQueryCount.incrementAndGet()
         val sql = buildString {
             append("SELECT kind, id, org_id, project_id, data, updated_at FROM records WHERE kind=?")
             if (orgId != null) append(" AND org_id=?")
@@ -82,6 +86,36 @@ class PlatformStore private constructor(private val connection: Connection) : Au
             var index = 2
             if (orgId != null) statement.setString(index++, orgId)
             if (projectId != null) statement.setString(index, projectId)
+            statement.executeQuery().use { rows ->
+                buildList { while (rows.next()) add(rows.record()) }
+            }
+        }
+    }
+
+    /** Incremental lookup by JSON fields so hot paths do not scan every record of a kind. */
+    @Synchronized
+    fun listWhere(
+        kind: String,
+        projectId: String? = null,
+        equals: Map<String, String> = emptyMap(),
+        states: Set<String>? = null,
+    ): List<Record> {
+        recordQueryCount.incrementAndGet()
+        val sql = buildString {
+            append("SELECT kind, id, org_id, project_id, data, updated_at FROM records WHERE kind=?")
+            if (projectId != null) append(" AND project_id=?")
+            equals.keys.forEach { field -> append(" AND json_extract(data, '$.$field')=?") }
+            if (!states.isNullOrEmpty()) {
+                append(" AND json_extract(data, '$.state') IN (${states.joinToString(",") { "?" }})")
+            }
+            append(" ORDER BY updated_at, id")
+        }
+        return connection.prepareStatement(sql).use { statement ->
+            var index = 1
+            statement.setString(index++, kind)
+            if (projectId != null) statement.setString(index++, projectId)
+            equals.values.forEach { value -> statement.setString(index++, value) }
+            states?.forEach { state -> statement.setString(index++, state) }
             statement.executeQuery().use { rows ->
                 buildList { while (rows.next()) add(rows.record()) }
             }

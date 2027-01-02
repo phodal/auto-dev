@@ -153,10 +153,23 @@ class PlatformService(
         return JsonObject(acceptInvite(principal, invitationId) + jsonOf("user_id" to userId))
     }
 
-    fun createSecret(principal: Principal, name: String, value: String, kind: String = "generic"): JsonObject {
+    fun createSecret(
+        principal: Principal,
+        name: String,
+        value: String,
+        kind: String = "generic",
+        allowedHosts: List<String> = emptyList(),
+    ): JsonObject {
         requireAdmin(principal)
         val id = newId("sec")
-        val data = jsonOf("id" to id, "name" to name, "kind" to kind, "ciphertext" to secrets.encrypt(value), "version" to 1)
+        val data = buildJsonObject {
+            put("id", id)
+            put("name", name)
+            put("kind", kind)
+            put("ciphertext", secrets.encrypt(value))
+            put("version", 1)
+            put("allowed_hosts", kotlinx.serialization.json.JsonArray(allowedHosts.map { JsonPrimitive(it) }))
+        }
         store.put("secret", id, data, principal.orgId)
         return publicSecret(data)
     }
@@ -448,5 +461,6 @@ class PlatformService(
 
     private fun publicSecret(data: JsonObject) = jsonOf(
         "id" to data.str("id"), "name" to data.str("name"), "kind" to data.str("kind"), "version" to data.int("version"),
+        "allowed_hosts" to allowedHosts(data),
     )
 }

@@ -124,7 +124,12 @@ fun Application.platformApi(
         post("/api/v1/orgs/{org}/secrets") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(service.createSecret(principal, body.str("name")!!, body.str("value")!!, body.str("kind") ?: "generic"))
+            call.respond(
+                service.createSecret(
+                    principal, body.str("name")!!, body.str("value")!!, body.str("kind") ?: "generic",
+                    body.arr("allowed_hosts").mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content },
+                ),
+            )
         }
         post("/api/v1/orgs/{org}/secrets/{id}/rotate") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

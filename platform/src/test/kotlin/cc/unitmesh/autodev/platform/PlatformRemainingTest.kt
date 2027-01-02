@@ -122,7 +122,7 @@ class PlatformRemainingTest {
         page.start()
         authed("/api/v1/orgs/$org/otel-exporters", """{"endpoint":"http://127.0.0.1:${page.address.port}/otel"}""")
 
-        val secret = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/secrets", """{"name":"mcp","value":"mcp-token"}""").bodyAsText()).jsonObject
+        val secret = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/secrets", """{"name":"mcp","value":"mcp-token","allowed_hosts":["127.0.0.1"]}""").bodyAsText()).jsonObject
         authed("/api/v1/orgs/$org/projects/$project/grants", """{"kind":"secret","resource_id":"${secret.str("id")}"}""")
         val config = platformJson.parseToJsonElement(
             authed(
@@ -155,7 +155,7 @@ class PlatformRemainingTest {
         assertTrue(visible.none { it.tool.name == "web_fetch" })
         val searched = visible.first { it.tool.name == "tool_search" }.tool.execute("d", jsonOf("pattern" to "web_"), cc.unitmesh.autodev.ai.AbortSignal()) { }
         assertTrue(searched.toString().contains("web_fetch"))
-        val oauthSecret = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/secrets", """{"name":"oauth","value":"{\"access_token\":\"oauth-token\"}"}""").bodyAsText()).jsonObject
+        val oauthSecret = platformJson.parseToJsonElement(authed("/api/v1/orgs/$org/secrets", """{"name":"oauth","value":"{\"access_token\":\"oauth-token\"}","allowed_hosts":["127.0.0.1"]}""").bodyAsText()).jsonObject
         authed("/api/v1/orgs/$org/projects/$project/grants", """{"kind":"secret","resource_id":"${oauthSecret.str("id")}"}""")
         val oauthCompiled = compileAgentConfig(parseConfigSource("""{"instruction":"help","model":{"provider_config":"local","name":"faux-1"},"mcp":{"docs":{"url":"http://127.0.0.1:${page.address.port}/mcp","auth":{"type":"oauth","secret_id":"${oauthSecret.str("id")}"}}}}""", "json"))
         PlatformTools(service, runtime, HttpFetch(true)).registrations(agentRecord, oauthCompiled)
