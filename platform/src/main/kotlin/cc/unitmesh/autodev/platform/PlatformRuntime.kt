@@ -13,6 +13,7 @@ import cc.unitmesh.autodev.coding.tools.createFindTool
 import cc.unitmesh.autodev.coding.tools.createGrepTool
 import cc.unitmesh.autodev.coding.tools.createLsTool
 import cc.unitmesh.autodev.coding.tools.createReadTool
+import cc.unitmesh.autodev.coding.session.isValidSessionId
 import cc.unitmesh.autodev.coding.tools.createWriteTool
 import cc.unitmesh.autodev.durable.DEFAULT_LEASE_TTL_MILLIS
 import cc.unitmesh.autodev.durable.InvocationState
@@ -64,7 +65,10 @@ class PlatformRuntime(
     private val traces = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meteredUsage = ConcurrentHashMap<String, MutableList<JsonObject>>()
     private val meterQueues = ConcurrentHashMap<String, ArrayDeque<String>>()
-    private val settlementLocks = ConcurrentHashMap<String, Any>()
+    private val settlementLocks = Array(64) { Any() }
+    private val meterAdmissionLocks = ConcurrentHashMap<String, Mutex>()
+    /** Test seam: throw while publishing this request so maintenance isolation can be asserted. */
+    internal var failPublicationFor: String? = null
     /** Test seam: persist the write, then drop the receipt so recovery must enter UNKNOWN. */
     internal var loseWriteReceipt: Boolean = false
     /** Test seam: crash a later write before any receipt is stored. */
@@ -155,7 +159,9 @@ class PlatformRuntime(
         val modeName = normalizeBusyMode(mode)
         requireCapabilities(agent, requiredCapabilities)
         enforceBudget(agent.orgId!!, projectId)
-        if (requestId.isBlank() || requestId.length > 128) throw PlatformException(400, "request_id is invalid")
+        if (requestId.isBlank() || requestId.length > 128 || !isValidSessionId(requestId)) {
+            throw PlatformException(400, "request_id is invalid")
+        }
         if (text.isBlank() && attachments.isEmpty()) throw PlatformException(400, "text is required")
         service.store.get("input", requestId)?.let { existing ->
             if (existing.data.str("agent_id") != agentId) throw PlatformException(404, "Input not found")
@@ -283,26 +289,32 @@ class PlatformRuntime(
     }
 
     private suspend fun publishCompletedAnswer(input: Record) {
+        if (failPublicationFor == input.id) error("publication failed for ${input.id}")
         if (input.data.bool("answer_published") == true && input.data.str("run_status") in terminalRunStatuses) return
         val agent = service.store.get("agent", input.data.str("agent_id") ?: return) ?: return
         val principal = agent.data.str("principal") ?: return
         val status = supervisor.status(agent.id, principal, input.id) ?: return
         if (status.status == "COMPLETED") {
-            mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
-            if (answerAlreadyPublished(agent.id, input.id)) {
-                // Prior assistant_message is the only proof that a legacy input was already published.
-                mergeInput(
-                    input.id,
-                    mapOf(
-                        "answer_published" to JsonPrimitive(true),
-                        "usage_settled" to JsonPrimitive(true),
-                    ),
-                )
-                releaseMeteredUsage(agent.id, input.id)
-                return
+            synchronized(settlementLock(input.id)) {
+                mergeInput(input.id, mapOf("run_completed" to JsonPrimitive(true), "run_status" to JsonPrimitive(status.status)))
+                if (answerAlreadyPublished(agent.id, input.id)) {
+                    // Prior assistant_message is the only proof that a legacy input was already published.
+                    mergeInput(
+                        input.id,
+                        mapOf(
+                            "answer_published" to JsonPrimitive(true),
+                            "usage_settled" to JsonPrimitive(true),
+                        ),
+                    )
+                    releaseMeteredUsage(agent.id, input.id)
+                    return
+                }
+                settleUsage(agent, input.id, status.answer)
+                publishAssistantMessage(agent, input.id, status.answer)
             }
-            settleUsage(agent, input.id, status.answer)
-        } else if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
+            return
+        }
+        if (status.status in setOf("UNKNOWN", "FAILED", "CANCELLED")) {
             val extra = if (status.status == "CANCELLED") mapOf("state" to JsonPrimitive("canceled")) else emptyMap()
             mergeInput(input.id, extra + ("run_status" to JsonPrimitive(status.status)))
             if (status.status != "UNKNOWN" || inputFinished(agent.id, input.id)) {
@@ -310,13 +322,15 @@ class PlatformRuntime(
                 releaseMeteredUsage(agent.id, input.id)
             }
         }
-        if (status.status != "COMPLETED") return
-        val latest = service.store.get("input", input.id) ?: input
+    }
+
+    private fun publishAssistantMessage(agent: Record, requestId: String, answer: String?) {
+        val latest = service.store.get("input", requestId) ?: return
         if (latest.data.bool("answer_published") == true) return
-        if (!status.answer.isNullOrBlank() && !answerAlreadyPublished(agent.id, input.id)) {
-            event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to input.id, "text" to status.answer))
+        if (!answer.isNullOrBlank() && !answerAlreadyPublished(agent.id, requestId)) {
+            event(agent.projectId!!, agent.id, "assistant_message", jsonOf("request_id" to requestId, "text" to answer))
         }
-        mergeInput(input.id, mapOf("answer_published" to JsonPrimitive(true)))
+        mergeInput(requestId, mapOf("answer_published" to JsonPrimitive(true)))
     }
 
     private fun answerAlreadyPublished(agentId: String, requestId: String): Boolean {
@@ -375,9 +389,23 @@ class PlatformRuntime(
         if (input.data.str("state") == "canceled") throw PlatformException(409, "Input was canceled")
         requireCapabilities(agent, input.data.obj("required_capabilities"))
         val payload = input.data.str("text").orEmpty()
-        enqueueMeterRequest(agent.id, requestId)
-        val view = supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
-            ?: throw PlatformException(404, "Agent session is not provisioned")
+        if (!isValidSessionId(requestId)) throw PlatformException(400, "request_id is invalid")
+        val view = meterAdmissionLocks.computeIfAbsent(agent.id) { Mutex() }.withLock {
+            enqueueMeterRequest(agent.id, requestId)
+            try {
+                supervisor.submit(agent.id, agent.data.str("principal")!!, requestId, payload)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val admitted = sessions.inboxEntry(agent.id, requestId) != null
+                if (!admitted) abandonUnadmittedRequest(agent.id, requestId)
+                throw failure
+            }
+        } ?: run {
+            val admitted = sessions.inboxEntry(agent.id, requestId) != null
+            if (!admitted) abandonUnadmittedRequest(agent.id, requestId)
+            throw PlatformException(404, "Agent session is not provisioned")
+        }
         val estimate = estimateTurnCost(agent, requestId, payload, null, consumeMetered = false)
         service.store.put(
             "input", requestId,
@@ -1640,6 +1668,7 @@ class PlatformRuntime(
 
     private suspend fun currentMeterRequest(agentId: String, sessionId: String?): String {
         val queue = meterQueue(agentId)
+        dropFinishedInboxHeads(agentId, queue)
         synchronized(queue) {
             pruneMeterQueue(agentId, queue)
         }
@@ -1651,6 +1680,25 @@ class PlatformRuntime(
             }
         }
         return synchronized(queue) { queue.firstOrNull() } ?: sessionId ?: agentId
+    }
+
+    private suspend fun dropFinishedInboxHeads(agentId: String, queue: ArrayDeque<String>) {
+        val snapshot = synchronized(queue) { queue.toList() }
+        val finished = snapshot.filter { requestId ->
+            sessions.inboxEntry(agentId, requestId)?.finished == true
+        }.toSet()
+        if (finished.isEmpty()) return
+        synchronized(queue) {
+            queue.removeAll { it in finished }
+        }
+    }
+
+    private fun abandonUnadmittedRequest(agentId: String, requestId: String) {
+        dequeueMeterRequest(agentId, requestId)
+        val input = service.store.get("input", requestId) ?: return
+        if (input.data.str("state") == "queued") {
+            service.store.delete("input", requestId)
+        }
     }
 
     private suspend fun enqueueMeterRequest(agentId: String, requestId: String) {
@@ -1774,8 +1822,11 @@ class PlatformRuntime(
         )
     }
 
+    private fun settlementLock(requestId: String): Any =
+        settlementLocks[(requestId.hashCode() and Int.MAX_VALUE) % settlementLocks.size]
+
     private fun settleUsage(agent: Record, requestId: String, answer: String?) {
-        val lock = settlementLocks.computeIfAbsent(requestId) { Any() }
+        val lock = settlementLock(requestId)
         synchronized(lock) {
             val input = service.store.get("input", requestId) ?: return
             if (input.data.bool("usage_settled") == true) return

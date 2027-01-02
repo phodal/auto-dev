@@ -155,9 +155,11 @@ class EgressProxy(
         fun hits(text: String?): Boolean {
             if (text.isNullOrEmpty()) return false
             val decoded = percentDecode(text)
+            val formDecoded = percentDecode(text.replace('+', ' '))
             return secrets.any { secret ->
                 secret.isNotEmpty() && (
-                    text.contains(secret) || decoded.contains(secret) || containsEncodedSecret(text, secret)
+                    text.contains(secret) || decoded.contains(secret) || formDecoded.contains(secret) ||
+                        containsEncodedSecret(text, secret)
                     )
             }
         }
@@ -282,7 +284,7 @@ private data class InjectedSecret(
     val value: String,
     val allowedHosts: List<String>,
 ) {
-    val forms: List<String> = listOf(value, encodeUrlComponent(value)).distinct()
+    val forms: List<String> = listOf(value, encodeUrlComponent(value), formEncode(value)).distinct()
 }
 
 internal fun placeholder(secretId: String) = "$SECRET_PLACEHOLDER_PREFIX$secretId$SECRET_PLACEHOLDER_SUFFIX"
@@ -407,7 +409,7 @@ internal fun percentDecode(text: String): String {
             }
         }
         flushBytes()
-        out.append(ch)
+        out.append(if (ch == '+') ' ' else ch)
         i++
     }
     flushBytes()
@@ -416,6 +418,9 @@ internal fun percentDecode(text: String): String {
 
 internal fun encodeUrlComponent(value: String): String =
     URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20")
+
+internal fun formEncode(value: String): String =
+    URLEncoder.encode(value, StandardCharsets.UTF_8)
 
 private data class SplitHttpUrl(
     val scheme: String,
@@ -477,17 +482,17 @@ private fun String.withoutInjectedSecrets(secrets: Collection<String>, replaceme
 internal fun redactSecret(text: String, secret: String, replacement: String): String {
     if (secret.isEmpty()) return text
     var next = text.replace(secret, replacement)
-    val encoded = encodeUrlComponent(secret)
-    if (encoded != secret) {
+    encodedSecretForms(secret).forEach { encoded ->
         next = encodedSecretRegex(encoded).replace(next, replacement)
     }
     return next
 }
 
-internal fun containsEncodedSecret(text: String, secret: String): Boolean {
-    val encoded = encodeUrlComponent(secret)
-    return encoded != secret && encodedSecretRegex(encoded).containsMatchIn(text)
-}
+internal fun containsEncodedSecret(text: String, secret: String): Boolean =
+    encodedSecretForms(secret).any { encoded -> encodedSecretRegex(encoded).containsMatchIn(text) }
+
+private fun encodedSecretForms(secret: String): List<String> =
+    listOf(encodeUrlComponent(secret), formEncode(secret)).filter { it != secret }.distinct()
 
 private fun encodedSecretRegex(encoded: String): Regex {
     val pattern = buildString {
