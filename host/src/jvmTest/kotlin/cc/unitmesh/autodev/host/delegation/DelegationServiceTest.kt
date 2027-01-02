@@ -37,7 +37,8 @@ class DelegationServiceTest {
             duringRead()
             return answer
         }
-        override suspend fun cancel(native: NativeRun): Observation {
+        override suspend fun cancel(native: NativeRun, beforeInterrupt: suspend () -> Unit): Observation {
+            beforeInterrupt()
             cancels.incrementAndGet()
             return observed
         }

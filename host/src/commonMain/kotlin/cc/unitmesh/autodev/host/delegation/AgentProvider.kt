@@ -68,8 +68,9 @@ interface ResultReader {
     suspend fun result(native: NativeRun): Answer?
 }
 
+/** Run the host guard once after any remote preflight, immediately before sending the interrupt. */
 interface ExactCancellation {
-    suspend fun cancel(native: NativeRun): Observation
+    suspend fun cancel(native: NativeRun, beforeInterrupt: suspend () -> Unit): Observation
 }
 
 /** A miss never permits a second submission. */

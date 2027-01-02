@@ -150,9 +150,11 @@ class DelegationService(
                     recovered
                 }
                 cancel && record.execution.cancellation == Cancellation.NONE -> {
-                    resolve(Action.CANCEL)
-                    persist(record.copy(execution = record.execution.copy(cancellation = Cancellation.PENDING)))
-                    (resolve(Action.CANCEL) as ExactCancellation).cancel(native)
+                    (resolve(Action.CANCEL) as ExactCancellation).cancel(native) {
+                        resolve(Action.CANCEL)
+                        check(record.execution.cancellation == Cancellation.NONE)
+                        persist(record.copy(execution = record.execution.copy(cancellation = Cancellation.PENDING)))
+                    }
                 }
                 else -> resolve(Action.OBSERVE).observe(native)
             }

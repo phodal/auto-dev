@@ -116,10 +116,11 @@ class LocalCodexProvider(
         completion(native)?.takeIf { it.state == State.COMPLETED }?.answer?.let { Answer(native, it) }
     }
 
-    override suspend fun cancel(native: NativeRun): Observation = withContext(Dispatchers.IO) {
+    override suspend fun cancel(native: NativeRun, beforeInterrupt: suspend () -> Unit): Observation = withContext(Dispatchers.IO) {
         val directory = directory(native)
         // Never reuse an OS pid after restart. Only signal the exact process handle we created.
         active[native.run]?.let { process ->
+            beforeInterrupt()
             synchronized(process) {
                 if (process.isAlive && process.toHandle().destroy()) {
                     Files.createFile(directory.resolve("cancel"))

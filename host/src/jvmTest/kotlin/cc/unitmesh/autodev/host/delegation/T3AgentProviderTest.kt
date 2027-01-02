@@ -13,6 +13,8 @@ class T3AgentProviderTest {
     private val calls = mutableListOf<Pair<String, JsonObject>>()
     private var loseLaunch = false
     private var project = "P"
+    private var allowed = true
+    private var revokeOnRead = false
     private var ambiguous = false
     private var truncated = false
     private var interruptLost = false
@@ -21,6 +23,7 @@ class T3AgentProviderTest {
 
     private val peer = T3Client { name, args ->
         calls.add(name to args)
+        if (name == "t3_thread_read" && revokeOnRead) allowed = false
         val response = when (name) {
             "t3_thread_launch" -> {
                 if (loseLaunch) throw IOException("response lost after launch")
@@ -51,7 +54,7 @@ class T3AgentProviderTest {
 
     private fun service() = DelegationService(store, AgentProviderRegistry(
         listOf(T3AgentProvider(binding, peer, "instance", "model")),
-    ) { listOf(Grant(binding, Action.entries.toSet())) })
+    ) { if (allowed) listOf(Grant(binding, Action.entries.toSet())) else emptyList() })
 
     @Test fun recoveryRequiresUniqueLaunchAndOriginalAnswer() = runBlocking<Unit> {
         loseLaunch = true
@@ -85,6 +88,19 @@ class T3AgentProviderTest {
         assertEquals("T", args.text("threadId"))
         assertEquals("R1", args.text("runId"))
         assertEquals(JsonPrimitive(false), args["stop"])
+    }
+
+    @Test fun revocationDuringPreflightDoesNotSendOrClaimInterrupt() = runBlocking<Unit> {
+        val ref = service().submit(origin, binding, "request", "task")
+        service().refresh(origin, ref)
+        revokeOnRead = true
+        assertFailsWith<AccessDenied> { service().cancel(origin, ref) }
+        assertTrue(calls.none { it.first == "t3_thread_interrupt" })
+        allowed = true
+        revokeOnRead = false
+        assertEquals(Cancellation.NONE, service().status(origin, ref).cancellation)
+        service().cancel(origin, ref)
+        assertEquals(1, calls.count { it.first == "t3_thread_interrupt" })
     }
 
     @Test fun rejectsProjectChangeBeforeSendingInterrupt() = runBlocking<Unit> {

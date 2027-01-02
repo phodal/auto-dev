@@ -44,12 +44,14 @@ class T3AgentProvider(
         return Observation(NativeRun(binding.target, first.id("runId"), thread), first.state())
     }
 
-    override suspend fun observe(native: NativeRun) = control(native, false)
-    override suspend fun cancel(native: NativeRun) = control(native, true)
+    override suspend fun observe(native: NativeRun) = control(native, null)
+    override suspend fun cancel(native: NativeRun, beforeInterrupt: suspend () -> Unit) = control(native, beforeInterrupt)
 
-    private suspend fun control(native: NativeRun, interrupt: Boolean): Observation {
+    private suspend fun control(native: NativeRun, guard: (suspend () -> Unit)?): Observation {
         val thread = threadId(native)
         val detail = read(thread)["thread"]!!.jsonObject
+        guard?.invoke()
+        val interrupt = guard != null
         val reply = client.call(if (interrupt) "t3_thread_interrupt" else "t3_thread_wait", buildJsonObject {
             put("threadId", thread)
             put("runId", native.run)
