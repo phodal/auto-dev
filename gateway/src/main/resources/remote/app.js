@@ -244,8 +244,11 @@ el('showMenu').onclick = () => menu(true);
 el('hideMenu').onclick = el('shade').onclick = () => menu(false);
 small.onchange = () => menu(false);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') menu(false); });
+let dialogGeneration = 0;
 el('create').onclick = () => {
   menu(false);
+  dialogGeneration++;
+  el('confirm').disabled = false;
   el('newId').value = el('createError').textContent = '';
   el('newSession').showModal();
   el('newId').focus();
@@ -258,17 +261,20 @@ el('newForm').onsubmit = async event => {
     el('createError').textContent = '请检查会话名称，首尾须为英文字母或数字。';
     return;
   }
-  const version = generation;
+  if (el('confirm').disabled) return;
+  const version = generation, opening = dialogGeneration;
+  const current = () => generation === version && dialogGeneration === opening && el('newSession').open;
   el('confirm').disabled = true;
   try {
     await api('/sessions', {body: {id}});
-    if (generation !== version || !el('newSession').open) return;
+    if (!current()) return;
     el('newSession').close();
     select(id);
   } catch (error) {
-    el('createError').textContent = error instanceof HttpError ? error.message : '创建失败，请检查网络后重试。';
+    if (current()) el('createError').textContent = error instanceof HttpError ? error.message : '创建失败，请检查网络后重试。';
+  } finally {
+    if (current()) el('confirm').disabled = false;
   }
-  finally { el('confirm').disabled = false; }
 };
 el('prompt').oninput = () => {
   draft().text = el('prompt').value;

@@ -51,6 +51,14 @@ internal fun compactPath(path: List<JsonObject>): List<JsonObject> {
     }
 }
 
+/** The client transcript follows the selected branch and its edits, including turns before compaction. */
+fun buildConversationMessages(entries: List<JsonObject>, leafId: String?): List<JsonObject> {
+    if (leafId == null) return emptyList()
+    val path = branchPath(entries.associateBy { it.entryId }, leafId)
+    val edits = path.filter { it.type == "context_edit" }.associateBy { it.text("targetId") }
+    return path.filter { it.isConversation }.flatMap { projectContextEntry(it, edits[it.entryId]) }
+}
+
 fun buildContextEntries(
     entries: List<JsonObject>,
     leafId: String? = entries.lastOrNull()?.entryId,

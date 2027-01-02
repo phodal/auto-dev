@@ -20,7 +20,7 @@ async function until(check, why) {
   throw Error(why);
 }
 
-async function fixture(t) {
+async function fixture(t, usage) {
   const root = await mkdtemp(join(tmpdir(), 'autodev-remote-'));
   const home = join(root, 'server'), other = join(root, 'device'), repo = join(root, 'repo');
   await mkdir(repo);
@@ -32,9 +32,10 @@ async function fixture(t) {
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
     calls.push({body, authorized: request.headers.authorization === `Bearer ${key}`});
-    const choice = { delta: { content: 'reply ' + calls.length }, finish_reason: 'stop' };
+    const summary = body.messages.some(message => message.role === 'system' && message.content.includes('context summarization assistant'));
+    const choice = { delta: { content: summary ? 'checkpoint-928' : 'reply ' + calls.length }, finish_reason: 'stop' };
     response.writeHead(200, {'Content-Type': 'text/event-stream'});
-    response.end('data: ' + JSON.stringify({choices:[choice]}) + '\n\ndata: [DONE]\n\n');
+    response.end('data: ' + JSON.stringify({choices:[choice], usage}) + '\n\ndata: [DONE]\n\n');
   });
   provider.listen(0, '127.0.0.1');
   await once(provider, 'listening');
@@ -194,4 +195,56 @@ test('interactive attach reconnects after proxy errors and logout remains retrya
   await run(other,['logout']);
   assert.equal(exits,2);
   assert(!(await readdir(other)).includes('device.json'));
+});
+
+test('remote compaction preserves the completed answer and resumes from the summary', {timeout:60000}, async t => {
+  const {home,model,serve,run,calls} = await fixture(t, {prompt_tokens:90,completion_tokens:5,total_tokens:95});
+  Object.assign(model, {AUTODEV3_CONTEXT_WINDOW:'100', AUTODEV3_RESERVE_TOKENS:'10', AUTODEV3_KEEP_RECENT_TOKENS:'1'});
+  const first = await serve();
+  const args = ['attach','main','--send','save this','--request-id','original','--json'];
+  await run(home,args);
+  const done = await first.wait('COMPLETED','original');
+  assert.deepEqual(done.messages.map(message => message.text), ['save this','reply 1']);
+  assert(calls.length > 1, 'Expected summary generation');
+  assert(calls.every(call => call.authorized));
+  const afterSummary = calls.length;
+  await first.stop();
+  await run(home,['server','--port','0'],{extra:{...model,AUTODEV3_KEEP_RECENT_TOKENS:'2'},status:2});
+  const second = await serve();
+  assert.equal(JSON.parse(await run(home,args)).answer,'reply 1');
+  assert.equal(calls.length, afterSummary);
+  await run(home,['attach','main','--send','continue','--request-id','next']);
+  const continued = await second.wait('COMPLETED','next');
+  assert.match(JSON.stringify(calls[afterSummary].body.messages), /checkpoint-928/);
+  assert.equal(continued.messages.at(-1).text, `reply ${afterSummary+1}`);
+  await second.stop();
+});
+
+test('interactive attach reconnects when a proxy sends headers but stalls the body', {timeout:60000}, async t => {
+  const {other,run,start} = await fixture(t);
+  let polls = 0;
+  const proxy = createServer((req,res) => {
+    req.resume();
+    if (req.url === '/v1/pair') return res.end(JSON.stringify({token:'b'.repeat(43)}));
+    assert.equal(req.url, '/v1/sessions/main');
+    if (++polls === 2) {
+      res.writeHead(200, {'Content-Type':'application/json'});
+      res.write('{');
+      return;
+    }
+    const messages = polls > 2 ? [{role:'assistant',text:'back online'}] : [];
+    res.end(JSON.stringify({id:'main', revision:polls, messages, current:null, queued:0}));
+  });
+  proxy.listen(0,'127.0.0.1');
+  await once(proxy,'listening');
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  await run(other,['pair','--server',`http://127.0.0.1:${proxy.address().port}`],{input:'fixture\n'});
+  const watcher = start(['attach','main'],other);
+  await until(() => {
+    assert.equal(watcher.process.exitCode, null, watcher.err);
+    return watcher.out.includes('back online');
+  }, 'Interactive attach blocked on a partial response');
+  assert.match(watcher.err,/正在重连/);
+  watcher.process.stdin.end('/quit\n');
+  assert.deepEqual(await watcher.closed,[0,null]);
 });

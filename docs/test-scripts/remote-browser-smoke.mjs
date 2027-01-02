@@ -39,6 +39,38 @@ async function open(engine, options, name) {
   await layout(page);
   return page;
 }
+async function checkReopenedDialog(page) {
+  const pending = Promise.withResolvers();
+  const timeout = setTimeout(() => pending.reject(Error('Session creation was not sent')), 15000);
+  const intercept = route => {
+    if (route.request().method() !== 'POST') return route.continue();
+    pending.resolve(route);
+  };
+  await page.route('**/v1/sessions', intercept);
+  try {
+    await page.locator('#create').click();
+    await page.locator('#newId').fill('cancelled');
+    await page.locator('#confirm').click();
+    const route = await pending.promise;
+    await page.locator('#cancel').click();
+    await page.locator('#create').click();
+    await page.locator('#newId').fill('another');
+    const ready = await page.locator('#confirm').isEnabled();
+    const response = page.waitForResponse(reply => reply.request() === route.request());
+    await route.fulfill({json:{id:'cancelled'}});
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.locator('#newSession').isVisible(), true);
+    assert.equal(await page.locator('#newId').inputValue(), 'another');
+    assert.equal(await page.locator('#title').innerText(), 'main');
+    assert(ready, 'Reopened dialog must allow an immediate submission');
+    await page.locator('#cancel').click();
+  } finally {
+    clearTimeout(timeout);
+    await page.unroute('**/v1/sessions', intercept);
+  }
+  console.log('late creation response did not change the new dialog or selection');
+}
 async function completedReply(requestId) {
   const end = Date.now() + 210000;
   while (Date.now() < end) {
@@ -65,6 +97,7 @@ async function verifyReply(page, turn, answer) {
 try {
   const phone = await open(webkit, devices['iPhone 13'], 'phone');
   const desktop = await open(chromium, {viewport: {width:1280,height:800}}, 'desktop');
+  await checkReopenedDialog(desktop);
   const send = async (page, text) => {
     await page.locator('#prompt').fill(text);
     await page.locator('#send').click();

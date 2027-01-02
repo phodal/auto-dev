@@ -12,6 +12,25 @@ class SessionManagerTest {
     }
 
     @Test
+    fun conversationKeepsEarlierTurnsAndAppliesOnlyTheSelectedBranchEdits() {
+        val session = SessionManager.inMemory()
+        val original = session.appendMessage(user("old"))
+        session.appendMessage(user("sibling"))
+        session.branch(original)
+        session.appendContextEdit(original, user("revised"))
+        val removed = session.appendMessage(user("omitted"))
+        session.appendContextEdit(removed, null)
+        session.appendMessage(obj("""{"role":"toolResult","content":"private result"}"""))
+        val kept = session.appendMessage(user("recent"))
+        val tip = session.appendCompaction("summary", kept, 30)
+        val entries = session.getEntries()
+        assertEquals(listOf(user("revised"), user("recent")), buildConversationMessages(entries, tip))
+        assertEquals(listOf(user("old")), buildConversationMessages(entries, original))
+        assertTrue(buildConversationMessages(entries, null).isEmpty())
+        assertTrue(buildConversationMessages(entries, "missing").isEmpty())
+    }
+
+    @Test
     fun invalidNewIdDoesNotReplaceTheCurrentTree() {
         val session = SessionManager.inMemory("/work", "a.2-b_3")
         val root = session.appendMessage(user("keep"))
