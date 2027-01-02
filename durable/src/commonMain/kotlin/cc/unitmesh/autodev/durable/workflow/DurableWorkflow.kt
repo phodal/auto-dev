@@ -13,7 +13,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
-import kotlin.time.Clock
 
 /** A short, versioned sequence. The host still owns the model/tool loop and its journal. */
 @Serializable
@@ -91,7 +90,8 @@ class DurableWorkflow(
     private val lease: SessionLease,
     id: String,
     private val plan: WorkflowPlan,
-    private val nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    private val onTransition: DurableTransaction.(Checkpoint) -> Unit = {},
+    private val nowMillis: (() -> Long)? = null,
 ) {
     private val ref = DocumentRef(KIND, lease.sessionId, id)
 
@@ -106,7 +106,8 @@ class DurableWorkflow(
 
     suspend fun snapshot(): Checkpoint? = store.readDocument(lease.sessionId, ref)?.let(::decode)
 
-    suspend fun claim(): Dispatch? = store.commit(lease) {
+    /** A last delivery may already have committed its result. Verification never grants another execution. */
+    suspend fun claim(verifyExhausted: Boolean = false): Dispatch? = store.commit(lease) {
         val current = load()
         if (current.status.terminal) return@commit null
         if (current.status == RunStatus.WAITING) {
@@ -116,7 +117,8 @@ class DurableWorkflow(
         val step = plan.phases.single { it.key == current.phase } as Phase.Step
         val recovering = current.status != RunStatus.READY
         if (recovering && current.generation == lease.token.value) return@commit null
-        val verify = recovering && step.replay == ReplayPolicy.AT_MOST_ONCE
+        val verify = recovering && (step.replay == ReplayPolicy.AT_MOST_ONCE ||
+            (verifyExhausted && current.attempt >= step.maxAttempts))
         if (current.attempt >= step.maxAttempts && !verify) {
             save(current.copy(status = RunStatus.FAILED))
             return@commit null
@@ -146,6 +148,10 @@ class DurableWorkflow(
         save(owned(work).copy(status = RunStatus.UNKNOWN))
     }
 
+    suspend fun fail(work: Dispatch): Checkpoint = store.commit(lease) {
+        save(owned(work).copy(status = RunStatus.FAILED))
+    }
+
     suspend fun decide(key: String, decision: Decision): Delivery = store.commit(lease) {
         val current = load()
         current.decisions[key]?.let {
@@ -170,11 +176,11 @@ class DurableWorkflow(
         save(current.copy(status = if (uncertain) RunStatus.UNKNOWN else RunStatus.CANCELLED, untilMillis = null))
     }
 
-    private fun enter(state: Checkpoint, next: Phase?): Checkpoint {
+    private fun DurableTransaction.enter(state: Checkpoint, next: Phase?): Checkpoint {
         if (next == null) return state.copy(status = RunStatus.COMPLETED, untilMillis = null)
         val timeout = (next as? Phase.Approval)?.timeoutMillis
         val due = timeout?.let { duration ->
-            val now = nowMillis()
+            val now = nowMillis?.invoke() ?: timestampMillis
             require(now <= Long.MAX_VALUE - duration)
             now + duration
         }
@@ -185,7 +191,7 @@ class DurableWorkflow(
     }
 
     private fun DurableTransaction.expireIfDue(current: Checkpoint): Boolean {
-        if (nowMillis() < checkNotNull(current.untilMillis)) return false
+        if ((nowMillis?.invoke() ?: timestampMillis) < checkNotNull(current.untilMillis)) return false
         save(current.copy(status = RunStatus.TIMED_OUT))
         return true
     }
@@ -223,13 +229,16 @@ class DurableWorkflow(
                     (state.status == RunStatus.CANCELLED && state.attempt == 0)
                 if (unclaimed) require(state.attempt == 0 && state.generation == 0L)
                 else require(state.attempt in 1..phase.maxAttempts && state.generation > 0)
-                if (state.status == RunStatus.VERIFYING) require(phase.replay == ReplayPolicy.AT_MOST_ONCE)
+                if (state.status == RunStatus.VERIFYING) {
+                    require(phase.replay == ReplayPolicy.AT_MOST_ONCE || state.attempt == phase.maxAttempts)
+                }
             }
         }
     }
 
     private fun DurableTransaction.save(state: Checkpoint): Checkpoint {
         putDocument(ref, codec.encodeToJsonElement(state).jsonObject)
+        onTransition(state)
         return state
     }
 

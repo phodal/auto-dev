@@ -75,7 +75,16 @@ interface LeaseManager {
 /**
  * Mutations collected for one atomic commit. The store applies every change or none of them.
  */
-class DurableTransaction {
+class DurableTransaction(val timestampMillis: Long = kotlin.time.Clock.System.now().toEpochMilliseconds()) {
+    var inboxUpdate: InboxUpdate? = null
+        private set
+
+    /** Move only the observed head. The store verifies its position under the same fencing token. */
+    fun updateInbox(position: Long, dueAtMillis: Long? = null, finished: Boolean = false) {
+        check(inboxUpdate == null) { "Cannot advance multiple commands in one transaction" }
+        inboxUpdate = InboxUpdate(position, dueAtMillis, finished)
+    }
+
     private class Readers(
         val task: (String) -> TaskRecord?,
         val active: () -> List<TaskRecord>,
@@ -224,6 +233,7 @@ interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun getMemo(sessionId: String, key: MemoKey): JsonObject?
     suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject?
     suspend fun listReceipts(sessionId: String): List<DurableReceipt>
+    suspend fun hasUnconfirmedReceipt(sessionId: String): Boolean = listReceipts(sessionId).any { it.result == null }
 }
 
 const val DEFAULT_LEASE_TTL_MILLIS: Long = 30_000

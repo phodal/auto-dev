@@ -1,0 +1,317 @@
+package cc.unitmesh.autodev.host.jvm.supervisor
+
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.coding.session.assertValidSessionId
+import cc.unitmesh.autodev.durable.*
+import cc.unitmesh.autodev.durable.workflow.*
+import cc.unitmesh.autodev.host.*
+import cc.unitmesh.autodev.host.jvm.DurableSession
+import cc.unitmesh.autodev.host.jvm.durable
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+import java.util.UUID
+
+@Serializable
+data class SubmissionView(
+    val sessionId: String,
+    val requestId: String,
+    val status: String,
+    val attemptId: String? = null,
+    val untilMillis: Long? = null,
+    val answer: String? = null,
+)
+
+/** Run in the service's own scope, independently of any HTTP request or subscriber. */
+class SessionSupervisor(
+    val store: SessionInboxStore,
+    private val factory: HostFactory,
+    private val ttlMillis: Long = DEFAULT_LEASE_TTL_MILLIS,
+) {
+    init { require(ttlMillis > 0) }
+
+    /** Administrative operation. Provisioning never silently adopts local history or changes a binding. */
+    suspend fun provision(spec: SessionSpec) = withContext(Dispatchers.IO) {
+        assertValidSessionId(spec.sessionId)
+        val ref = managedSpec(spec.sessionId)
+        val value = Json.encodeToJsonElement(spec).jsonObject
+        store.readDocument(spec.sessionId, ref)?.let {
+            require(it == value) { "Session configuration mismatch" }
+            return@withContext
+        }
+        open(spec, create = true).use { session ->
+            val cursor = checkNotNull(store.cursor(spec.sessionId))
+            require(cursor.seq == 0L && store.listReceipts(spec.sessionId).isEmpty()) { "Session already in use" }
+            store.commit(session.lease) {
+                check(document(ref) == null)
+                putDocument(ref, value)
+            }
+        }
+    }
+
+    private suspend fun spec(id: String): SessionSpec? = store.readDocument(id, managedSpec(id))?.let {
+        Json.decodeFromJsonElement<SessionSpec>(it).also { spec -> check(spec.sessionId == id) }
+    }
+
+    suspend fun owns(sessionId: String, principal: String) = spec(sessionId)?.principal == principal
+
+    /** Null masks both missing and unauthorized sessions. The client never supplies a workspace or model. */
+    suspend fun submit(sessionId: String, principal: String, requestId: String, text: String): SubmissionView? {
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        assertValidSessionId(requestId)
+        require(requestId.length <= 128 && text.isNotBlank())
+        val entry = store.enqueue(spec.binding.durable(), requestId, buildJsonObject { put("text", text) })
+        return view(entry)
+    }
+
+    suspend fun status(sessionId: String, principal: String, requestId: String): SubmissionView? {
+        if (!owns(sessionId, principal)) return null
+        return store.inboxEntry(sessionId, requestId)?.let { view(it) }
+    }
+
+    private suspend fun checkpoint(entry: InboxEntry) = store.readDocument(
+        entry.sessionId, DocumentRef(DurableWorkflow.KIND, entry.sessionId, entry.requestId),
+    )?.let { Json.decodeFromJsonElement<Checkpoint>(it) }
+
+    private suspend fun view(entry: InboxEntry): SubmissionView {
+        val state = checkpoint(entry)
+        val submitted = store.findSubmission(entry.sessionId, entry.requestId)
+        val answer = if (state?.status == RunStatus.COMPLETED) {
+            val archived = checkNotNull(submitted).submissionResult(entry.sessionId)
+            check(archived.attempt.id == state.results.getValue(DELIVER).string("attemptId"))
+            archived.messages.lastOrNull { it.role == "assistant" }?.text
+        } else null
+        return SubmissionView(entry.sessionId, entry.requestId, state?.status?.name ?: "QUEUED",
+            submitted?.string("attemptId"), state?.untilMillis, answer)
+    }
+
+    /** A gate covers this immutable request, never an arbitrary tool or a future request. */
+    suspend fun decide(sessionId: String, principal: String, requestId: String, decision: Decision): Delivery? {
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        val state = checkpoint(entry) ?: return Delivery.CLOSED
+        state.decisions[APPROVAL]?.let {
+            if (it != decision) throw InboxConflict()
+            return Delivery.DUPLICATE
+        }
+        if (state.status != RunStatus.WAITING) return Delivery.CLOSED
+        return withContext(Dispatchers.IO) {
+            open(spec).use { session ->
+                val workflow = workflow(spec, session.lease, entry)
+                workflow.decide(APPROVAL, decision)
+            }
+        }
+    }
+
+    /** One pass is also a deterministic entry point for embedded workers and restart tests. */
+    suspend fun drainOnce(limit: Int = 32): Int {
+        var handled = 0
+        for (entry in store.dueSessions(limit)) if (dispatch(entry)) handled++
+        return handled
+    }
+
+    /** A bad binding or a lost lease must not kill other sessions or starve later pages. */
+    suspend fun run(
+        parallelism: Int = 4,
+        pollMillis: Long = 250,
+        onFailure: (String?, Exception) -> Unit,
+    ): Unit = supervisorScope {
+        require(parallelism > 0 && pollMillis > 0)
+        val slots = Semaphore(parallelism)
+        var cursor = 0L
+        while (isActive) {
+            val available = slots.availablePermits
+            // Only an empty page from a successful scan proves we have reached the end.
+            if (available == 0) {
+                delay(pollMillis)
+                continue
+            }
+            val entries = try {
+                store.dueSessions(available, cursor)
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                onFailure(null, failure)
+                delay(pollMillis)
+                continue
+            }
+            if (entries.isEmpty()) cursor = 0
+            for (entry in entries) {
+                slots.acquire()
+                cursor = entry.position
+                launch {
+                    try {
+                        dispatch(entry)
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        onFailure(entry.sessionId, failure)
+                    } finally {
+                        slots.release()
+                    }
+                }
+            }
+            delay(pollMillis)
+        }
+    }
+
+    private fun open(spec: SessionSpec, create: Boolean = false) = DurableSession.open(
+        store, spec.binding, createIfMissing = create, owner = "supervisor-${UUID.randomUUID()}", ttlMillis = ttlMillis,
+    )
+
+    private suspend fun dispatch(candidate: InboxEntry): Boolean = withContext(Dispatchers.IO) {
+        val spec = checkNotNull(spec(candidate.sessionId)) { "Missing session configuration" }
+        val session = try { open(spec) } catch (_: SessionLeaseHeldException) { return@withContext false }
+        session.use {
+            val entry = store.dueHead(session.lease) ?: return@withContext false
+            if (entry.position != candidate.position) return@withContext false
+            val workflow = workflow(spec, session.lease, entry)
+            workflow.start(buildJsonObject {
+                put("position", entry.position)
+                put("requestId", entry.requestId)
+                put("specVersion", spec.version)
+            })
+            val work = workflow.claim(verifyExhausted = true) ?: return@withContext true
+            deliver(session, spec, entry, workflow, work)
+            true
+        }
+    }
+
+    private fun workflow(spec: SessionSpec, lease: SessionLease, entry: InboxEntry) = DurableWorkflow(
+        store, lease, entry.requestId, spec.plan(), onTransition = { state ->
+            // A crash cannot commit the checkpoint and lose its wake, or acknowledge the next command.
+            when (state.status) {
+                RunStatus.WAITING -> updateInbox(entry.position, checkNotNull(state.untilMillis))
+                RunStatus.UNKNOWN, RunStatus.FAILED -> updateInbox(entry.position)
+                RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.DENIED, RunStatus.TIMED_OUT ->
+                    updateInbox(entry.position, finished = true)
+                else -> updateInbox(entry.position, timestampMillis)
+            }
+        },
+    )
+
+    private suspend fun deliver(
+        session: DurableSession, spec: SessionSpec, entry: InboxEntry, workflow: DurableWorkflow, work: Dispatch,
+    ) {
+        val id = entry.sessionId
+        val request = entry.requestId
+        val text = checkNotNull(entry.input.string("text"))
+        val previous = store.findSubmission(id, request)
+        if (store.hasUnconfirmedReceipt(id)) {
+            workflow.unknown(work)
+            return
+        }
+        if (previous != null && (previous.string("text") != text || previous.string("requestId") != request)) {
+            workflow.fail(work)
+            return
+        }
+        if (previous != null && previous.string("status") != "pending") {
+            settle(session, workflow, work, request, previous)
+            return
+        }
+        if (work is Dispatch.Verify || store.readDocument(id, activeSubmission(id)) != previous) {
+            workflow.fail(work)
+            return
+        }
+        factory.resolve(spec).use { capabilities ->
+            if (!session.canRecover(previous, capabilities.tools)) {
+                workflow.unknown(work)
+                return
+            }
+            val runtime = DurableRuntime(store, session.lease).forDelivery(request)
+            val host = ExecutionHost(
+                spec.binding, session.manager, capabilities.model, capabilities.stream,
+                capabilities.tools, capabilities.authorizer, session.receipts,
+                systemPrompt = capabilities.systemPrompt, options = capabilities.options,
+                durable = runtime, executionEnv = capabilities.environment,
+            )
+            try {
+                // prompt with the original key handles both a new delivery and a pending selected branch.
+                host.prompt(text, request)
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (store.hasUnconfirmedReceipt(id)) workflow.unknown(work) else workflow.fail(work)
+                throw failure
+            } finally {
+                host.close()
+            }
+        }
+        if (store.hasUnconfirmedReceipt(id)) {
+            workflow.unknown(work)
+            return
+        }
+        settle(session, workflow, work, request, checkNotNull(store.findSubmission(id, request)))
+    }
+
+    private suspend fun settle(
+        session: DurableSession, workflow: DurableWorkflow, work: Dispatch, request: String, archived: JsonObject,
+    ) {
+        val id = session.binding.sessionId
+        if (archived.string("status") !in setOf("completed", "cancelled")) {
+            workflow.fail(work)
+            return
+        }
+        val result = try {
+            archived.submissionResult(id)
+        } catch (_: SubmissionConflict) {
+            workflow.fail(work)
+            return
+        }
+        val attempt = result.attempt.id
+        val parent = store.lookupTask(id, attempt)
+        if (parent?.kind != TaskKind.EXTENSION || parent.checkpoint.string("requestId") != request ||
+            parent.checkpoint.string("attempt") != attempt || archived.string("resultLeafId") != session.manager.leafId ||
+            store.readDocument(id, activeSubmission(id)) != null) {
+            workflow.fail(work)
+            return
+        }
+        if (archived.string("status") == "cancelled" && result.aborted && parent.status == TaskStatus.CANCELLED) {
+            workflow.cancel()
+            return
+        }
+        val last = result.messages.lastOrNull()
+        val selected = session.manager.getBranch().lastOrNull()?.get("message")
+        if (archived.string("status") != "completed" || parent.status != TaskStatus.COMPLETED || result.aborted ||
+            last == null || last.fields != selected || last.role !in setOf("assistant", "toolResult") ||
+            last.stopReason in setOf(StopReason.ERROR, StopReason.ABORTED)) {
+            workflow.fail(work)
+            return
+        }
+        workflow.complete(work, buildJsonObject { put("attemptId", attempt) }) {
+            check(submission(request) == archived && task(attempt) == parent && document(activeSubmission(id)) == null)
+            retireSupersededModels(request, attempt)
+        }
+    }
+}
+
+/** Check the signed, final arguments of interrupted effects before allowing any further model request. */
+private suspend fun DurableSession.canRecover(previous: JsonObject?, tools: List<Registration>): Boolean {
+    val id = binding.sessionId
+    val unfinished = store.unfinishedTasks(id).filter { it.kind == TaskKind.TOOL_CALL && it.replay == ReplayPolicy.AT_MOST_ONCE }
+    if (previous == null) return unfinished.isEmpty()
+    val attempt = previous.string("attemptId") ?: return false
+    val messages = manager.buildSessionContext().messages.map(::Message)
+    val last = messages.indexOfLast { it.role == "assistant" }
+    val tail = messages.drop(last + 1)
+    val answered = tail.mapNotNull { it.fields.string("toolCallId") }.toSet()
+    val missing = if (last < 0 || tail.any { it.role != "toolResult" }) emptyList()
+        else messages[last].calls.filterNot { it.id in answered }
+    val confirmed = mutableSetOf<String>()
+    for (call in missing) {
+        val registration = tools.singleOrNull { it.tool.name == call.name } ?: return false
+        val task = store.lookupTask(id, call.id)
+        if (registration.effect == Effect.READ) {
+            if (task != null && (task.replay != ReplayPolicy.SAFE || task.ownerTaskId != attempt)) return false
+            continue
+        }
+        if (task?.kind != TaskKind.TOOL_CALL || task.ownerTaskId != attempt || task.replay != ReplayPolicy.AT_MOST_ONCE) return false
+        val args = registration.tool.prepareArguments(call.arguments)
+        if (task.checkpoint != args) return false
+        val op = Operation(binding, OperationKey(id, STABLE_OPERATION_ATTEMPT, call.id),
+            call.name, registration.version, registration.effect, args)
+        if (receipts.lookup(op) !is Receipt.Completed) return false
+        confirmed += call.id
+    }
+    return unfinished.all { it.id in confirmed }
+}

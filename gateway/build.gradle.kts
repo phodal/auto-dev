@@ -14,6 +14,7 @@ dependencies {
     implementation(libs.coroutines.core)
     implementation(libs.serialization.json)
     testImplementation(kotlin("test"))
+    testImplementation(project(":storage-postgres"))
     testImplementation(libs.ktor.server.test)
     testImplementation(libs.ktor.client.cio)
     testImplementation(libs.coroutines.test)
@@ -37,4 +38,12 @@ tasks.register<JavaExec>("recoverableChecks") {
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("cc.unitmesh.autodev.example.RecoverableChecksKt")
     workingDir = rootProject.projectDir
+}
+
+// The crash tests use a disposable database. Never cache its contents or include its URL in the key.
+tasks.test {
+    val live = providers.environmentVariable("AUTODEV_POSTGRES_URL").map { it.isNotBlank() }.orElse(false)
+    inputs.property("livePostgres", live)
+    outputs.upToDateWhen { !live.get() }
+    outputs.doNotCacheIf("Live PostgreSQL is external state") { live.get() }
 }

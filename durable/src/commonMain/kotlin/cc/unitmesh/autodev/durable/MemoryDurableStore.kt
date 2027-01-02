@@ -9,7 +9,7 @@ import kotlin.time.Clock
 /** In-memory DurableStore used by common tests and as the semantic reference for SQLite. */
 class MemoryDurableStore(
     private val nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
-) : DurableStore {
+) : SessionInboxStore {
     internal class Session {
         var binding: DurableBinding? = null
         var header: JsonObject? = null
@@ -27,6 +27,8 @@ class MemoryDurableStore(
         val memos = mutableMapOf<MemoKey, JsonObject>()
         val documents = mutableMapOf<DocumentRef, JsonObject>()
         val submissions = mutableMapOf<String, JsonObject>()
+        val inbox = linkedMapOf<String, InboxEntry>()
+        fun head() = inbox.values.firstOrNull { !it.finished }
     }
 
     private inner class Lease(
@@ -60,6 +62,36 @@ class MemoryDurableStore(
     private val mutex = Mutex()
     private val sessions = mutableMapOf<String, Session>()
     private var closed = false
+    private var position = 0L
+
+    override suspend fun enqueue(binding: DurableBinding, requestId: String, input: JsonObject) = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        val session = checkNotNull(sessions[binding.sessionId])
+        require(session.binding == binding) { "Session binding mismatch" }
+        session.inbox[requestId]?.also { if (it.input != input) throw InboxConflict() }
+            ?: InboxEntry(binding.sessionId, requestId, ++position, input, nowMillis()).also {
+                session.inbox[requestId] = it
+                session.seq++
+            }
+    }
+
+    override suspend fun inboxEntry(sessionId: String, requestId: String) = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        sessions[sessionId]?.inbox?.get(requestId)
+    }
+
+    override suspend fun dueSessions(limit: Int, afterPosition: Long) = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        require(limit > 0 && afterPosition >= 0)
+        val now = nowMillis()
+        sessions.values.filter { it.leaseOwner == null || it.leaseExpiresAt <= now }.mapNotNull { it.head() }
+            .filter { it.position > afterPosition && it.dueAtMillis != null && it.dueAtMillis <= now }
+            .sortedBy { it.position }.take(limit)
+    }
+
+    override suspend fun dueHead(lease: SessionLease) = mutex.withLock {
+        writable(lease).head()?.takeIf { it.dueAtMillis != null && it.dueAtMillis <= nowMillis() }
+    }
 
     override suspend fun acquire(sessionId: String, owner: String, ttlMillis: Long): SessionLease = mutex.withLock {
         check(!closed) { "Durable store is closed" }
@@ -135,7 +167,7 @@ class MemoryDurableStore(
     override suspend fun <T> commit(lease: SessionLease, block: DurableTransaction.() -> T): T = mutex.withLock {
         val session = writable(lease)
         checkNotNull(session.binding) { "Session is not bound" }
-        val transaction = DurableTransaction()
+        val transaction = DurableTransaction(nowMillis())
         val value = transaction.collect(
             lease.sessionId, session.tasks::get, { session.activeTasks() }, session.documents::get,
             session.submissions::get, block,
@@ -156,6 +188,10 @@ class MemoryDurableStore(
     }
 
     private fun apply(session: Session, sessionId: String, transaction: DurableTransaction) {
+        val head = transaction.inboxUpdate?.let { update ->
+            checkNotNull(session.head()).also { check(it.position == update.position) { "Stale inbox head" } }
+                .copy(dueAtMillis = update.dueAtMillis, finished = update.finished)
+        }
         val nextIds = session.ids.toMutableSet()
         val nextEntries = session.entries.toMutableList()
         for (entry in transaction.entries) {
@@ -168,6 +204,7 @@ class MemoryDurableStore(
         if (transaction.selected && nextLeaf != null) {
             require(nextLeaf in nextIds) { "Invalid session parent" }
         }
+        if (head != null) session.inbox[head.requestId] = head
         session.ids.clear()
         session.ids.addAll(nextIds)
         session.entries.clear()
@@ -183,7 +220,7 @@ class MemoryDurableStore(
         for ((requestId, submission) in transaction.submissions) {
             session.submissions[requestId] = submission
         }
-        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty() ||
+        if (head != null || transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty() ||
             transaction.tasks.isNotEmpty() || transaction.memos.isNotEmpty() ||
             transaction.documents.isNotEmpty() || transaction.submissions.isNotEmpty()
         ) {

@@ -12,7 +12,6 @@ import kotlinx.serialization.json.jsonObject
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
-import kotlin.time.Clock
 
 /**
  * PostgreSQL DurableStore. Live connections are optional: callers that only need the
@@ -21,7 +20,7 @@ import kotlin.time.Clock
 class PostgresDurableStore private constructor(
     private val connection: Connection,
     private val nowMillis: () -> Long,
-) : DurableStore {
+) : SessionInboxStore {
     private inner class Lease(
         override val sessionId: String,
         override val owner: String,
@@ -89,7 +88,7 @@ class PostgresDurableStore private constructor(
     }
 
     companion object {
-        fun open(url: String, nowMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() }): PostgresDurableStore {
+        fun open(url: String, nowMillis: (() -> Long)? = null): PostgresDurableStore {
             Class.forName("org.postgresql.Driver")
             val connection = DriverManager.getConnection(url)
             try {
@@ -97,7 +96,15 @@ class PostgresDurableStore private constructor(
                 connection.createStatement().use { statement ->
                     for (sql in PostgresSchema.statements) statement.execute(sql)
                 }
-                return PostgresDurableStore(connection, nowMillis)
+                // The same clock governs lease expiry, inbox visibility and workflow deadlines on every node.
+                return PostgresDurableStore(connection, nowMillis ?: {
+                    connection.createStatement().use { statement ->
+                        statement.executeQuery("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint").use {
+                            check(it.next())
+                            it.getLong(1)
+                        }
+                    }
+                })
             } catch (failure: Throwable) {
                 try {
                     connection.close()
@@ -110,6 +117,79 @@ class PostgresDurableStore private constructor(
 
     private val mutex = Mutex()
     private var closed = false
+
+    override suspend fun enqueue(binding: DurableBinding, requestId: String, input: JsonObject): InboxEntry = exclusive {
+        require(requestId.isNotBlank())
+        transaction {
+            // Lock only for admission. The running host keeps its lease and its fencing token.
+            val session = checkNotNull(readSession(binding.sessionId, lock = true))
+            require(session.binding() == binding) { "Session binding mismatch" }
+            readInbox(binding.sessionId, requestId)?.let {
+                if (it.input != input) throw InboxConflict()
+                return@transaction it
+            }
+            connection.prepareStatement(
+                "INSERT INTO session_inbox(session_id, request_id, input_json, due_at) VALUES (?, ?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, binding.sessionId)
+                statement.setString(2, requestId)
+                statement.setString(3, input.toString())
+                statement.setLong(4, nowMillis())
+                statement.executeUpdate()
+            }
+            connection.prepareStatement("UPDATE sessions SET seq = seq + 1 WHERE session_id = ?").use {
+                it.setString(1, binding.sessionId)
+                check(it.executeUpdate() == 1)
+            }
+            checkNotNull(readInbox(binding.sessionId, requestId))
+        }
+    }
+
+    override suspend fun inboxEntry(sessionId: String, requestId: String): InboxEntry? =
+        exclusive { readInbox(sessionId, requestId) }
+
+    private fun readInbox(sessionId: String, requestId: String? = null): InboxEntry? {
+        val filter = if (requestId == null) "NOT finished ORDER BY position LIMIT 1" else "request_id = ?"
+        return connection.prepareStatement("SELECT * FROM session_inbox WHERE session_id = ? AND $filter").use {
+            it.setString(1, sessionId)
+            if (requestId != null) it.setString(2, requestId)
+            it.executeQuery().use { rows -> if (rows.next()) rows.toInboxEntry() else null }
+        }
+    }
+
+    private fun ResultSet.toInboxEntry() = InboxEntry(
+        getString("session_id"), getString("request_id"), getLong("position"),
+        Json.parseToJsonElement(getString("input_json")).jsonObject,
+        getLong("due_at").takeUnless { wasNull() }, getBoolean("finished"),
+    )
+
+    override suspend fun dueSessions(limit: Int, afterPosition: Long): List<InboxEntry> = exclusive {
+        require(limit > 0 && afterPosition >= 0)
+        val now = nowMillis()
+        connection.prepareStatement(
+            """
+            SELECT i.* FROM session_inbox i JOIN sessions s ON i.session_id = s.session_id
+            WHERE NOT i.finished AND i.due_at <= ? AND i.position > ?
+              AND (s.lease_owner IS NULL OR s.lease_expires_at <= ?)
+              AND NOT EXISTS (SELECT 1 FROM session_inbox earlier WHERE earlier.session_id = i.session_id
+                              AND NOT earlier.finished AND earlier.position < i.position)
+            ORDER BY i.position LIMIT ?
+            """.trimIndent()
+        ).use { statement ->
+            statement.setLong(1, now)
+            statement.setLong(2, afterPosition)
+            statement.setLong(3, now)
+            statement.setInt(4, limit)
+            statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.toInboxEntry()) } }
+        }
+    }
+
+    override suspend fun dueHead(lease: SessionLease): InboxEntry? = exclusive {
+        transaction {
+            writable(lease)
+            readInbox(lease.sessionId)?.takeIf { (it.dueAtMillis ?: return@takeIf false) <= nowMillis() }
+        }
+    }
 
     override suspend fun acquire(sessionId: String, owner: String, ttlMillis: Long): SessionLease = exclusive {
         require(sessionId.isNotBlank() && owner.isNotBlank() && ttlMillis > 0)
@@ -228,7 +308,7 @@ class PostgresDurableStore private constructor(
         transaction {
             val session = writable(lease)
             check(session.principal != null) { "Session is not bound" }
-            val transaction = DurableTransaction()
+            val transaction = DurableTransaction(nowMillis())
             val value = transaction.collect(
                 lease.sessionId,
                 { readTask(lease.sessionId, it) },
@@ -308,6 +388,13 @@ class PostgresDurableStore private constructor(
             statement.executeQuery().use { rows ->
                 if (rows.next()) Json.parseToJsonElement(rows.getString(1)).jsonObject else null
             }
+        }
+    }
+
+    override suspend fun hasUnconfirmedReceipt(sessionId: String) = exclusive {
+        connection.prepareStatement("SELECT 1 FROM receipts WHERE session_id = ? AND result_json IS NULL LIMIT 1").use {
+            it.setString(1, sessionId)
+            it.executeQuery().use { rows -> rows.next() }
         }
     }
 
@@ -471,7 +558,20 @@ class PostgresDurableStore private constructor(
                 statement.executeUpdate()
             }
         }
-        if (transaction.entries.isNotEmpty() || transaction.selected || transaction.receipts.isNotEmpty() ||
+        transaction.inboxUpdate?.let { update ->
+            check(readInbox(sessionId)?.position == update.position) { "Stale inbox head" }
+            connection.prepareStatement(
+                "UPDATE session_inbox SET due_at = ?, finished = ? WHERE session_id = ? AND position = ? AND NOT finished"
+            ).use { statement ->
+                statement.setObject(1, update.dueAtMillis)
+                statement.setBoolean(2, update.finished)
+                statement.setString(3, sessionId)
+                statement.setLong(4, update.position)
+                check(statement.executeUpdate() == 1) { "Stale inbox head" }
+            }
+        }
+        if (transaction.inboxUpdate != null || transaction.entries.isNotEmpty() || transaction.selected ||
+            transaction.receipts.isNotEmpty() ||
             transaction.tasks.isNotEmpty() || transaction.memos.isNotEmpty() ||
             transaction.documents.isNotEmpty() || transaction.submissions.isNotEmpty()
         ) {

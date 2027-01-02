@@ -7,6 +7,8 @@ import cc.unitmesh.autodev.durable.ReplayPolicy
 import cc.unitmesh.autodev.durable.TaskKind
 import cc.unitmesh.autodev.durable.TaskRecord
 import cc.unitmesh.autodev.durable.TaskStatus
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -23,6 +25,11 @@ internal fun DurableRuntime.modelStream(
     owner: () -> String,
     leaf: () -> String?,
 ): ModelStream = ModelStream { request, emit ->
+    // Tool transport failures can be converted to error messages by the agent loop. Stop before
+    // another model request can propose a replacement effect under a different operation id.
+    if (supervisedRequest != null && store.hasUnconfirmedReceipt(sessionId)) {
+        throw SubmissionConflict("Unconfirmed operation requires reconciliation")
+    }
     val attempt = owner()
     val step = buildJsonObject {
         put("purpose", purpose)
@@ -55,7 +62,9 @@ internal fun DurableRuntime.modelStream(
             runner.complete(lease, taskId, JsonObject(checkpoint + ("done" to JsonPrimitive(true))))
         }
     } catch (failure: Throwable) {
-        runner.interrupt(lease, taskId, JsonObject(checkpoint + ("error" to JsonPrimitive(failure.message ?: "interrupted"))))
+        if (supervisedRequest == null || currentCoroutineContext().isActive) {
+            runner.interrupt(lease, taskId, JsonObject(checkpoint + ("error" to JsonPrimitive(failure.message ?: "interrupted"))))
+        }
         throw failure
     }
 }
@@ -65,6 +74,8 @@ internal fun DurableTransaction.retireSupersededModels(requestId: String, attemp
     val parent = task(attempt) ?: return
     if (parent.kind != TaskKind.EXTENSION || parent.status != TaskStatus.COMPLETED ||
         parent.checkpoint.string("attempt") != attempt) return
+    val recordedRequest = parent.checkpoint.string("requestId")
+    if (recordedRequest != null && recordedRequest != requestId) return
     val archived = submission(requestId) ?: return
     if (archived.string("requestId") != requestId || archived.string("attemptId") != attempt ||
         archived.string("status") != "completed") return
