@@ -75,7 +75,7 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 ```sh
 "$AUTODEV4_PLATFORM" cli login http://127.0.0.1:8080
 # 非交互：cli login http://127.0.0.1:8080 owner@example.com password
-"$AUTODEV4_PLATFORM" cli launch agent.json "检查仓库"
+"$AUTODEV4_PLATFORM" cli launch examples/platform-agent/agent.json "检查仓库"
 "$AUTODEV4_PLATFORM" cli chat <agent-id>
 ```
 

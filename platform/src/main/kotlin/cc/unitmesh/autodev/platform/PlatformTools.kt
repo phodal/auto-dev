@@ -58,7 +58,10 @@ class PlatformTools(
             service.store.list("schedule", projectId = agent.projectId).filter { it.data.str("agent_id") == agent.id }.map { it.data }.toString()
         })
         add("delete_scheduled_message", Effect.WRITE, platformTool("delete_scheduled_message", "Delete a scheduled message") { args ->
-            service.store.delete("schedule", args.str("id") ?: error("id is required")); "deleted"
+            val id = args.str("id") ?: error("id is required")
+            val schedule = service.store.get("schedule", id) ?: error("schedule not found")
+            if (schedule.data.str("agent_id") != agent.id) error("schedule not found")
+            service.store.delete("schedule", id); "deleted"
         })
         add("skill", Effect.READ, platformTool("skill", "Load an attached skill") { args ->
             runtime.loadSkill(agent, compiled, args.str("name") ?: error("name is required"))
@@ -98,16 +101,16 @@ class PlatformTools(
             runtime.runCommand(agent, args)
         })
         add("read_process", Effect.READ, platformTool("read_process", "Read background process output") { args ->
-            runtime.processState(args.str("process_id") ?: error("process_id is required"))
+            runtime.processState(args.str("process_id") ?: error("process_id is required"), agent)
         })
         add("write_process", Effect.PROCESS, platformTool("write_process", "Write to a background process") { args ->
-            runtime.writeProcess(args.str("process_id") ?: error("process_id is required"), args.str("data").orEmpty())
+            runtime.writeProcess(args.str("process_id") ?: error("process_id is required"), args.str("data").orEmpty(), agent)
         })
         add("watch_process", Effect.READ, platformTool("watch_process", "Watch process output") { args ->
-            runtime.watchProcess(args.str("process_id") ?: error("process_id is required"), args.str("pattern") ?: ".")
+            runtime.watchProcess(args.str("process_id") ?: error("process_id is required"), args.str("pattern") ?: ".", agent)
         })
         add("stop_process", Effect.PROCESS, platformTool("stop_process", "Stop a background process") { args ->
-            runtime.stopProcess(args.str("process_id") ?: error("process_id is required")); "stopped"
+            runtime.stopProcess(args.str("process_id") ?: error("process_id is required"), agent); "stopped"
         })
         add("list_processes", Effect.READ, platformTool("list_processes", "List background processes") {
             runtime.listProcesses(agent).toString()
