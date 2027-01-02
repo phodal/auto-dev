@@ -15,7 +15,10 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -54,22 +57,53 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                     continue
                 }
                 val job = json.parseToJsonElement(response.bodyAsText()).jsonObject
-                val heartbeat = kotlinx.coroutines.CoroutineScope(kotlin.coroutines.coroutineContext).launch {
-                    while (true) {
-                        delay(10_000)
-                        runCatching {
-                            client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+                val result = coroutineScope {
+                    val heartbeat = launch {
+                        while (isActive) {
+                            delay(10_000)
+                            runCatching {
+                                client.post("$baseUrl/daemon/v1/connect") { header("Authorization", "Bearer $token") }
+                            }
                         }
                     }
-                }
-                val result = try {
-                    executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
-                } finally {
-                    heartbeat.cancel()
+                    val cancels = launch {
+                        while (isActive) {
+                            delay(50)
+                            try {
+                                val response = client.post("$baseUrl/daemon/v1/cancel") { header("Authorization", "Bearer $token") }
+                                if (response.status == HttpStatusCode.NoContent) continue
+                                val cancelJob = json.parseToJsonElement(response.bodyAsText()).jsonObject
+                                val cancelResult = executeDaemonJob(
+                                    cancelJob.str("kind")!!, cancelJob["payload"]!!.jsonObject, files, search, process, running,
+                                )
+                                try {
+                                    client.post("$baseUrl/daemon/v1/jobs/${cancelJob.str("id")}/result") {
+                                        header("Authorization", "Bearer $token")
+                                        contentType(ContentType.Application.Json)
+                                        setBody(cancelResult.toString())
+                                    }
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    // Result post can retry on the next cancel poll if needed.
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                // Keep listening while the current job is still running.
+                            }
+                        }
+                    }
+                    try {
+                        executeDaemonJob(job.str("kind")!!, job["payload"]!!.jsonObject, files, search, process, running)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
+                    } finally {
+                        heartbeat.cancel()
+                        cancels.cancel()
+                    }
                 }
                 var submitted = false
                 repeat(8) {
@@ -84,7 +118,7 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
                     if (posted != null && posted.status.value in 200..299) submitted = true
                     else delay(250)
                 }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 connected = false
@@ -159,6 +193,14 @@ internal suspend fun executeDaemonJob(
                     if (output.length < limit) output.append(chunk.take(limit - output.length))
                 }
                 buildJsonObject { put("ok", true); put("exitCode", code); put("output", output.toString()) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                buildJsonObject {
+                    put("ok", false)
+                    put("error", failure.message ?: "daemon error")
+                    put("output", output.toString())
+                }
             } finally {
                 running.remove(callId)
             }

@@ -16,7 +16,10 @@ import io.ktor.server.routing.routing
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -92,6 +95,76 @@ class DaemonProtocolTest {
             assertEquals("outbound-ok", Files.readString(workspace.resolve("from-daemon.txt")))
             val result = Json.parseToJsonElement(results.first()).jsonObject
             assertEquals("true", result["ok"]!!.jsonPrimitive.content)
+        } finally {
+            daemon.cancelAndJoin()
+            server.stop(100, 1_000)
+        }
+    }
+
+    @Test fun processCancelAbortsARunningDaemonJob() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-cancel-job")
+        val files = JvmFileOperations(workspace)
+        val search = JvmSearchOperations(workspace)
+        val process = JvmProcessOperations(workspace)
+        val running = ConcurrentHashMap<String, cc.unitmesh.autodev.ai.AbortSignal>()
+        val job = async {
+            executeDaemonJob(
+                "process.run",
+                buildJsonObject { put("command", "sleep 20"); put("callId", "c1") },
+                files, search, process, running,
+            )
+        }
+        withTimeout(3_000) { while (!running.containsKey("c1")) delay(20) }
+        executeDaemonJob("process.cancel", buildJsonObject { put("callId", "c1") }, files, search, process, running)
+        val result = withTimeout(5_000) { job.await() }
+        assertTrue(result["ok"]!!.jsonPrimitive.content == "true" || result["ok"]!!.jsonPrimitive.content == "false")
+        assertTrue(!running.containsKey("c1"))
+    }
+
+    @Test fun daemonPollsCancelWhileProcessIsRunning() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-cancel-poll")
+        val token = "mdt_cancel_fixture"
+        val results = ConcurrentLinkedQueue<String>()
+        val pending = ConcurrentLinkedQueue<String>()
+        pending += """{"id":"job-run","kind":"process.run","payload":{"command":"sleep 20","callId":"c-run"}}"""
+        val started = AtomicBoolean(false)
+        val cancelOffered = AtomicBoolean(false)
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/daemon/v1/connect") {
+                    call.respondText("""{"machine_id":"mch","poll_seconds":1}""", ContentType.Application.Json)
+                }
+                post("/daemon/v1/poll") {
+                    val job = pending.poll()
+                    if (job == null) call.respond(HttpStatusCode.NoContent) else {
+                        started.set(true)
+                        call.respondText(job, ContentType.Application.Json)
+                    }
+                }
+                post("/daemon/v1/cancel") {
+                    if (started.get() && cancelOffered.compareAndSet(false, true)) {
+                        call.respondText(
+                            """{"id":"job-cancel","kind":"process.cancel","payload":{"callId":"c-run"}}""",
+                            ContentType.Application.Json,
+                        )
+                    } else call.respond(HttpStatusCode.NoContent)
+                }
+                post("/daemon/v1/jobs/{id}/result") {
+                    results += call.parameters["id"] + ":" + call.receiveText()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val daemon = async { runDaemon("http://127.0.0.1:$port", token, workspace, allowShell = true) }
+        try {
+            withTimeout(8_000) {
+                while (results.none { it.startsWith("job-run:") }) delay(50)
+            }
+            val result = results.first { it.startsWith("job-run:") }
+            assertTrue(results.any { it.startsWith("job-cancel:") })
+            assertTrue(result.contains("\"ok\""))
         } finally {
             daemon.cancelAndJoin()
             server.stop(100, 1_000)
