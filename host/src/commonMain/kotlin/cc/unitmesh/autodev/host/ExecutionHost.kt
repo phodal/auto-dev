@@ -45,6 +45,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -136,7 +137,9 @@ class ExecutionHost(
     private val compactWindow = compaction?.contextWindow
     private val backgroundJobs = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var backgroundCompactJob: Deferred<CompactionResult?>? = null
-    private val authorizer: Authorizer = memoizingAuthorizer(authorizer, durable)
+    // A supervised retry resolves the current policy again, including for replayable reads.
+    private val authorizer: Authorizer = if (durable?.supervisedRequest != null) authorizer
+        else memoizingAuthorizer(authorizer, durable)
     private val memoizedHooks: SessionHooks? = memoizingHooks(sessionHooks, durable)
     private val activeReceipts: ReceiptStore =
         if (durable != null && receipts is MemoryReceiptStore) StoreReceipts(durable, binding) else receipts
@@ -171,38 +174,10 @@ class ExecutionHost(
     } else ModelStream { request, emit ->
         dispatchVirtual(model, request, emit)
     }
-    private val routedStream = if (durable == null) innerStream else ModelStream { request, emit ->
-        // Every model effect gets its own durable identity. Message count is useful checkpoint
-        // metadata, but it is not unique across turns and must never be used as the task key.
-        val taskId = durableModelTaskId()
-        durable.runner.enqueue(
-            durable.lease,
-            TaskRecord(
-                id = taskId, sessionId = binding.sessionId, kind = TaskKind.MODEL_REQUEST,
-                ownerTaskId = observed.value?.id, replay = ReplayPolicy.SAFE, checkpoint = buildJsonObject {
-                    put("messages", request.messages.size)
-                },
-                status = TaskStatus.REQUESTED,
-            ),
-        )
-        checkNotNull(durable.runner.claim(durable.lease, taskId)) { "Model task was claimed by another writer" }
-        try {
-            innerStream.stream(request, emit).also {
-                durable.runner.complete(
-                    durable.lease,
-                    taskId,
-                    buildJsonObject { put("done", true) },
-                )
-            }
-        } catch (failure: Throwable) {
-            durable.runner.interrupt(
-                durable.lease,
-                taskId,
-                buildJsonObject { put("error", failure.message ?: "interrupted") },
-            )
-            throw failure
-        }
-    }
+    private fun trackedStream(stream: ModelStream, purpose: String) = durable?.modelStream(
+        stream, purpose, owner = { checkNotNull(observed.value).id }, leaf = { leafId },
+    ) ?: stream
+    private val routedStream = trackedStream(innerStream, "turn")
     internal val toolHooks: ToolHooks =
         if (pluginGrants.none { it.interceptTools.isNotEmpty() }) hooks
         else hooks.withPlugins { installed.value.interceptors }
@@ -377,7 +352,7 @@ class ExecutionHost(
         return execute(Active(binding.sessionId), text)
     }
 
-    private suspend fun withSubmissionSlot(block: suspend () -> RunResult): RunResult {
+    private suspend fun <T> withSubmissionSlot(block: suspend () -> T): T {
         if (!submissions.tryLock()) throw SubmissionConflict("A prompt is already active")
         try {
             return block()
@@ -440,22 +415,33 @@ class ExecutionHost(
         val last = history.lastOrNull() ?: return false
         if (last.role == "user" || last.role == "toolResult") return true
         if (last.role != "assistant") return false
-        if (last.calls.any { call -> history.none { it.role == "toolResult" && it.fields.string("toolCallId") == call.id } }) {
-            return true
-        }
-        return last.stopReason != StopReason.STOP
+        // A result preceding this assistant cannot answer a call in the current batch.
+        return last.calls.isNotEmpty() || last.stopReason !in setOf(StopReason.STOP, StopReason.TOOL_USE)
     }
 
-    suspend fun resume(): RunResult = withSubmissionSlot {
+    suspend fun resume(): RunResult = withSubmissionSlot { checkNotNull(resumeSelected(onlyIfNeeded = false)) }
+
+    /** Takeover is idempotent. Background work alone never authorizes a conversation continuation. */
+    suspend fun resumeIfNeeded(): RunResult? = withSubmissionSlot { resumeSelected(onlyIfNeeded = true) }
+
+    private suspend fun resumeSelected(onlyIfNeeded: Boolean): RunResult? {
+        requireLocalSession()
         val pending = durable?.store?.readDocument(binding.sessionId, activeSubmission(binding.sessionId))
-        if (pending == null) {
-            awaitBackgroundCompactionIfNeeded()
-            execute(Active(binding.sessionId), null, recover = true)
-        } else {
+        if (pending != null) {
             val text = pending.string("text") ?: throw SubmissionConflict("Missing pending input")
             val id = pending.string("requestId") ?: throw SubmissionConflict("Missing pending request id")
-            submit(checkNotNull(durable), text, id)
+            val runtime = checkNotNull(durable)
+            if (pending.string("status") != "pending" || runtime.store.findSubmission(binding.sessionId, id) != pending) {
+                throw SubmissionConflict("Pending submission does not match the accepted request")
+            }
+            return submit(runtime, text, id)
         }
+        if (onlyIfNeeded && !selectedTailNeedsResume()) {
+            durable?.reconcileCompletedModels()
+            return null
+        }
+        awaitBackgroundCompactionIfNeeded()
+        return execute(Active(binding.sessionId), null, recover = true)
     }
 
     /** Wait for a deferred background compaction. Tests use this before closing the host. */
@@ -469,6 +455,12 @@ class ExecutionHost(
     // Intent arguments have already passed preparation, validation and host hooks.
     private suspend fun refuseUnknownOutcome(tool: String, args: JsonObject) {
         val runtime = durable ?: return
+        if (runtime.supervisedRequest != null) {
+            if (runtime.store.hasUnconfirmedReceipt(binding.sessionId)) {
+                throw ToolExecutionRefused("Reconcile the outstanding operation before writing again.")
+            }
+            return
+        }
         if (runtime.store.listReceipts(binding.sessionId).any {
                 it.result == null && it.intent.string("tool") == tool && it.intent["arguments"] == args
             }) {
@@ -492,20 +484,33 @@ class ExecutionHost(
         val receipts = runtime.store.listReceipts(binding.sessionId)
         for (call in assistant.calls) {
             if (call.id in answered) continue
-            val sameCall = receipts.filter { it.callId == call.id }
+            val sameCall = receipts.filter {
+                it.callId == call.id && (runtime.supervisedRequest == null || it.attemptId == STABLE_OPERATION_ATTEMPT)
+            }
             val registration = registrations.firstOrNull { it.tool.name == call.name }
             val prepared = registration?.tool?.prepareArguments?.invoke(call.arguments)
             val stored = sameCall.lastOrNull { receiptMatches(it, call, prepared) }
             val conflict = stored == null && sameCall.isNotEmpty()
             val bound = fixedTools.firstOrNull { it.name == call.name }
+            val completedRead = if (registration?.effect == Effect.READ && !conflict && stored == null) {
+                val task = runtime.store.lookupTask(binding.sessionId, call.id)
+                if (task?.kind == TaskKind.TOOL_CALL && task.replay == ReplayPolicy.SAFE &&
+                    task.ownerTaskId == observed.value?.id && task.status == TaskStatus.COMPLETED &&
+                    task.checkpoint == prepared) {
+                    runtime.store.readDocument(binding.sessionId, DocumentRef("tool-result", binding.sessionId, call.id))
+                } else null
+            } else null
             var replayFailed = false
             val result = when {
                 conflict -> ToolResult.text("Operation receipt does not match the recovered tool call.")
                 stored?.result != null -> ToolResult(stored.result!!)
                 stored != null -> ToolResult.text("Operation outcome unknown. The previous invocation was interrupted.")
+                completedRead != null -> ToolResult(completedRead)
                 registration?.effect == Effect.READ && bound != null -> try {
                     bound.execute(call.id, call.arguments, signal) { }
                 } catch (failure: Exception) {
+                    // Service shutdown during replay must not journal a synthetic tool error.
+                    currentCoroutineContext().ensureActive()
                     replayFailed = true
                     ToolResult.text(failure.message ?: "Read tool replay failed")
                 }
@@ -555,8 +560,15 @@ class ExecutionHost(
     suspend fun compact(instructions: String? = null): CompactionResult? =
         own(Active(binding.sessionId, acceptsMessages = false)) { session.compact(instructions, it.signal) }
 
+    private suspend fun requireLocalSession() {
+        if (durable?.store?.isManagedSession(binding.sessionId) == true) {
+            throw SubmissionConflict("Managed sessions require supervised delivery")
+        }
+    }
+
     /** Background compaction records a durable task that ordinary abort does not cancel. */
     suspend fun compactInBackground(instructions: String? = null): CompactionResult? {
+        requireLocalSession()
         recordBackgroundCompaction(TaskStatus.RUNNING)
         val busy = control.withLock { active != null }
         if (busy) {
@@ -570,7 +582,12 @@ class ExecutionHost(
 
     private fun persistTool(registration: Registration, tool: AgentTool): AgentTool {
         val runtime = durable ?: return tool
-        return AgentTool(tool.declaration, tool.executionMode, tool.prepareArguments) { id, args, signal, update ->
+        // In supervised batches an outstanding reservation blocks subsequent writes. Finish each
+        // effect before checking the next so a live sibling cannot be mistaken for a lost result.
+        val mode = if (runtime.supervisedRequest != null && registration.effect != Effect.READ) {
+            ExecutionMode.SEQUENTIAL
+        } else tool.executionMode
+        return AgentTool(tool.declaration, mode, tool.prepareArguments) { id, args, signal, update ->
             val owner = currentCoroutineContext()[DurableToolOwner]?.taskId ?: observed.value?.id
             // A write whose earlier invocation has an unknown outcome must not run again under a new id.
             if (registration.effect != Effect.READ) {
@@ -604,7 +621,11 @@ class ExecutionHost(
                     )
                 }
             } catch (failure: Throwable) {
-                runtime.runner.interrupt(runtime.lease, id, args)
+                // A stopped supervisor hands an unfinished read to the next lease. Interrupt is
+                // terminal and would make the original call id impossible to claim on redelivery.
+                val handoff = runtime.supervisedRequest != null && registration.effect == Effect.READ &&
+                    !currentCoroutineContext().isActive && !signal.aborted
+                if (!handoff) runtime.runner.interrupt(runtime.lease, id, args)
                 throw failure
             }
         }
@@ -751,7 +772,10 @@ class ExecutionHost(
         }
         var completion = TaskStatus.COMPLETED
         var started = false
+        var handedOff = false
         try {
+            // A managed turn must pass the supervisor's evidence check before recovery mutates any task.
+            if (run.submission == null || durable?.supervisedRequest != run.submission.id) requireLocalSession()
             if (recover) durable?.runner?.resumeUnfinished(durable.lease)
             durable?.store?.commit(durable.lease) {
                 val ref = activeSubmission(binding.sessionId)
@@ -773,7 +797,10 @@ class ExecutionHost(
                         sessionId = binding.sessionId,
                         kind = TaskKind.EXTENSION,
                         replay = ReplayPolicy.SAFE,
-                        checkpoint = buildJsonObject { put("attempt", run.attempt.id) },
+                        checkpoint = buildJsonObject {
+                            put("attempt", run.attempt.id)
+                            run.submission?.let { put("requestId", it.id) }
+                        },
                         status = TaskStatus.RUNNING,
                     )
                 )
@@ -781,6 +808,9 @@ class ExecutionHost(
             started = true
             return block(run)
         } catch (failure: Throwable) {
+            // Stopping the supervisor releases the writer for another process. Only an explicit
+            // attempt stop may cancel a managed submission and its children during shutdown.
+            handedOff = durable?.supervisedRequest != null && !currentCoroutineContext().isActive && !run.signal.aborted
             completion = TaskStatus.INTERRUPTED
             throw failure
         } finally {
@@ -796,7 +826,7 @@ class ExecutionHost(
                         active = null
                         observed.value = null
                         nested.clear()
-                        if (started) durable?.let { runtime ->
+                        if (started && !handedOff) durable?.let { runtime ->
                             if (run.signal.aborted) runtime.runner.cancelTree(runtime.lease, run.attempt.id)
                             val cancelled = runtime.store.commit(runtime.lease) {
                                 val current = checkNotNull(task(run.attempt.id))
@@ -815,8 +845,14 @@ class ExecutionHost(
                                         result != null -> "completed"
                                         else -> "interrupted"
                                     }
-                                    recordSubmission(it.id, it.record(run.attempt, status, result))
+                                    val archived = it.record(run.attempt, status, result)
+                                    // The inbox may be acknowledged by a different JVM. Identical text on
+                                    // a sibling branch is not proof that the same answer is selected.
+                                    recordSubmission(it.id, if (runtime.supervisedRequest != null && result != null) {
+                                        JsonObject(archived + ("resultLeafId" to JsonPrimitive(this@ExecutionHost.leafId)))
+                                    } else archived)
                                     putDocument(activeSubmission(binding.sessionId), null)
+                                    if (succeeded) retireSupersededModels(it.id, run.attempt.id)
                                 }
                                 cancelled
                             }
@@ -839,13 +875,13 @@ class ExecutionHost(
         if (signal.aborted) throw kotlinx.coroutines.CancellationException("Summarization aborted")
         val level = session.state.thinkingLevel
         val summary = if (virtualKey == null) {
-            modelSummarizer(selected, routedStream, level, binding.sessionId, options)
+            modelSummarizer(selected, trackedStream(innerStream, "summary"), level, binding.sessionId, options)
         } else {
             val route = run.approvedRoute ?: resolveVirtual(level, session.state.messages, signal)
                 ?: return@Summarizer virtualStop(selected, aborted = signal.aborted)
             run.approvedRoute = route
             val (target, thinking) = route
-            modelSummarizer(target.model, target.stream, thinking, binding.sessionId, target.options)
+            modelSummarizer(target.model, trackedStream(target.stream, "summary"), thinking, binding.sessionId, target.options)
         }
         summary.summarize(prompt, signal)
     }

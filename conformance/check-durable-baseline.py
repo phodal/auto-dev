@@ -6,10 +6,20 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-LIVE = "livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured"
+LIVE = {
+    "livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured",
+    "livePostgresOrdersConcurrentAdmissionWithoutStealingTheLease",
+    "livePostgresRedeliversAfterModelAndHostCommitCrashes",
+}
 # Keep this small. Each method is a sentinel for a distinct, documented guarantee.
 CONTRACTS = {
     "durable": {
+        "durable.workflow.DurableWorkflowTest": [
+            "invalidPersistedPrefixCannotSkipAnApprovalOrRestartAnUncertainStep",
+            "approvalDeadlineIsFixedAcrossRestartAndWinsTheExactTie",
+            "unknownUnsafeEffectCanOnlyBeVerifiedEvenAfterAnotherCrash",
+            "receiptAndCompletionCommitOrRollBackTogether",
+        ],
         "durable.StoreTaskRunnerTest": [
             "onlyOneConcurrentClaimReservesThePhase",
             "aLateCheckpointOrResultCannotResurrectACancelledTask",
@@ -29,14 +39,34 @@ CONTRACTS = {
             "submissionInsideCommitSeesOwnWritesAndRollsBackOnFailure",
         ],
     },
-    "storage-sqlite": {"storage.sqlite.SqliteDurableStoreTest": [
-        "receiptUnknownAndConflictSurviveRestart", "expiredLeaseAllowsHandoff",
-        "readOnlyViewReadsActiveWalAndNeverWrites",
-    ]},
+    "storage-sqlite": {
+        "storage.sqlite.SqliteDurableStoreTest": [
+            "receiptUnknownAndConflictSurviveRestart", "expiredLeaseAllowsHandoff",
+            "readOnlyViewReadsActiveWalAndNeverWrites",
+        ],
+        "storage.sqlite.WorkflowSqliteTest": [
+            "approvalAndItsAbsoluteDeadlineSurviveDiskReopen",
+            "rejectedReceiptCannotAdvanceTheWorkflowAndConfirmedResultIsReusable",
+        ],
+    },
     "storage-postgres": {"storage.postgres.PostgresContractTest": [
-        "schemaDeclaresLeaseJournalReceiptMemoAndTaskTables", LIVE,
+        "schemaDeclaresLeaseJournalReceiptMemoAndTaskTables", "livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured",
     ]},
     "host": {
+        "host.DurableModelRequestsTest": [
+            "interruptedDispatchKeepsItsIdButLaterTurnsAndBranchesGetNewTasks",
+            "cleanupRequiresMatchingArchivedOwnerAndSubmission",
+        ],
+        "host.jvm.SessionSupervisorTest": [
+            "serviceShutdownReleasesTheLeaseAndRetainsTheOriginalSubmission",
+            "sqliteShutdownDuringReadAndItsReplayKeepsTheChildClaimable",
+            "fullSchedulerKeepsItsPositionWhenTheOldestSessionCannotBeOpened",
+            "newArrivalsCannotStarveAnOlderSessionWhoseHeadJustAdvanced",
+            "supervisedEffectsInOneBatchWaitForThePreviousReceipt",
+            "redeliveryCannotAcknowledgeAnAnswerFromADifferentBranch",
+            "unknownWriteBlocksSubsequentCommandsAndLegacyResume",
+            "onlyMatchingConfirmedEffectsMayAdvanceAnInterruptedTurn",
+        ],
         "host.jvm.CheckExecutionTest": [
             "successRecordsEvidenceAndOrdinalAndSurvivesReopen",
             "failingRunnerLeavesUnknownReceiptAndRecoveryRefusesRetry",
@@ -73,10 +103,31 @@ CONTRACTS = {
             "lostResponseReplaysCommittedSubmissionAcrossProcesses",
         ],
     },
-    "gateway": {"gateway.GatewayTest": [
-        "submitIsIdempotentForTheSameRequestId", "lateJoinWatchSendsSnapshotThenDeltaAndReconnectsFromAfterSeq",
-        "reconnectRepairsSelectionEvenWithoutANewJournalEntry", "lastEventIdRepairsSelectionAndReplaysOnlyUnseenEntries",
-    ]},
+    "gateway": {
+        "gateway.GatewayTest": [
+            "submitIsIdempotentForTheSameRequestId", "lateJoinWatchSendsSnapshotThenDeltaAndReconnectsFromAfterSeq",
+            "reconnectRepairsSelectionEvenWithoutANewJournalEntry", "lastEventIdRepairsSelectionAndReplaysOnlyUnseenEntries",
+        ],
+        "gateway.GatewayBoundaryTest": [
+            "completedTurnWithAnOrphanDoesNotResumeOrTouchOtherTasks",
+            "pendingWithoutAnyTaskIsDeliveredEvenWithACompletedPreviousTurn",
+        ],
+        "gateway.CloudGatewayTest": [
+            "enqueueIsIndependentOfHostAndRunningDuplicatesKeepTheirHandle",
+            "accessIsCheckedBeforeEveryReadWriteAndWatchAndTargetsCannotBeOverridden",
+            "localRoutesDoNotReadOrReconcileSupervisedSessions",
+            "approvalReleasesLeaseAndDuplicatesAreReadOnly",
+        ],
+        "gateway.InboxContractTest": [
+            "memoryInboxUsesTheSameLeaseAndOrderingContract",
+            "twoSqliteConnectionsObserveTheSameHeadAndFencing",
+            "livePostgresOrdersConcurrentAdmissionWithoutStealingTheLease",
+        ],
+        "gateway.SupervisorCrashTest": [
+            "sqliteRedeliversAfterModelAndHostCommitCrashes",
+            "livePostgresRedeliversAfterModelAndHostCommitCrashes",
+        ],
+    },
     "worker": {"worker.WorkerProcessTest": [
         "duplicateLiveInvocationIsRejectedAndCannotHideTheFirstCancellationTarget",
     ]},
@@ -106,7 +157,7 @@ def verify(root, require_postgres):
                 if case.find("failure") is not None or case.find("error") is not None:
                     errors.append(f"{identity}: failed in {path}")
                 elif case.find("skipped") is not None:
-                    if method == LIVE and not require_postgres:
+                    if method in LIVE and not require_postgres:
                         print(f"SKIPPED {identity} (live PostgreSQL unverified)")
                     else:
                         errors.append(f"{identity}: skipped in {path}")

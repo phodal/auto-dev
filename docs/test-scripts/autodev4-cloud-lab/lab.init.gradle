@@ -1,0 +1,21 @@
+// Compile the fixture only on explicit invocation. No new runtime dependencies.
+def lab = initscript.sourceFile.parentFile
+gradle.beforeProject { p ->
+    if (p.path == ':gateway') {
+        p.afterEvaluate {
+            p.kotlin.sourceSets.test.kotlin.srcDir(new File(lab, 'src'))
+            p.dependencies.add('testImplementation', p.project(':worker'))
+            p.tasks.register('cloudLabClasspath') {
+                dependsOn p.tasks.named('testClasses')
+                def cp = p.sourceSets.test.runtimeClasspath
+                inputs.files(cp)
+                def dest = p.rootProject.file('build/cloud-lab.classpath')
+                outputs.file(dest)
+                doLast {
+                    dest.parentFile.mkdirs()
+                    dest.text = cp.asPath
+                }
+            }
+        }
+    }
+}

@@ -38,7 +38,7 @@ flowchart TD
 | `agent` | 无状态循环、工具批次、有状态 Agent | JS 适配 Promise、异步迭代器和默认可选流函数 | 原生宿主必须显式注入 `ModelStream` |
 | `coding-agent` | 会话树、压缩、工具端口、系统提示 | JS 提供 Node 文件与进程、会话文件宿主和 Pi 风格扩展 | Wasm / Android / iOS 没有本机工作区实现 |
 | `codemode` | 代码执行端口与工具桥接 | JVM 注入 QuickJS WASM sidecar | 其他平台显式报告当前引擎不可用 |
-| `durable` | 日志、租约、回执与恢复契约 | JDBC 后端独立置于 JVM 模块 | 原生和浏览器持久化后端需由宿主实现 |
+| `durable` | 日志、租约、回执、工作流与收件箱契约 | JDBC 后端独立置于 JVM 模块 | 原生和浏览器持久化后端需由宿主实现 |
 | `host` | 绑定、授权、回执、插件图 | JVM 提供磁盘工作区、会话锁和 JAR，JS 提供 ESM 装载 | Android / iOS / Wasm 只能装内置插件，也没有本地 CLI |
 | `cli` | 无 | JVM 终端与 ACP stdio | 协议类型留在这一层 |
 
@@ -184,7 +184,9 @@ Node 调用方也可以注入内存锁。内存锁仍按 Pi 的 10 次尝试处�
 
 ## Durable 演进
 
-Phase 1 抽出 `DurableStore` / `SessionLease`，SQLite 把日志、分支选择和回执放进同一事务。Phase 2 增加稳定操作键、模型请求意图、`requestId` 幂等、Hook memo、文档和崩溃后续跑：历史尾部是带未完成工具调用的 assistant 时，恢复流程补上已存回执或中断结果，而不是停在 `Cannot continue from message role: assistant`。审批 hook 与边界 hook 的第一次决定写入 memo，恢复后复用。Phase 3 增加 Postgres 后端和 Ktor gateway：迟到客户端先拿 snapshot，再按 `afterSeq` 收 delta，submit / steer / followUp 复用 `requestId` 与 `Attempt`。ACP 仍走现有单连接 stdio；多端迟到加入和 steer 使用 gateway 的 SSE snapshot/delta，而不是把 ACP 会话状态搬到 WebSocket。ACP over WebSocket 只作为后续适配层评估，不改变 Durable 控制面。会话恢复只把当前分支工作集载入内存，完整日志留在 store。节点接管会重新获取租约并恢复未完成任务；若新节点已经注册 host，takeover 直接对该 host 调用 `resume()`，并返回这次恢复的 attempt。空闲 watch 只读取会话 revision，不反复加载完整 journal。`requestId` 在提交尚未写入 journal 时重试会重新提交原文，不会把未开始的请求标成完成。Phase 4 用 `ExecutionEnvFactory` 按 `ExecutionBinding.target` 选择本地 JVM 或 `:worker` 远端执行面；离线目标显式失败。后台压缩记为 background task，不阻塞当前 turn；下一次请求只有在上下文放不下时才等待摘要。父任务取消会向下传递且默认不影响 background task。截断的模型请求在恢复后续发，部分回答留在 transcript 中。
+Phase 1 抽出 `DurableStore` / `SessionLease`，SQLite 把日志、分支选择和回执放进同一事务。Phase 2 增加稳定操作键、模型请求意图、`requestId` 幂等、Hook memo、文档和崩溃后续跑：历史尾部是带未完成工具调用的 assistant 时，恢复流程补上已存回执或中断结果，而不是停在 `Cannot continue from message role: assistant`。审批 hook 与边界 hook 的第一次决定写入 memo，恢复后复用。Phase 3 增加 Postgres 后端和 Ktor gateway：迟到客户端先拿 snapshot，再按 `afterSeq` 收 delta，submit / steer / followUp 复用 `requestId` 与 `Attempt`。ACP 仍走现有单连接 stdio；多端迟到加入和 steer 使用 gateway 的 SSE snapshot/delta，而不是把 ACP 会话状态搬到 WebSocket。ACP over WebSocket 只作为后续适配层评估，不改变 Durable 控制面。会话恢复只把当前分支工作集载入内存，完整日志留在 store。节点接管会重新获取租约并恢复未完成任务；已注册 Host 的同步 Gateway 用 `resumeIfNeeded()` 核对活动提交和选中分支。已答复的会话可以重复接管，不会仅因孤立模型任务再调用模型。空闲 watch 只读取会话 revision，不反复加载完整 journal。`requestId` 在提交尚未写入 journal 时重试会重新提交原文，不会把未开始的请求标成完成。Phase 4 用 `ExecutionEnvFactory` 按 `ExecutionBinding.target` 选择本地 JVM 或 `:worker` 远端执行面；离线目标显式失败。后台压缩记为 background task，不阻塞当前 turn；下一次请求只有在上下文放不下时才等待摘要。父任务取消会向下传递且默认不影响 background task。截断的模型请求在恢复后续发，部分回答留在 transcript 中。
+
+[云端会话](CLOUD-RUNTIME.md)由独立的 `cloudGateway` 受理。JVM `SessionSupervisor` 根据持久化的 `SessionSpec` 和服务端 `HostFactory` 重建 Host。`durable.workflow` 在共享层实现有版本的顺序步骤、审批及核对。队首唤醒和工作流转移共用事务。受管会话通过该入口执行，含写入和进程操作的工具批次串行处理。纯读取批次和本地宿主保留原执行模式。Gateway 的 PostgreSQL 依赖只用于测试。
 
 ## 与 Pi 的差距
 

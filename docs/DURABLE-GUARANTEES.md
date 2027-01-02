@@ -1,6 +1,6 @@
 # Durable 保证与验收基线
 
-基于 `autodev4` 合并提交 `5d8cefd38`。这里记录 AutoDev 的本地测试。Pi 上游对照覆盖另见[兼容性记录](CONFORMANCE.md)。
+A 阶段历史基线来自 `autodev4` 的 `5d8cefd38`。当前受管会话见[云端运行时](CLOUD-RUNTIME.md)，下文按阶段保留验证记录。Pi 上游对照覆盖另见[兼容性记录](CONFORMANCE.md)。
 
 ## 如何判断一次运行
 
@@ -16,10 +16,10 @@
 |---|---|---|---|
 | Memory | 租约过期、旧写者拒绝、事务回滚、任务协调和文档 | 同一进程内复用存储对象，进程退出即丢失 | 无跨进程存储保证 |
 | SQLite | WAL 重开、事务回滚、回执冲突与 Unknown、租约交接、等待状态 | 子 JVM 在持有租约时硬退出，父 JVM 重新打开同一文件并显式调用 `resume()`。另有同机 Host 正常关闭和重开测试 | 没有证明跨机器访问 SQLite、冷节点自动创建 Host 或外部进程去重 |
-| PostgreSQL | 真实实例验证事务内日志、回执、任务、memo、提交记录和交接后拒绝旧写者。无连接配置时仅验证 DDL，实例用例显式跳过 | 现有实例测试在同一进程内读回。未验证 Host 跨进程重建 | 未验证冷节点自动续跑和远端 Worker 状态恢复 |
+| PostgreSQL | 真实实例验证事务内日志、回执、任务、memo、提交记录和交接后拒绝旧写者。无连接配置时仅验证 DDL，实例用例显式跳过 | `SupervisorCrashTest` 使用真实数据库与子 JVM 硬退出，另一 JVM 根据持久化配置和注入的工厂重建 Host | 未验证跨机器接管和远端 Worker 状态恢复 |
 | 文件目录 | `SessionDirectory` 文件锁、分支日志、intent/result 回执和重开 | 真实 CLI 子进程和 Shell。外部效果后强杀，重开后仍保留未决 intent，计数文件只追加一次 | 没有 `DurableStore` 的任务协调、租约和事务文档保证 |
 
-Gateway 只在已注册 Host 的情况下调用该 Host 的 `resume()`。无 Host 时接管路径获取租约、调用 `resumeUnfinished()` 后释放租约。后者可以修正任务状态，无法凭空恢复模型、授权器、工作区和进程。
+本地 Gateway 对已注册 Host 调用 `resumeIfNeeded()`。受管会话使用单独的鉴权入口，Supervisor 可在没有预注册 Host 时受理和恢复。无 Host 时接管路径获取租约、调用 `resumeUnfinished()` 后释放租约。后者可以修正任务状态，无法凭空恢复模型、授权器、工作区和进程。
 
 Worker 在进程内按 invocation ID 记录运行中的任务，结束时删除。取消接口返回代表收到取消请求。实际进程是否退出需另行观察。现有同机独立 Worker 进程测试覆盖并发拒重、取消后的延迟效果和断开连接，无跨重启的外部结果查询保证。
 
@@ -39,9 +39,9 @@ Worker 在进程内按 invocation ID 记录运行中的任务，结束时删除�
 | 真实 Worker | `WorkerProcessTest.duplicateLiveInvocationIsRejectedAndCannotHideTheFirstCancellationTarget` 检查正在执行的重复 ID，`disconnectedWorkerDoesNotFallBackToTheLocalWorkspace` 检查断连。没有证明进程重启后仍能去重 |
 | PostgreSQL | `PostgresContractTest.schemaDeclaresLeaseJournalReceiptMemoAndTaskTables` 检查 DDL。`livePostgresHonorsFencingAndIdempotentSubmissionWhenConfigured` 需真实连接。它写入并读回一次提交，未对重试进行第二次写入 |
 
-## 已复现的响应重放缺陷
+## A 阶段复现的响应重放缺陷（已在 B 阶段修复）
 
-在隔离快照的 `DurableRecoveryTest` 中，受控模型依次返回 `answer-1`、`answer-2`。先执行 `prompt("first", "req-1")`，再执行 `prompt("second", "req-2")`，最后重试第一条。模型只执行两次，但重试返回的 attempt ID 变成 `req-1`，最后一条消息变成 `answer-2`。预期为第一次调用的 attempt ID 和 `answer-1`。专项复现退出码为 1，发现 1、执行 1、失败 1，未计入下方原有套件。该缺陷影响响应核对，需在故障恢复阶段修复。
+在隔离快照的 `DurableRecoveryTest` 中，受控模型依次返回 `answer-1`、`answer-2`。先执行 `prompt("first", "req-1")`，再执行 `prompt("second", "req-2")`，最后重试第一条。模型只执行两次，但重试返回的 attempt ID 变成 `req-1`，最后一条消息变成 `answer-2`。预期为第一次调用的 attempt ID 和 `answer-1`。专项复现退出码为 1，发现 1、执行 1、失败 1，未计入下方原有套件。原始结果重放的回归见下文 B 阶段。
 
 ## 复现与报告
 
@@ -59,7 +59,7 @@ env -u AUTODEV_POSTGRES_URL ./gradlew --configuration-cache --max-workers=4 \
 python3 conformance/check-durable-baseline.py
 
 # With AUTODEV_POSTGRES_URL set to a disposable database in the environment.
-./gradlew --configuration-cache :storage-postgres:test
+./gradlew --configuration-cache :storage-postgres:test :gateway:test
 python3 conformance/check-durable-baseline.py --require-postgres
 
 npm ci --prefix conformance --ignore-scripts --no-audit --no-fund
@@ -131,3 +131,11 @@ PostgreSQL 在这里验证的是存储事务。CLI 检查只支持 SQLite。文�
 | 真实模型 | 独立的 `flash.mjs` 仅使用 DeepSeek Flash。实现与审查使用不同会话、进程和状态目录。真实模型不参与默认故障测试 |
 
 该示例不启动 PostgreSQL 或远端 Worker。PostgreSQL 存储实测、同机重启、跨机器恢复和移动真机须分开报告。
+
+## 受管会话与工作流
+
+- `DurableWorkflowTest` 和 `WorkflowSqliteTest` 覆盖版本与审批前缀、固定截止时间、租约接管、证据回滚和未知写入。
+- `DurableModelRequestsTest` 和 `GatewayBoundaryTest` 验证恢复时复用模型任务，已完成提交重复接管不增加模型调用与对话记录。
+- `InboxContractTest` 在内存、双连接 SQLite 与 PostgreSQL 核对并发受理、队首顺序、旧写者拒绝与事务回滚。`SupervisorCrashTest` 在 SQLite 和真实 PostgreSQL 上分别覆盖模型执行中、Host 提交后两个硬退出位置。
+- `SessionSupervisorTest` 和 `CloudGatewayTest` 覆盖停服交接、同批写入、分支变化、请求级审批、身份检查及未知回执阻塞。后续命令不能越过暂停的队首。
+- `bash docs/test-scripts/autodev4-postgres-check.sh` 后运行 `python3 conformance/check-durable-baseline.py --require-postgres`。缺少数据库配置时，三个真实 PostgreSQL 用例会被标记跳过。真实模型、独立 Worker 重启与回环 HTTP 验证见[oMLX 实验](test-scripts/autodev4-cloud-lab/README.md)。
