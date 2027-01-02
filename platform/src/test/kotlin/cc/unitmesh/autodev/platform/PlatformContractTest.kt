@@ -92,6 +92,7 @@ class PlatformContractTest {
             authed("/api/v1/orgs/$org/projects/$project/agents", """{"profile":"${profile.str("id")}","message":"hello"}""").bodyAsText()
         ).jsonObject
         val agentId = agent.str("id")!!
+        runtime.drainOnce()
         authed("/api/v1/orgs/$org/projects/$project/agents/$agentId/config", """{"config_id":"${config1.str("id")}"}""")
         assertEquals(config1.str("id"), store.get("agent", agentId)!!.data.str("config_id"))
 

@@ -341,7 +341,7 @@ class PlatformService(
 
     fun createSkill(principal: Principal, name: String, description: String, body: String, projectId: String?): JsonObject {
         requireOperate(principal)
-        if (projectId != null) project(principal, projectId)
+        if (projectId != null) project(principal, projectId) else requireOrgScope(principal)
         val id = newId("skl")
         val revision = newId("skr")
         val data = jsonOf("id" to id, "name" to name, "description" to description, "revision" to revision, "body" to body)
@@ -462,6 +462,7 @@ class PlatformService(
     fun updateSkill(principal: Principal, skillId: String, description: String?, body: String?): JsonObject {
         requireOperate(principal)
         val skill = owned(principal, "skill", skillId)
+        if (skill.projectId == null) requireOrgScope(principal)
         val revision = newId("skr")
         val data = JsonObject(skill.data + mapOf(
             "description" to JsonPrimitive(description ?: skill.data.str("description").orEmpty()),

@@ -485,6 +485,7 @@ class PlatformRuntime(
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
         enforceGrants(principal, projectId, compiled)
         val snapshot = snapshotOf(configId, compiled, runtimeSchemaVersion)
+        rejectIncompatibleConfigChange(agent, snapshot)
         val data = JsonObject(agent.data + mapOf(
             "config_id" to JsonPrimitive(configId),
             "instruction" to JsonPrimitive(compiled.instruction),
@@ -952,6 +953,32 @@ class PlatformRuntime(
         return manager.create(agent.id).path
     }
 
+    /** Return an existing session worktree path without recreating a destroyed checkout. */
+    private fun existingSessionWorktree(agent: Record): Path? {
+        val projectId = agent.projectId ?: return null
+        if (worktreeManager(projectId) == null) return null
+        val path = service.dataDir.resolve("worktrees").resolve(projectId).resolve(agent.id)
+        return path.takeIf { Files.isDirectory(it) }
+    }
+
+    private fun reclaimWorkspaceContainers(agent: Record) {
+        val paths = linkedSetOf<Path>()
+        agent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { paths.add(Path.of(it)) }
+        existingSessionWorktree(agent)?.let { paths.add(it) }
+        if (paths.isEmpty()) return
+        listMachines(agent).forEach { binding ->
+            val machineId = binding.str("machine_id") ?: return@forEach
+            val machine = service.store.get("machine", machineId) ?: return@forEach
+            paths.forEach { workspace ->
+                if (machine.data.str("source_kind") == "container") {
+                    containers.reclaimWorkspace(machine, workspace)
+                } else {
+                    containers.closeWorkspace(machineId, workspace)
+                }
+            }
+        }
+    }
+
     private fun boundWorkspaces(machineId: String, agent: Record): List<Path> {
         val collected = ArrayList<Path>()
         agent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { collected.add(Path.of(it)) }
@@ -961,9 +988,7 @@ class PlatformRuntime(
                 val agentId = binding.data.str("agent_id") ?: return@forEach
                 val boundAgent = service.store.get("agent", agentId) ?: return@forEach
                 boundAgent.data.str("workspace")?.takeIf { it.isNotBlank() }?.let { collected.add(Path.of(it)) }
-                if (usesSessionWorktree(boundAgent)) {
-                    runCatching { collected.add(sessionWorktree(boundAgent)) }
-                }
+                existingSessionWorktree(boundAgent)?.let { collected.add(it) }
             }
         return collected.distinct()
     }
@@ -1276,6 +1301,7 @@ class PlatformRuntime(
             throw PlatformException(409, "Agent is still running; refuse to destroy the workspace")
         }
         val manager = worktreeManager(projectId) ?: throw PlatformException(409, "项目未配置 source_repo")
+        reclaimWorkspaceContainers(agent)
         return try {
             manager.destroy(agentId, force)
             jsonOf("destroyed" to true, "agent_id" to agentId)
@@ -1937,6 +1963,40 @@ class PlatformRuntime(
             source = JsonObject(emptyMap()),
         ), runtimeSchemaVersion)
         return snapshotOf(agent.data.str("config_id").orEmpty(), compiled, runtimeSchemaVersion)
+    }
+
+    private suspend fun rejectIncompatibleConfigChange(agent: Record, next: RunSnapshot) {
+        val pending = pendingRunSnapshots(agent)
+        if (pending.isEmpty()) return
+        pending.forEach { expected ->
+            try {
+                requireCompatible(expected, next)
+            } catch (failure: PlatformException) {
+                throw PlatformException(
+                    409,
+                    "Cannot change to an incompatible config while a run is in flight or inputs are queued",
+                    failure.details,
+                )
+            }
+        }
+    }
+
+    private suspend fun pendingRunSnapshots(agent: Record): List<RunSnapshot> {
+        val snapshots = ArrayList<RunSnapshot>()
+        val inputs = service.store.listWhere(
+            "input", projectId = agent.projectId, equals = mapOf("agent_id" to agent.id),
+        )
+        var pending = busy(agent)
+        inputs.forEach { input ->
+            val state = input.data.str("state")
+            val queued = state == "queued"
+            val delivered = state == "delivered" && input.data.str("run_status") !in terminalRunStatuses
+            if (!queued && !delivered) return@forEach
+            pending = true
+            RunSnapshot.from(input.data)?.let { snapshots += it }
+        }
+        if (pending) RunSnapshot.from(agent.data)?.let { snapshots += it }
+        return snapshots.distinct()
     }
 
     internal fun requireRunCompatible(agent: Record, input: Record? = null) {

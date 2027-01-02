@@ -139,15 +139,15 @@ Worker 与本地机器把每次调用写入 SQLite 调用日志，记录状态�
 
 ### 容器沙箱
 
-机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。项目配置了 `source_repo` 时，即使首台绑定机器是 BYO，也会创建会话 worktree；容器挂载该 worktree，而不是机器池目录或未建成 worktree 的原始路径。linked worktree 的 `.git` 文件指向宿主 gitdir，容器会按原路径额外挂载该 worktree 的 git 元数据和 common dir，不挂载主仓库工作区。同一机器上的不同工作区使用独立容器。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器 CLI 分别读取 stdout 和 stderr，并按到达顺序合并为命令输出；容器 ID 只取 stdout 的最后一行非空输出。stderr 不会把原始命令输出写入平台日志。容器命令超时会终止对应 CLI 进程。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。删除容器机器池实例时，即使进程刚重启、内存缓存为空，也会按该机器在组织内全部绑定项目的工作区收回遗留容器。容器不存在视为成功；其他删除失败会保留机器记录以便重试。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
+机器池 `provider` 为 `docker`、`podman` 或 `container` 时，平台为会话创建 `ContainerExecutionEnv`。文件和搜索走绑定挂载的工作目录，进程和 `run_command` 都在容器内执行。项目配置了 `source_repo` 时，即使首台绑定机器是 BYO，也会创建会话 worktree；容器只挂载该会话 worktree，而不是机器池目录或未建成 worktree 的原始路径。容器不会解析工作区里的 `.git` 文件，也不会额外挂载宿主 git 元数据或共享 `.git`。同一机器上的不同工作区使用独立容器。默认隔离基线是：CPU `1.0`、内存 `512m`、PID `256`、只读 rootfs、工作目录挂载到 `/workspace`、`--network none`。只有显式把网络设为 `egress` 时，才改走出口代理网络。传入容器的环境变量只保留 `PATH`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TZ`、`HOME`，不会把宿主密钥带进去。容器 CLI 分别读取 stdout 和 stderr，并按到达顺序合并为命令输出；容器 ID 只取 stdout 的最后一行非空输出。stderr 不会把原始命令输出写入平台日志。容器命令在独立会话中执行；超时会终止容器内对应进程，而不只结束宿主机上的 CLI 客户端。销毁会话工作区时会先收回绑定到该工作区的容器。平台重启后会按机器名找回遗留容器：属于该机器且仍在运行则复用，已停止则先删除再创建；不属于该机器的同名容器不会被删除。删除容器机器池实例时，即使进程刚重启、内存缓存为空，也会按该机器在组织内全部绑定项目的已记录工作区收回遗留容器，不会为已销毁的 worktree 重新创建目录。容器不存在视为成功；其他删除失败会保留机器记录以便重试。`stop()` / `close()` 只停止并删除该容器，并只清理该容器的 CLI 子进程。机器列表把容器机器视为可在线。默认测试用假的 `ContainerRunner`，不依赖 Docker daemon。真实容器验收需要设置 `AUTODEV4_CONTAINER_TESTS=1`。
 
 ### 版本化 Run
 
-启动 Agent 或提交输入时，平台写入 `agent_version`、`runtime_schema_version` 和 `tool_manifest_hash`。`tool_manifest_hash` 是当前已注册工具清单的稳定摘要。恢复或重放时，如果运行时 schema 或工具清单与快照不一致，返回 `409 Conflict`，响应里带当前值和期望值。排队投递遇到不兼容输入时，会把该输入标为失败并写明原因，避免堵住后续队列。平台不会在运行时不匹配时静默继续。升级前没有快照的旧会话会先补写当前快照，再按同一规则检查。
+启动 Agent 或提交输入时，平台写入 `agent_version`、`runtime_schema_version` 和 `tool_manifest_hash`。`tool_manifest_hash` 是当前已注册工具清单的稳定摘要。恢复或重放时，如果运行时 schema 或工具清单与快照不一致，返回 `409 Conflict`，响应里带当前值和期望值。若仍有排队输入或进行中的运行，不兼容的配置变更会直接返回 `409 Conflict`，不会先接受变更再让这些输入失败。排队投递遇到不兼容输入时，会把该输入标为失败并写明原因，避免堵住后续队列。平台不会在运行时不匹配时静默继续。升级前没有快照的旧会话会先补写当前快照，再按同一规则检查。
 
 ### MachineHub 租约
 
-机器注册、心跳和租约写入 `PlatformStore`。每条租约包含 `owner_replica_id`、`lease_expires_at` 和 `lease_generation`。持有者通过心跳续租；租约过期后其他副本可以接管并递增 generation。被接管的旧副本不能覆盖新租约。启用持久化后，poll 只领取存储中的作业，不会回放到本地队列。`markOffline` 之后机器视为离线。进程重启后从存储恢复在线状态，不会只靠内存 Map。机器离线时仍然显式失败，不会改到另一台机器。
+机器注册、心跳和租约写入 `PlatformStore`。每条租约包含 `owner_replica_id`、`lease_expires_at` 和 `lease_generation`。持有者通过心跳续租；租约过期后其他副本可以接管并递增 generation。被接管的旧副本不能覆盖新租约。启用持久化后，poll 只领取存储中的作业，不会回放到本地队列。排队作业会写入 `expires_at`；领取时跳过并标记已过期作业，避免调用方崩溃或超时后作业在很久以后才被执行。`markOffline` 之后机器视为离线。进程重启后从存储恢复在线状态，不会只靠内存 Map。机器离线时仍然显式失败，不会改到另一台机器。
 
 ### 项目级 RBAC
 
@@ -159,7 +159,7 @@ API Key 支持 `org_id`、可选 `project_ids` 允许名单，以及角色 `admi
 
 未配置角色或项目名单的旧密钥保持兼容：组织密钥默认 `admin` 且可访问全部项目；用户密钥沿用成员角色，其中 `owner` / `admin` 视为管理员，`member` 视为 `operator`。未写 `project_ids` 表示组织内全部项目。
 
-签发新密钥时，角色不能高于调用方，项目名单必须是调用方范围的子集。项目范围密钥不能签发无项目名单的密钥。用户密钥认证时取已存角色与当前成员角色中较低的一方，成员被降为 `viewer` 后旧密钥不能继续按管理员使用。组织级管理接口（密钥、secret、供应商、机器、机器池、邀请、预算等）要求调用方密钥没有 `project_ids` 限制。`viewer` 不能上传附件。跨项目的 profile、skill 读写按 `project_ids` 拒绝。`GET /api/v1/orgs/{org}/usage` 只返回调用方可访问项目的用量。
+签发新密钥时，角色不能高于调用方，项目名单必须是调用方范围的子集。项目范围密钥不能签发无项目名单的密钥。用户密钥认证时取已存角色与当前成员角色中较低的一方，成员被降为 `viewer` 后旧密钥不能继续按管理员使用。组织级管理接口（密钥、secret、供应商、机器、机器池、邀请、预算等）要求调用方密钥没有 `project_ids` 限制。`viewer` 不能上传附件。跨项目的 profile、skill 读写按 `project_ids` 拒绝。写入组织级 skill（未指定项目）要求调用方密钥没有 `project_ids` 限制；项目范围的 operator 不能创建或修改组织级 skill。`GET /api/v1/orgs/{org}/usage` 只返回调用方可访问项目的用量。
 
 ### 数据保留
 

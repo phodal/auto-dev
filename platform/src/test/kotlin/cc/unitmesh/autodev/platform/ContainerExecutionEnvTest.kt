@@ -53,7 +53,7 @@ class FakeContainerRunner : ContainerRunner {
         environment: Map<String, String>,
         workdir: String,
     ): ContainerExecResult {
-        execs += CliContainerRunner.execArgs("docker", containerId, command, environment, workdir)
+        execs += CliContainerRunner.execArgs("docker", containerId, command, environment, workdir, timeoutMillis)
         if (timeoutMillis != null && timeoutMillis < 10) {
             return ContainerExecResult(-1, "timeout", timedOut = true)
         }
@@ -109,7 +109,9 @@ class ContainerExecutionEnvTest {
         assertTrue("--cpus" in args && args[args.indexOf("--cpus") + 1] == "1.0")
         assertTrue("--memory" in args && args[args.indexOf("--memory") + 1] == "512m")
         assertTrue("--pids-limit" in args && args[args.indexOf("--pids-limit") + 1] == "256")
+        assertEquals(1, args.count { it.startsWith("type=bind,src=") })
         assertTrue(args.any { it.startsWith("type=bind,src=") && it.endsWith("dst=/workspace") })
+        assertFalse(args.any { it.contains(".git") && it.startsWith("type=bind") })
         assertTrue(args.contains("PATH=/usr/bin"))
         assertTrue(args.contains("HOME=/workspace"))
         assertFalse(args.any { it.contains("AWS_SECRET_ACCESS_KEY") || it.contains("AUTODEV_TOKEN") || it.contains("should-not-pass") })
@@ -133,7 +135,7 @@ class ContainerExecutionEnvTest {
         assertEquals(0, code)
         assertEquals("ok", output.toString())
         assertEquals(1, runner.created.size)
-        assertTrue(runner.execs.single().contains("echo hi"))
+        assertTrue(runner.execs.single().last().contains("echo hi"))
         assertFailsWith<IllegalStateException> {
             env.process!!.run("sleep 10", 0.001, OperationContext("c4", AbortSignal())) { }
         }
@@ -336,7 +338,7 @@ class ContainerExecutionEnvTest {
         brokenDir.toFile().deleteRecursively()
     }
 
-    @Test fun linkedWorktreeMountsUsableGitMetadataWithoutMainCheckout() {
+    @Test fun linkedWorktreeMountsOnlyTheSessionWorkspace() {
         val repo = Files.createTempDirectory("ctr-git-repo")
         git(repo, "init", "-q")
         git(repo, "config", "user.email", "dev@example.com")
@@ -358,12 +360,98 @@ class ContainerExecutionEnvTest {
         )
         val spec = ContainerEnvRegistry.specOf(machine, worktree)
         val args = CliContainerRunner.createArgs(spec)
-        assertTrue(spec.extraMounts.any { it.source.toAbsolutePath().normalize() == gitDir })
-        assertTrue(args.any { it.contains("src=$gitDir") && it.contains("dst=$gitDir") })
-        assertFalse(spec.extraMounts.any { it.source.toAbsolutePath().normalize() == repo.toAbsolutePath().normalize() })
-        assertFalse(args.any { it.contains("src=${repo.toAbsolutePath()}") && !it.contains(".git") })
+        assertEquals(1, args.count { it.startsWith("type=bind,src=") })
+        assertTrue(args.any { it == "type=bind,src=${worktree.toAbsolutePath()},dst=/workspace" })
+        assertFalse(args.any { it.contains("src=$gitDir") })
+        assertFalse(args.any { it.contains("src=${repo.toAbsolutePath()}") })
+        assertFalse(args.any { it.contains(".git") && it.startsWith("type=bind") && !it.contains("dst=/workspace") })
         git(repo, "worktree", "remove", "--force", worktree.toString())
         repo.toFile().deleteRecursively()
+    }
+
+    @Test fun forgedWorkspaceGitPointerDoesNotMountArbitraryHostPath() {
+        val worktree = Files.createTempDirectory("ctr-forged-git")
+        val victim = Files.createTempDirectory("ctr-victim-git")
+        Files.createDirectories(victim.resolve("hooks"))
+        Files.writeString(victim.resolve("HEAD"), "ref: refs/heads/main\n")
+        Files.writeString(victim.resolve("config"), "[core]\n")
+        Files.createDirectories(victim.resolve("objects"))
+        Files.writeString(worktree.resolve(".git"), "gitdir: ${victim.toAbsolutePath()}\n")
+        val machine = Record(
+            "machine", "mch-forged", "org", null,
+            jsonOf("source_kind" to "container", "workspace" to worktree.toString()),
+            0,
+        )
+        val spec = ContainerEnvRegistry.specOf(machine, worktree)
+        val args = CliContainerRunner.createArgs(spec)
+        assertEquals(worktree.toAbsolutePath().normalize(), spec.workdir.toAbsolutePath().normalize())
+        assertEquals(1, args.count { it.startsWith("type=bind,src=") })
+        assertTrue(args.any { it == "type=bind,src=${worktree.toAbsolutePath()},dst=/workspace" })
+        assertFalse(args.any { it.contains(victim.toAbsolutePath().toString()) })
+        assertFalse(args.any { mount ->
+            mount.startsWith("type=bind,src=") && mount.contains(".git") && !mount.contains("dst=/workspace")
+        })
+        worktree.toFile().deleteRecursively()
+        victim.toFile().deleteRecursively()
+    }
+
+    @Test fun execArgsWrapTimeoutInIndependentSession() {
+        val args = CliContainerRunner.execArgs("docker", "ctr-1", "sleep 30", emptyMap(), "/workspace", 400)
+        val command = args.last()
+        assertTrue(command.startsWith("setsid "))
+        assertTrue(command.contains("timeout --signal=TERM --kill-after=1s 1s"))
+        assertTrue(command.contains("sleep 30"))
+    }
+
+    @Test fun commandTimeoutKillsDetachedInContainerProcess() {
+        val dir = Files.createTempDirectory("fake-docker-timeout-kill")
+        val pidFile = dir.resolve("detached.pid")
+        val engine = dir.resolve("docker")
+        Files.writeString(
+            engine,
+            """
+            #!/bin/sh
+            cmd="${'$'}1"
+            shift
+            if [ "${'$'}cmd" = "exec" ]; then
+              command=""
+              while [ ${'$'}# -gt 0 ]; do
+                if [ "${'$'}1" = "-c" ]; then
+                  shift
+                  command="${'$'}1"
+                  break
+                fi
+                shift
+              done
+              case "${'$'}command" in
+                *"kill -TERM -1"*)
+                  if [ -f "${pidFile.toAbsolutePath()}" ]; then
+                    pid=${'$'}(cat "${pidFile.toAbsolutePath()}")
+                    kill "${'$'}pid" 2>/dev/null || true
+                    kill -9 "${'$'}pid" 2>/dev/null || true
+                  fi
+                  exit 0
+                  ;;
+                *)
+                  sleep 30 &
+                  echo ${'$'}! > "${pidFile.toAbsolutePath()}"
+                  wait
+                  ;;
+              esac
+            fi
+            exit 0
+            """.trimIndent() + "\n",
+        )
+        engine.toFile().setExecutable(true)
+        val runner = CliContainerRunner(engine = engine.toAbsolutePath().toString())
+        val result = runner.exec("ctr-timeout-kill", "sleep 30", 400, emptyMap())
+        assertTrue(result.timedOut)
+        val pid = Files.readString(pidFile).trim()
+        val stillAlive = ProcessBuilder("sh", "-c", "kill -0 $pid 2>/dev/null").start().let {
+            it.waitFor(2, TimeUnit.SECONDS) && it.exitValue() == 0
+        }
+        assertFalse(stillAlive, "detached pid $pid still running after timeout")
+        dir.toFile().deleteRecursively()
     }
 
     @Test fun registryCachesSeparatelyByAllowShellAndHonorsInjectedRunner() {

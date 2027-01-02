@@ -23,11 +23,6 @@ data class ContainerLimits(
     val pids: Int = 256,
 )
 
-data class ContainerMount(
-    val source: Path,
-    val target: Path,
-)
-
 data class ContainerSpec(
     val name: String,
     val image: String,
@@ -37,7 +32,6 @@ data class ContainerSpec(
     val limits: ContainerLimits = ContainerLimits(),
     val environment: Map<String, String> = emptyMap(),
     val engine: String = "docker",
-    val extraMounts: List<ContainerMount> = emptyList(),
 )
 
 data class ContainerExecResult(
@@ -94,8 +88,10 @@ class CliContainerRunner(
         environment: Map<String, String>,
         workdir: String,
     ): ContainerExecResult {
-        val args = execArgs(engine, containerId, command, environment, workdir)
-        return runCli(args, timeoutMillis, containerKey = containerId)
+        val args = execArgs(engine, containerId, command, environment, workdir, timeoutMillis)
+        val result = runCli(args, timeoutMillis, containerKey = containerId)
+        if (result.timedOut) killTimedOutProcesses(containerId)
+        return result
     }
 
     override fun stop(containerId: String) {
@@ -165,9 +161,7 @@ class CliContainerRunner(
                 process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)
             }
             if (!finished) {
-                process.destroy()
-                if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
-                process.waitFor(1, TimeUnit.SECONDS)
+                destroyProcessTree(process)
                 stdoutReader.join(1_000)
                 stderrReader.join(1_000)
                 return capture.result(-1, timedOut = true)
@@ -227,6 +221,30 @@ class CliContainerRunner(
         }
     }
 
+    private fun killTimedOutProcesses(containerId: String) {
+        // Best-effort cleanup of leftover in-container processes after the CLI client times out.
+        runCatching {
+            runCli(
+                listOf(
+                    engine, "exec", containerId, "/bin/bash", "--noprofile", "--norc", "-c",
+                    "kill -TERM -1 >/dev/null 2>&1 || true; kill -KILL -1 >/dev/null 2>&1 || true",
+                ),
+                5_000,
+                containerKey = containerId,
+            )
+        }
+    }
+
+    private fun destroyProcessTree(process: Process) {
+        process.toHandle().descendants().forEach { child ->
+            runCatching { child.destroy() }
+            if (child.isAlive) runCatching { child.destroyForcibly() }
+        }
+        process.destroy()
+        if (!process.waitFor(1, TimeUnit.SECONDS)) process.destroyForcibly()
+        process.waitFor(1, TimeUnit.SECONDS)
+    }
+
     private fun track(containerKey: String, process: Process) {
         children.computeIfAbsent(containerKey) { ConcurrentHashMap.newKeySet() } += process
     }
@@ -262,12 +280,6 @@ class CliContainerRunner(
                 "--workdir", "/workspace",
                 "--mount", "type=bind,src=${spec.workdir.toAbsolutePath()},dst=/workspace",
             )
-            spec.extraMounts.forEach { mount ->
-                args += listOf(
-                    "--mount",
-                    "type=bind,src=${mount.source.toAbsolutePath()},dst=${mount.target.toAbsolutePath()}",
-                )
-            }
             if (spec.readOnlyRoot) args += "--read-only"
             sanitizeEnvironment(spec.environment).forEach { (key, value) ->
                 args += listOf("-e", "$key=$value")
@@ -283,14 +295,33 @@ class CliContainerRunner(
             command: String,
             environment: Map<String, String>,
             workdir: String,
+            timeoutMillis: Long? = null,
         ): List<String> {
             val args = mutableListOf(engine, "exec", "-w", workdir)
             sanitizeEnvironment(environment).forEach { (key, value) ->
                 args += listOf("-e", "$key=$value")
             }
-            args += listOf(containerId, "/bin/bash", "--noprofile", "--norc", "-c", command)
+            args += listOf(containerId, "/bin/bash", "--noprofile", "--norc", "-c", wrapExecCommand(command, timeoutMillis))
             return args
         }
+
+        /**
+         * Run the user command in its own session and, when a timeout is set,
+         * under `timeout` so the in-container process cannot outlive the CLI wait.
+         */
+        fun wrapExecCommand(command: String, timeoutMillis: Long?): String {
+            val quoted = shellSingleQuote(command)
+            val inner = "/bin/bash --noprofile --norc -c $quoted"
+            val timed = if (timeoutMillis == null || timeoutMillis <= 0L) {
+                inner
+            } else {
+                val seconds = ((timeoutMillis + 999) / 1000).coerceAtLeast(1)
+                "timeout --signal=TERM --kill-after=1s ${seconds}s $inner"
+            }
+            return "setsid $timed"
+        }
+
+        fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
         fun sanitizeEnvironment(environment: Map<String, String>): Map<String, String> =
             environment.filterKeys { it in CONTAINER_ENV_ALLOWLIST }
@@ -406,6 +437,23 @@ class ContainerEnvRegistry(
         }
     }
 
+    fun closeWorkspace(machineId: String, workspace: Path) {
+        val normalized = workspace.toAbsolutePath().normalize().toString()
+        envs.keys.filter { key ->
+            key.startsWith("$machineId:") && key.endsWith(":$normalized")
+        }.forEach { key ->
+            envs.remove(key)?.close()
+        }
+    }
+
+    /** Remove the container bound to one workspace without touching other workspaces on the same machine. */
+    fun reclaimWorkspace(machine: Record, workspace: Path) {
+        val defaultWorkspace = machineWorkspace(machine)
+        val name = containerName(machine.id, workspace, defaultWorkspace)
+        runner().remove(name)
+        closeWorkspace(machine.id, workspace)
+    }
+
     /**
      * Close cached environments, then remove leftover host containers by deterministic
      * name even when the in-memory cache is empty after a restart.
@@ -469,39 +517,7 @@ class ContainerEnvRegistry(
                     "TMPDIR" to "/tmp",
                 ),
                 engine = machine.data.str("engine") ?: CliContainerRunner.detectEngine(),
-                extraMounts = gitMetadataMounts(workdir),
             )
         }
-
-        /**
-         * Linked worktrees store a `.git` file that points at host metadata.
-         * Mount only those git directories at the same host paths so Git works
-         * inside the container without exposing the main checkout.
-         */
-        fun gitMetadataMounts(workdir: Path): List<ContainerMount> {
-            val gitFile = workdir.resolve(".git")
-            if (!Files.isRegularFile(gitFile)) return emptyList()
-            val text = runCatching { Files.readString(gitFile).trim() }.getOrNull() ?: return emptyList()
-            if (!text.startsWith("gitdir:")) return emptyList()
-            val raw = Path.of(text.removePrefix("gitdir:").trim())
-            val gitDir = (if (raw.isAbsolute) raw else workdir.resolve(raw)).toAbsolutePath().normalize()
-            if (!Files.isDirectory(gitDir) || !looksLikeGitDir(gitDir)) return emptyList()
-            val mounts = LinkedHashSet<Path>()
-            mounts.add(gitDir)
-            val commonFile = gitDir.resolve("commondir")
-            if (Files.isRegularFile(commonFile)) {
-                val commonRaw = runCatching { Files.readString(commonFile).trim() }.getOrNull().orEmpty()
-                if (commonRaw.isNotEmpty()) {
-                    val common = gitDir.resolve(commonRaw).toAbsolutePath().normalize()
-                    if (Files.isDirectory(common) && looksLikeGitDir(common)) mounts.add(common)
-                }
-            }
-            return mounts.map { ContainerMount(it, it) }
-        }
-
-        private fun looksLikeGitDir(path: Path): Boolean =
-            Files.exists(path.resolve("HEAD")) ||
-                Files.exists(path.resolve("commondir")) ||
-                Files.isDirectory(path.resolve("objects"))
     }
 }

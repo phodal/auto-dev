@@ -14,6 +14,7 @@ data class MachineJob(
     val kind: String,
     val payload: JsonObject,
     val result: CompletableDeferred<JsonObject> = CompletableDeferred(),
+    val expiresAt: Long = Long.MAX_VALUE,
 )
 
 /**
@@ -27,6 +28,7 @@ class MachineHub(
     private val store: PlatformStore? = null,
     val replicaId: String = "local",
     private val leaseTtlMillis: Long = 30_000,
+    private val jobTtlMillis: Long = 60_000,
 ) {
     private val online = ConcurrentHashMap<String, Long>()
     private val pending = ConcurrentHashMap<String, ArrayDeque<MachineJob>>()
@@ -55,9 +57,15 @@ class MachineHub(
         return now - last <= ttlMillis
     }
 
-    fun enqueue(machineId: String, kind: String, payload: JsonObject): MachineJob {
+    fun enqueue(
+        machineId: String,
+        kind: String,
+        payload: JsonObject,
+        ttlMillis: Long = jobTtlMillis,
+        now: Long = System.currentTimeMillis(),
+    ): MachineJob {
         check(isOnline(machineId)) { "Machine $machineId is offline" }
-        val job = MachineJob(newId("job"), machineId, kind, payload)
+        val job = MachineJob(newId("job"), machineId, kind, payload, expiresAt = now + ttlMillis.coerceAtLeast(1))
         jobs[job.id] = job
         persistJob(job, "queued")
         val queue = pending.computeIfAbsent(machineId) { ArrayDeque() }
@@ -68,21 +76,38 @@ class MachineHub(
     fun poll(machineId: String, now: Long = System.currentTimeMillis()): MachineJob? {
         heartbeat(machineId, now)
         if (!holdsLease(machineId, now)) return null
-        if (store != null) return claimPersistedJob(machineId, cancelOnly = false)
+        if (store != null) return claimPersistedJob(machineId, cancelOnly = false, now = now)
         val queue = pending[machineId] ?: return null
-        synchronized(queue) { return queue.removeFirstOrNull() }
+        synchronized(queue) {
+            while (true) {
+                val job = queue.removeFirstOrNull() ?: return null
+                if (job.expiresAt > now) return job
+                expireLocal(job)
+            }
+        }
     }
 
     /** Take a queued process.cancel without dequeuing unrelated jobs. */
     fun pollCancel(machineId: String, now: Long = System.currentTimeMillis()): MachineJob? {
         heartbeat(machineId, now)
         if (!holdsLease(machineId, now)) return null
-        if (store != null) return claimPersistedJob(machineId, cancelOnly = true)
+        if (store != null) return claimPersistedJob(machineId, cancelOnly = true, now = now)
         val queue = pending[machineId] ?: return null
         synchronized(queue) {
-            val index = queue.indexOfFirst { it.kind == "process.cancel" }
-            if (index < 0) return null
-            return queue.removeAt(index)
+            val iterator = queue.listIterator()
+            while (iterator.hasNext()) {
+                val job = iterator.next()
+                if (job.expiresAt <= now) {
+                    iterator.remove()
+                    expireLocal(job)
+                    continue
+                }
+                if (job.kind == "process.cancel") {
+                    iterator.remove()
+                    return job
+                }
+            }
+            return null
         }
     }
 
@@ -105,7 +130,7 @@ class MachineHub(
     }
 
     suspend fun call(machineId: String, kind: String, payload: JsonObject, timeoutMillis: Long = 60_000): JsonObject {
-        val job = enqueue(machineId, kind, payload)
+        val job = enqueue(machineId, kind, payload, ttlMillis = timeoutMillis)
         return try {
             withTimeout(timeoutMillis) {
                 if (store == null) job.result.await()
@@ -170,6 +195,9 @@ class MachineHub(
             if (state == "cancelled") {
                 return buildJsonObject { put("ok", false); put("error", "Machine call cancelled") }
             }
+            if (state == "expired") {
+                return buildJsonObject { put("ok", false); put("error", "Machine job expired") }
+            }
             delay(20)
         }
     }
@@ -226,7 +254,10 @@ class MachineHub(
     private fun persistJob(job: MachineJob, state: String) {
         store?.put(
             "machine_job", job.id,
-            jsonOf("id" to job.id, "machine_id" to job.machineId, "kind" to job.kind, "payload" to job.payload, "state" to state),
+            jsonOf(
+                "id" to job.id, "machine_id" to job.machineId, "kind" to job.kind,
+                "payload" to job.payload, "state" to state, "expires_at" to job.expiresAt,
+            ),
         )
     }
 
@@ -236,6 +267,7 @@ class MachineHub(
             jsonOf(
                 "id" to job.id, "machine_id" to job.machineId, "kind" to job.kind,
                 "payload" to job.payload, "state" to "completed", "result" to result,
+                "expires_at" to job.expiresAt,
             ),
         )
     }
@@ -243,16 +275,44 @@ class MachineHub(
     private fun loadJob(jobId: String): MachineJob? {
         val record = store?.get("machine_job", jobId) ?: return null
         val payload = record.data.obj("payload") ?: return null
-        return MachineJob(record.id, record.data.str("machine_id") ?: return null, record.data.str("kind") ?: return null, payload)
+        return MachineJob(
+            record.id,
+            record.data.str("machine_id") ?: return null,
+            record.data.str("kind") ?: return null,
+            payload,
+            expiresAt = record.data.long("expires_at") ?: 0L,
+        )
     }
 
-    private fun claimPersistedJob(machineId: String, cancelOnly: Boolean): MachineJob? {
+    private fun expireLocal(job: MachineJob) {
+        jobs.remove(job.id)
+        persistJob(job, "expired")
+        job.result.complete(buildJsonObject { put("ok", false); put("error", "Machine job expired") })
+    }
+
+    private fun claimPersistedJob(machineId: String, cancelOnly: Boolean, now: Long): MachineJob? {
         val store = store ?: return null
         val queued = store.list("machine_job").filter {
             it.data.str("machine_id") == machineId && it.data.str("state") == "queued" &&
                 (!cancelOnly || it.data.str("kind") == "process.cancel")
         }
         for (record in queued) {
+            val expiresAt = record.data.long("expires_at")
+            if (expiresAt == null || expiresAt <= now) {
+                val expired = jsonOf(
+                    "id" to record.id,
+                    "machine_id" to machineId,
+                    "kind" to record.data.str("kind"),
+                    "payload" to record.data.obj("payload"),
+                    "state" to "expired",
+                    "expires_at" to (expiresAt ?: 0L),
+                )
+                store.casPut("machine_job", record.id, record.data.toString(), expired)
+                jobs.remove(record.id)?.result?.complete(
+                    buildJsonObject { put("ok", false); put("error", "Machine job expired") },
+                )
+                continue
+            }
             val claimed = jsonOf(
                 "id" to record.id,
                 "machine_id" to machineId,
@@ -260,6 +320,7 @@ class MachineHub(
                 "payload" to record.data.obj("payload"),
                 "state" to "claimed",
                 "claimed_by" to replicaId,
+                "expires_at" to expiresAt,
             )
             if (store.casPut("machine_job", record.id, record.data.toString(), claimed)) {
                 val job = jobs[record.id] ?: loadJob(record.id) ?: continue
