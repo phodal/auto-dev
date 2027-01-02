@@ -31,21 +31,11 @@ class ProcessHub {
         val process = builder.start()
         val live = LiveProcess(newId("prc"), agentId, command, process)
         processes[live.id] = live
+        thread(name = "autodev-proc-out-${live.id}", isDaemon = true) {
+            drainOutput(live)
+        }
         thread(name = "autodev-proc-${live.id}", isDaemon = true) {
             try {
-                process.inputStream.bufferedReader().use { reader ->
-                    val buffer = CharArray(1024)
-                    while (true) {
-                        val read = reader.read(buffer)
-                        if (read < 0) break
-                        synchronized(live.output) {
-                            live.output.append(buffer, 0, read)
-                            if (live.output.length > MAX_PROCESS_OUTPUT) {
-                                live.output.delete(0, live.output.length - MAX_PROCESS_OUTPUT)
-                            }
-                        }
-                    }
-                }
                 val code = process.waitFor()
                 synchronized(live) {
                     live.exitCode = code
@@ -97,8 +87,37 @@ class ProcessHub {
 
     fun stop(processId: String, terminate: Boolean) {
         val live = get(processId)
-        if (terminate) live.process.destroyForcibly() else live.process.destroy()
+        destroyProcessTree(live.process, terminate)
         synchronized(live) { live.state = "killed" }
+        notifyExit(live)
+    }
+
+    private fun drainOutput(live: LiveProcess) {
+        try {
+            live.process.inputStream.bufferedReader().use { reader ->
+                val buffer = CharArray(1024)
+                while (true) {
+                    val read = reader.read(buffer)
+                    if (read < 0) break
+                    synchronized(live.output) {
+                        live.output.append(buffer, 0, read)
+                        if (live.output.length > MAX_PROCESS_OUTPUT) {
+                            live.output.delete(0, live.output.length - MAX_PROCESS_OUTPUT)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // A descendant may keep the pipe open after the shell exits, and stop() may close it.
+        }
+    }
+
+    private fun destroyProcessTree(process: Process, forcible: Boolean) {
+        val descendants = process.toHandle().descendants().toList()
+        descendants.forEach { handle ->
+            if (forcible) handle.destroyForcibly() else handle.destroy()
+        }
+        if (forcible) process.destroyForcibly() else process.destroy()
     }
 
     fun list(agentId: String) = processes.values.filter { it.agentId == agentId }.map { snapshot(it) }

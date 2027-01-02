@@ -48,6 +48,55 @@ class PlatformPartBCloseoutTest {
         }
     }
 
+    @Test fun inheritedPipeDoesNotKeepInvocationRunningAfterShellExits() {
+        withCloseoutRuntime("autodev-inherited-pipe") { fixture ->
+            val agent = launchLocalAgent(fixture)
+            val record = fixture.store.get("agent", agent.str("id")!!)!!
+            val started = runBlocking {
+                fixture.runtime.runCommand(record, jsonOf("command" to "sleep 8 & echo started", "wait_ms" to 0))
+            }
+            val processId = platformJson.parseToJsonElement(started).jsonObject.str("process_id")!!
+            val running = runBlocking { fixture.runtime.invocations.listByAgent(record.id) }
+                .single { it.kind == "run_command" }
+            runBlocking {
+                waitUntil(3_000) {
+                    runBlocking {
+                        fixture.runtime.invocations.get(running.invocationId)?.state != InvocationState.RUNNING
+                    }
+                }
+            }
+            val finished = runBlocking { fixture.runtime.invocations.get(running.invocationId) }!!
+            assertTrue(finished.state != InvocationState.RUNNING, finished.state.name)
+            assertEquals(InvocationState.COMPLETED, finished.state)
+            assertEquals(0, finished.exitCode)
+            runCatching { fixture.runtime.stopProcess(processId, record) }
+        }
+    }
+
+    @Test fun stopInheritedPipeCommandFinishesInvocationPromptly() {
+        withCloseoutRuntime("autodev-stop-inherited-pipe") { fixture ->
+            val agent = launchLocalAgent(fixture)
+            val record = fixture.store.get("agent", agent.str("id")!!)!!
+            val started = runBlocking {
+                fixture.runtime.runCommand(record, jsonOf("command" to "sleep 30 & wait", "wait_ms" to 0))
+            }
+            val processId = platformJson.parseToJsonElement(started).jsonObject.str("process_id")!!
+            val running = runBlocking { fixture.runtime.invocations.listByAgent(record.id) }
+                .single { it.kind == "run_command" }
+            assertEquals(InvocationState.RUNNING, running.state)
+            fixture.runtime.stopProcess(processId, record)
+            runBlocking {
+                waitUntil(3_000) {
+                    runBlocking {
+                        fixture.runtime.invocations.get(running.invocationId)?.state != InvocationState.RUNNING
+                    }
+                }
+            }
+            val finished = runBlocking { fixture.runtime.invocations.get(running.invocationId) }!!
+            assertEquals(InvocationState.CANCELLED, finished.state)
+        }
+    }
+
     @Test fun backgroundRunCommandFinishesInvocationAfterProcessExits() {
         withCloseoutRuntime("autodev-bg-invocation") { fixture ->
             val agent = launchLocalAgent(fixture)
