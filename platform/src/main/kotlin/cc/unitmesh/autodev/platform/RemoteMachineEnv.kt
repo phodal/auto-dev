@@ -56,6 +56,10 @@ class DaemonMachineEnv(
         override suspend fun grep(path: String, query: GrepQuery, maxResults: Int, context: OperationContext) =
             call("search.grep", buildJsonObject {
                 put("path", path); put("pattern", query.pattern); put("maxResults", maxResults)
+                query.glob?.let { put("glob", it) }
+                put("ignoreCase", query.ignoreCase)
+                put("literal", query.literal)
+                put("contextLines", query.contextLines)
             })["lines"]!!.jsonArray.map {
                 val line = it.jsonObject
                 GrepLine(line.str("path").orEmpty(), line.int("lineNumber") ?: line.int("line") ?: 0, line.str("text").orEmpty(), line.bool("isMatch") != false)

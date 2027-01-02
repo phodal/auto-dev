@@ -39,14 +39,16 @@ class PlatformService(
         return jsonOf("user_id" to userId, "org_id" to orgId, "project_id" to projectId, "token" to token)
     }
 
-    fun login(email: String, password: String): JsonObject {
+    fun login(email: String, password: String, orgId: String? = null): JsonObject {
         val user = store.find("user") { it.data.str("email") == email.lowercase() }
             ?: throw PlatformException(401, "Invalid credentials")
         if (!verifyPassword(password, user.data.str("password").orEmpty())) throw PlatformException(401, "Invalid credentials")
-        val member = store.list("member").firstOrNull { it.data.str("user_id") == user.id }
-            ?: throw PlatformException(403, "User has no organization")
-        val orgId = member.data.str("org_id")!!
-        return jsonOf("token" to issueKey("user", user.id, orgId, "login"), "user_id" to user.id, "org_id" to orgId)
+        val memberships = store.list("member").filter { it.data.str("user_id") == user.id }
+        val member = if (orgId.isNullOrBlank()) memberships.firstOrNull()
+            else memberships.firstOrNull { it.data.str("org_id") == orgId }
+        if (member == null) throw PlatformException(403, if (orgId.isNullOrBlank()) "User has no organization" else "User is not a member of that organization")
+        val selected = member.data.str("org_id")!!
+        return jsonOf("token" to issueKey("user", user.id, selected, "login"), "user_id" to user.id, "org_id" to selected)
     }
 
     fun authenticate(header: String?): Principal {
@@ -75,7 +77,7 @@ class PlatformService(
         val orgId = newId("org")
         store.put("org", orgId, jsonOf("id" to orgId, "name" to name), orgId)
         store.put("member", "$orgId:$userId", jsonOf("org_id" to orgId, "user_id" to userId, "role" to "owner"), orgId)
-        return store.get("org", orgId)!!.data
+        return JsonObject(store.get("org", orgId)!!.data + ("token" to JsonPrimitive(issueKey("user", userId, orgId, "org"))))
     }
 
     fun createProject(principal: Principal, name: String): JsonObject {
@@ -95,12 +97,30 @@ class PlatformService(
 
     fun acceptInvite(principal: Principal, invitationId: String): JsonObject {
         val invitation = store.get("invitation", invitationId) ?: throw PlatformException(404, "Invitation not found")
+        if (invitation.data.str("state") == "accepted") throw PlatformException(409, "Invitation already accepted")
         val user = store.get("user", principal.userId ?: "") ?: throw PlatformException(403, "User required")
         if (user.data.str("email") != invitation.data.str("email")) throw PlatformException(403, "Invitation email mismatch")
         val orgId = invitation.data.str("org_id")!!
         store.put("member", "$orgId:${user.id}", jsonOf("org_id" to orgId, "user_id" to user.id, "role" to invitation.data.str("role")), orgId)
         store.put("invitation", invitationId, JsonObject(invitation.data + ("state" to JsonPrimitive("accepted"))), orgId)
-        return jsonOf("org_id" to orgId, "role" to invitation.data.str("role"))
+        return jsonOf(
+            "org_id" to orgId,
+            "role" to invitation.data.str("role"),
+            "token" to issueKey("user", user.id, orgId, "invite"),
+        )
+    }
+
+    fun redeemInvite(invitationId: String, password: String): JsonObject {
+        require(password.isNotBlank()) { "password is required" }
+        val invitation = store.get("invitation", invitationId) ?: throw PlatformException(404, "Invitation not found")
+        if (invitation.data.str("state") == "accepted") throw PlatformException(409, "Invitation already accepted")
+        val email = invitation.data.str("email") ?: throw PlatformException(400, "Invitation email is required")
+        val existing = store.find("user") { it.data.str("email") == email }
+        if (existing != null) throw PlatformException(409, "User already exists; login and accept the invitation")
+        val userId = newId("usr")
+        store.put("user", userId, jsonOf("id" to userId, "email" to email, "password" to hashPassword(password), "name" to email.substringBefore('@')))
+        val principal = Principal("user", userId, invitation.data.str("org_id"), userId, invitation.data.str("role") ?: "member")
+        return JsonObject(acceptInvite(principal, invitationId) + jsonOf("user_id" to userId))
     }
 
     fun createSecret(principal: Principal, name: String, value: String, kind: String = "generic"): JsonObject {
@@ -184,6 +204,7 @@ class PlatformService(
     fun authenticateMachine(token: String): Record {
         val machine = store.find("machine") { it.data.str("token_hash") == sha256Hex(token) }
             ?: throw PlatformException(401, "Invalid machine token")
+        if (machine.data.str("lifecycle_state") == "disabled") throw PlatformException(409, "Machine is disabled")
         machines.heartbeat(machine.id)
         store.put("machine", machine.id, JsonObject(machine.data + ("connection_state" to JsonPrimitive("online"))), machine.orgId)
         return machine
@@ -268,6 +289,9 @@ class PlatformService(
 
     fun createCron(principal: Principal, projectId: String, cron: String, timezone: String, profileId: String?, agentId: String?, message: String): JsonObject {
         project(principal, projectId)
+        if (agentId.isNullOrBlank() && profileId.isNullOrBlank()) throw PlatformException(400, "agent_id or profile_id is required")
+        if (!agentId.isNullOrBlank()) ownedProject(projectId, "agent", agentId)
+        if (!profileId.isNullOrBlank()) ownedProject(projectId, "profile", profileId)
         val id = newId("cron")
         val data = jsonOf(
             "id" to id, "project_id" to projectId, "cron" to cron, "timezone" to timezone,

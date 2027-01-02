@@ -1,0 +1,138 @@
+package cc.unitmesh.autodev.platform
+
+import cc.unitmesh.autodev.ai.AbortSignal
+import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.ai.Model
+import cc.unitmesh.autodev.ai.ModelRequest
+import cc.unitmesh.autodev.ai.ToolCall
+import cc.unitmesh.autodev.ai.Transcript
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.time.Instant
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class PlatformReviewFixTest {
+    @Test fun yamlFlowQuotedAndPermissionDefaults() {
+        val compiled = compileAgentConfig(parseConfigSource(
+            """
+            instruction: 'Don''t modify files'
+            model:
+              provider_config: local
+              name: faux-1
+            tools:
+              web_fetch: {permission: always_deny}
+            skills:
+              - "code: review"
+            """.trimIndent(),
+            "yaml",
+        ))
+        assertEquals("Don't modify files", compiled.instruction)
+        assertEquals("always_deny", compiled.tools.getValue("web_fetch").permission)
+        assertEquals(listOf("code: review"), compiled.skills)
+        assertFailsWith<IllegalArgumentException> {
+            compileAgentConfig(parseConfigSource("""{"instruction":"x"}""", "json"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            compileAgentConfig(parseConfigSource("""{"instruction":"x","model":{"provider_config":"local","name":"faux-1"},"tools":{"web_fetch":"always_deny"}}""", "json"))
+        }
+    }
+
+    @Test fun cronValidationAndLeapDay() {
+        assertFailsWith<IllegalArgumentException> { nextCron("60 * * * *", "UTC") }
+        assertFailsWith<IllegalArgumentException> { nextCron("*/1/0 * * * *", "UTC") }
+        val from = Instant.parse("2027-01-02T00:00:00Z").toEpochMilli()
+        val next = nextCron("0 0 29 2 *", "UTC", from)
+        assertEquals("2028-02-29T00:00:00Z", Instant.ofEpochMilli(next).toString())
+    }
+
+    @Test fun uniqueLocalIpv6IsPrivate() {
+        assertFailsWith<IllegalArgumentException> { UrlPolicy.checkPublicHttp("http://[fd00::1]/") }
+        assertFailsWith<IllegalArgumentException> { UrlPolicy.checkPublicHttp("http://[fc00::1]/") }
+    }
+
+    @Test fun invitationReplayAndOrgToken() {
+        val dir = Files.createTempDirectory("autodev-review-org")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val second = service.createOrg(owner, "other")
+        assertTrue(!second.str("token").isNullOrBlank())
+        val switched = service.authenticate("Bearer ${second.str("token")}")
+        assertEquals(second.str("id"), switched.orgId)
+
+        val invite = service.invite(owner, "new@example.com", "admin")
+        val redeemed = service.redeemInvite(invite.str("id")!!, "password")
+        assertEquals("admin", redeemed.str("role"))
+        assertFailsWith<PlatformException> { service.redeemInvite(invite.str("id")!!, "password") }
+        val member = service.authenticate("Bearer ${redeemed.str("token")}")
+        val demote = service.invite(owner, "new@example.com", "member")
+        service.acceptInvite(member, demote.str("id")!!)
+        assertFailsWith<PlatformException> { service.acceptInvite(member, invite.str("id")!!) }
+        store.close()
+    }
+
+    @Test fun disabledMachineCannotHeartbeat() {
+        val dir = Files.createTempDirectory("autodev-review-machine")
+        val store = PlatformStore.open(dir.resolve("platform.db"))
+        val service = PlatformService(store, SecretBox("test-secret-key-material".toByteArray()), MachineHub(), dir, true)
+        val boot = service.bootstrap("owner@example.com", "password", "acme")
+        val owner = service.authenticate("Bearer ${boot.str("token")}")
+        val machine = service.createMachine(owner, "box")
+        service.disableMachine(owner, machine.str("id")!!)
+        val failure = assertFailsWith<PlatformException> { service.authenticateMachine(machine.str("token")!!) }
+        assertEquals(409, failure.status)
+        store.close()
+    }
+
+    @Test fun bedrockIncludesSystemToolsAndToolResults() {
+        val model = Model(buildJsonObject {
+            put("id", "faux")
+            put("provider", "bedrock")
+            put("api", "bedrock-converse")
+        })
+        val tools = Transcript.initial("Follow the instruction", listOf(
+            cc.unitmesh.autodev.ai.ToolDeclaration("read", "Read a file", buildJsonObject { put("type", "object") }),
+        ))!!
+        val call = ToolCall("call-1", "read", buildJsonObject { put("path", "README.md") })
+        val request = ModelRequest(
+            model,
+            listOf(
+                tools,
+                Message.user("read it"),
+                Message.assistant(model, listOf(call.fields)),
+                Message(buildJsonObject {
+                    put("role", "toolResult")
+                    put("toolCallId", "call-1")
+                    put("toolName", "read")
+                    put("content", kotlinx.serialization.json.JsonArray(listOf(cc.unitmesh.autodev.ai.textBlock("ok"))))
+                }),
+            ),
+            AbortSignal(),
+        )
+        val body = converseBody(request)
+        assertEquals("Follow the instruction", body["system"]!!.jsonArray.single().jsonObject.str("text"))
+        assertTrue(body["toolConfig"]!!.jsonObject["tools"]!!.jsonArray.isNotEmpty())
+        val messages = body["messages"]!!.jsonArray
+        assertTrue(messages.any { it.jsonObject["content"]!!.jsonArray.any { block -> "toolUse" in block.jsonObject } })
+        assertTrue(messages.any { it.jsonObject["content"]!!.jsonArray.any { block -> "toolResult" in block.jsonObject } })
+        val decoded = decodeConverse(
+            request,
+            platformJson.parseToJsonElement(
+                """{"stopReason":"tool_use","output":{"message":{"content":[{"toolUse":{"toolUseId":"call-2","name":"read","input":{"path":"A"}}}]}}}""",
+            ).jsonObject,
+        )
+        assertEquals("toolUse", decoded.stopReason?.wire)
+        assertEquals("call-2", decoded.calls.single().id)
+    }
+}
+
+private fun JsonObject.str(key: String) = (this[key] as? JsonPrimitive)?.content

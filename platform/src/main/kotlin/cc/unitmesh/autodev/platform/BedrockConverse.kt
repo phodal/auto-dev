@@ -5,6 +5,8 @@ import cc.unitmesh.autodev.ai.Message
 import cc.unitmesh.autodev.ai.ModelRequest
 import cc.unitmesh.autodev.ai.ModelStream
 import cc.unitmesh.autodev.ai.StopReason
+import cc.unitmesh.autodev.ai.ToolCall
+import cc.unitmesh.autodev.ai.Transcript
 import cc.unitmesh.autodev.ai.string
 import cc.unitmesh.autodev.ai.textBlock
 import io.ktor.client.HttpClient
@@ -16,12 +18,15 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.net.URI
 import java.time.Instant
 import java.time.ZoneOffset
@@ -41,16 +46,7 @@ class BedrockConverse(
     override suspend fun stream(request: ModelRequest, emit: suspend (AssistantFrame) -> Unit): Message {
         val url = request.model.fields.string("baseUrl")
             ?: "https://bedrock-runtime.$region.amazonaws.com/model/${request.model.id}/converse"
-        val body = buildJsonObject {
-            put("messages", buildJsonArray {
-                request.messages.filter { it.role == "user" || it.role == "assistant" }.forEach { message ->
-                    add(buildJsonObject {
-                        put("role", message.role)
-                        put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
-                    })
-                }
-            })
-        }.toString()
+        val body = converseBody(request).toString()
         val headers = sign("POST", url, body)
         val response = client.post(url) {
             contentType(ContentType.Application.Json)
@@ -61,11 +57,7 @@ class BedrockConverse(
         if (response.status.value !in 200..299) {
             return Message.assistant(request.model, listOf(textBlock(text.take(500))), StopReason.ERROR, error = "Bedrock HTTP ${response.status.value}")
         }
-        val json = Json.parseToJsonElement(text).jsonObject
-        val content = json["output"]?.jsonObject?.get("message")?.jsonObject?.get("content")?.jsonArray
-            ?.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
-            ?.joinToString("\n").orEmpty()
-        val message = Message.assistant(request.model, listOf(textBlock(content)))
+        val message = decodeConverse(request, Json.parseToJsonElement(text).jsonObject)
         emit(AssistantFrame("start", message))
         return message
     }
@@ -98,6 +90,84 @@ class BedrockConverse(
     }
 
     override fun close() = client.close()
+}
+
+internal fun converseBody(request: ModelRequest): JsonObject = buildJsonObject {
+    val prompt = Transcript.systemPrompt(request.messages)
+    if (prompt.isNotBlank()) {
+        put("system", buildJsonArray { add(buildJsonObject { put("text", prompt) }) })
+    }
+    val tools = Transcript.tools(request.messages)
+    if (tools.isNotEmpty()) {
+        putJsonObject("toolConfig") {
+            put("tools", buildJsonArray {
+                tools.values.forEach { tool ->
+                    add(buildJsonObject {
+                        putJsonObject("toolSpec") {
+                            put("name", tool["name"] ?: JsonPrimitive(""))
+                            put("description", tool["description"] ?: JsonPrimitive(""))
+                            putJsonObject("inputSchema") { put("json", tool["parameters"] ?: JsonObject(emptyMap())) }
+                        }
+                    })
+                }
+            })
+        }
+    }
+    put("messages", buildJsonArray {
+        request.messages.filter { it.role != "system" }.forEach { message ->
+            when (message.role) {
+                "user" -> add(buildJsonObject {
+                    put("role", "user")
+                    put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
+                })
+                "assistant" -> add(buildJsonObject {
+                    put("role", "assistant")
+                    put("content", buildJsonArray {
+                        if (message.text.isNotBlank()) add(buildJsonObject { put("text", message.text) })
+                        message.calls.forEach { call ->
+                            add(buildJsonObject {
+                                putJsonObject("toolUse") {
+                                    put("toolUseId", call.id)
+                                    put("name", call.name)
+                                    put("input", call.arguments)
+                                }
+                            })
+                        }
+                    })
+                })
+                "toolResult" -> add(buildJsonObject {
+                    put("role", "user")
+                    put("content", buildJsonArray {
+                        add(buildJsonObject {
+                            putJsonObject("toolResult") {
+                                put("toolUseId", message.fields.string("toolCallId").orEmpty())
+                                put("content", buildJsonArray { add(buildJsonObject { put("text", message.text) }) })
+                                if (message.fields["isError"] == JsonPrimitive(true)) put("status", "error")
+                            }
+                        })
+                    })
+                })
+            }
+        }
+    })
+}
+
+internal fun decodeConverse(request: ModelRequest, json: JsonObject): Message {
+    val blocks = mutableListOf<JsonObject>()
+    json["output"]?.jsonObject?.get("message")?.jsonObject?.get("content")?.jsonArray.orEmpty().forEach { item ->
+        val block = item.jsonObject
+        block["text"]?.jsonPrimitive?.content?.let { blocks += textBlock(it) }
+        block["toolUse"]?.jsonObject?.let { call ->
+            val input = call["input"] as? JsonObject ?: JsonObject(emptyMap())
+            blocks += ToolCall(call.string("toolUseId").orEmpty(), call.string("name").orEmpty(), input).fields
+        }
+    }
+    val stop = when (json.string("stopReason")) {
+        "tool_use" -> StopReason.TOOL_USE
+        "max_tokens" -> StopReason.LENGTH
+        else -> if (blocks.any { it.string("type") == "toolCall" }) StopReason.TOOL_USE else StopReason.STOP
+    }
+    return Message.assistant(request.model, blocks.ifEmpty { listOf(textBlock("")) }, stop)
 }
 
 private fun hmac(key: ByteArray, value: String): ByteArray {

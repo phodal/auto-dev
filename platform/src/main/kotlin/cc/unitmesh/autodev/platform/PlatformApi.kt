@@ -53,7 +53,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         }
         post("/api/v1/login") {
             val body = call.receive<JsonObject>()
-            call.respond(service.login(body.str("email")!!, body.str("password")!!))
+            call.respond(service.login(body.str("email")!!, body.str("password")!!, body.str("org_id")))
         }
         get("/api/v1/me") { call.respond(service.me(service.authenticate(call.request.header(HttpHeaders.Authorization)))) }
         post("/api/v1/me/api-keys") {
@@ -93,6 +93,10 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/invitations/{id}/accept") {
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization))
             call.respond(service.acceptInvite(principal, call.parameters["id"]!!))
+        }
+        post("/api/v1/invitations/{id}/redeem") {
+            val body = call.receive<JsonObject>()
+            call.respond(service.redeemInvite(call.parameters["id"]!!, body.str("password")!!))
         }
         post("/api/v1/orgs/{org}/api-keys") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -267,7 +271,9 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val principal = service.authenticate(call.request.header(HttpHeaders.Authorization) ?: call.request.queryParameters["access_token"]?.let { "Bearer $it" })
             if (principal.orgId != call.parameters["org"]) throw PlatformException(404, "Organization not found")
             runtime.requireAgent(principal, call.parameters["project"]!!, call.parameters["agent"]!!)
-            var after = call.request.queryParameters["after_sequence"]?.toLongOrNull() ?: 0
+            var after = call.request.queryParameters["after_sequence"]?.toLongOrNull()
+                ?: call.request.header("Last-Event-ID")?.toLongOrNull()
+                ?: 0
             repeat(50) {
                 service.store.events(call.parameters["agent"]!!, after).forEach { (seq, event) ->
                     send(io.ktor.sse.ServerSentEvent(data = event.toString(), id = seq.toString()))
@@ -322,7 +328,12 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/webhooks") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(service.createWebhook(principal, call.parameters["project"]!!, body.str("url")!!, body.str("secret"), body.arr("event_types").map { it.toString() }))
+            val eventTypes = body.arr("event_types").map { element ->
+                val value = element as? JsonPrimitive ?: throw PlatformException(400, "event_types must be strings")
+                require(value.isString) { "event_types must be strings" }
+                value.content
+            }
+            call.respond(service.createWebhook(principal, call.parameters["project"]!!, body.str("url")!!, body.str("secret"), eventTypes))
         }
         post("/api/v1/orgs/{org}/projects/{project}/cron-triggers") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

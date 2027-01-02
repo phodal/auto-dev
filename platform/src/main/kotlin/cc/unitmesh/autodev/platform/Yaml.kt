@@ -119,20 +119,38 @@ private fun parseYamlList(lines: List<YamlLine>, start: Int, indent: Int): Pair<
 }
 
 private fun looksLikeYamlMapEntry(text: String): Boolean {
-    val colon = text.indexOf(':')
+    val colon = indexOfUnquotedColon(text)
     return colon > 0 && (colon == text.lastIndex || text[colon + 1].isWhitespace())
 }
 
 private fun splitYamlKey(text: String): Pair<String, String> {
-    val colon = text.indexOf(':')
+    val colon = indexOfUnquotedColon(text)
     require(colon > 0) { "YAML key is required" }
     val key = unquoteYaml(text.substring(0, colon).trim())
     val rest = if (colon == text.lastIndex) "" else text.substring(colon + 1).trim()
     return key to rest
 }
 
+private fun indexOfUnquotedColon(text: String): Int {
+    var quote: Char? = null
+    for (index in text.indices) {
+        val ch = text[index]
+        if (quote != null) {
+            if (ch == quote) quote = null
+            continue
+        }
+        if (ch == '"' || ch == '\'') {
+            quote = ch
+            continue
+        }
+        if (ch == ':') return index
+    }
+    return -1
+}
+
 private fun parseYamlScalar(raw: String): JsonElement {
     val value = raw.trim()
+    if (value.startsWith("{") || value.startsWith("[")) return parseYamlFlow(value)
     if (value == "~" || value.equals("null", true)) return JsonNull
     if (value.equals("true", true)) return JsonPrimitive(true)
     if (value.equals("false", true)) return JsonPrimitive(false)
@@ -144,9 +162,119 @@ private fun parseYamlScalar(raw: String): JsonElement {
     return JsonPrimitive(value)
 }
 
+private fun parseYamlFlow(raw: String): JsonElement {
+    val parser = YamlFlowParser(raw)
+    val value = parser.parseValue()
+    parser.skipSpace()
+    require(parser.done()) { "Unexpected YAML flow content" }
+    return value
+}
+
+private class YamlFlowParser(private val text: String) {
+    private var index = 0
+    fun done() = index >= text.length
+    fun skipSpace() { while (index < text.length && text[index].isWhitespace()) index++ }
+    fun parseValue(): JsonElement {
+        skipSpace()
+        require(index < text.length) { "YAML flow value is required" }
+        return when (text[index]) {
+            '{' -> parseMap()
+            '[' -> parseList()
+            '"', '\'' -> JsonPrimitive(parseQuoted())
+            else -> parsePlain()
+        }
+    }
+    private fun parseMap(): JsonObject {
+        index++
+        val values = linkedMapOf<String, JsonElement>()
+        skipSpace()
+        if (index < text.length && text[index] == '}') { index++; return JsonObject(values) }
+        while (true) {
+            skipSpace()
+            val key = if (index < text.length && (text[index] == '"' || text[index] == '\'')) parseQuoted() else parsePlainKey()
+            skipSpace()
+            require(index < text.length && text[index] == ':') { "YAML flow map entry expected" }
+            index++
+            values[key] = parseValue()
+            skipSpace()
+            if (index < text.length && text[index] == ',') { index++; continue }
+            require(index < text.length && text[index] == '}') { "YAML flow map is not closed" }
+            index++
+            return JsonObject(values)
+        }
+    }
+    private fun parseList(): JsonArray {
+        index++
+        val values = mutableListOf<JsonElement>()
+        skipSpace()
+        if (index < text.length && text[index] == ']') { index++; return JsonArray(values) }
+        while (true) {
+            values += parseValue()
+            skipSpace()
+            if (index < text.length && text[index] == ',') { index++; continue }
+            require(index < text.length && text[index] == ']') { "YAML flow list is not closed" }
+            index++
+            return JsonArray(values)
+        }
+    }
+    private fun parseQuoted(): String {
+        val quote = text[index++]
+        val out = StringBuilder()
+        while (index < text.length) {
+            val ch = text[index++]
+            if (quote == '\'' ) {
+                if (ch == '\'') {
+                    if (index < text.length && text[index] == '\'') { out.append('\''); index++; continue }
+                    return out.toString()
+                }
+                out.append(ch)
+            } else {
+                if (ch == '"') return out.toString()
+                if (ch == '\\') {
+                    require(index < text.length) { "YAML escape is incomplete" }
+                    out.append(decodeEscape(text[index++]))
+                } else out.append(ch)
+            }
+        }
+        throw IllegalArgumentException("YAML quoted value is not closed")
+    }
+    private fun parsePlainKey(): String {
+        val start = index
+        while (index < text.length && text[index] != ':' && text[index] != ',' && text[index] != '}' && !text[index].isWhitespace()) index++
+        require(index > start) { "YAML flow key is required" }
+        return text.substring(start, index)
+    }
+    private fun parsePlain(): JsonElement {
+        val start = index
+        while (index < text.length && text[index] != ',' && text[index] != '}' && text[index] != ']') index++
+        return parseYamlScalar(text.substring(start, index).trim())
+    }
+}
+
+private fun decodeEscape(ch: Char): Char = when (ch) {
+    '\\', '"', '/' -> ch
+    'n' -> '\n'
+    't' -> '\t'
+    'r' -> '\r'
+    else -> throw IllegalArgumentException("Unsupported YAML escape")
+}
+
 private fun unquoteYaml(value: String): String {
-    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith('\'') && value.endsWith('\'')))) {
-        return value.substring(1, value.lastIndex)
+    if (value.length >= 2 && value.startsWith('\'') && value.endsWith('\'')) {
+        return value.substring(1, value.lastIndex).replace("''", "'")
+    }
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        val inner = value.substring(1, value.lastIndex)
+        val out = StringBuilder()
+        var index = 0
+        while (index < inner.length) {
+            val ch = inner[index++]
+            if (ch == '\\') {
+                require(index < inner.length) { "YAML escape is incomplete" }
+                out.append(decodeEscape(inner[index++]))
+            } else out.append(ch)
+        }
+        return out.toString()
     }
     return value
 }

@@ -12,7 +12,11 @@ class Maintenance(
 ) {
     suspend fun run(intervalMillis: Long = 1_000) {
         while (coroutineContext.isActive) {
-            runOnce()
+            try {
+                runOnce()
+            } catch (_: Exception) {
+                // Keep the maintenance loop alive when one tick fails.
+            }
             delay(intervalMillis)
         }
     }
@@ -38,12 +42,19 @@ class Maintenance(
         service.store.list("cron").filter { it.data.bool("enabled") != false && (it.data.long("next_run_at") ?: Long.MAX_VALUE) <= now }
             .forEach { cron ->
                 val projectId = cron.projectId!!
-                val principal = Principal("org", cron.orgId!!, cron.orgId, null, "admin")
-                val message = cron.data.str("message").orEmpty()
-                val agentId = cron.data.str("agent_id")
-                if (agentId != null) runtime.submit(principal, projectId, agentId, newId("req"), message, "queued")
-                else runtime.launch(principal, projectId, null, cron.data.str("profile_id"), message)
-                service.store.put("cron", cron.id, kotlinx.serialization.json.JsonObject(cron.data + ("next_run_at" to JsonPrimitive(nextCron(cron.data.str("cron")!!, cron.data.str("timezone") ?: "UTC", now)))), cron.orgId, projectId)
+                try {
+                    val principal = Principal("org", cron.orgId!!, cron.orgId, null, "admin")
+                    val message = cron.data.str("message").orEmpty()
+                    val agentId = cron.data.str("agent_id")
+                    if (agentId != null) runtime.submit(principal, projectId, agentId, newId("req"), message, "queued")
+                    else runtime.launch(principal, projectId, null, cron.data.str("profile_id"), message)
+                    service.store.put("cron", cron.id, kotlinx.serialization.json.JsonObject(cron.data + ("next_run_at" to JsonPrimitive(nextCron(cron.data.str("cron")!!, cron.data.str("timezone") ?: "UTC", now)))), cron.orgId, projectId)
+                } catch (_: Exception) {
+                    service.store.put("cron", cron.id, kotlinx.serialization.json.JsonObject(cron.data + mapOf(
+                        "enabled" to JsonPrimitive(false),
+                        "last_error" to JsonPrimitive("Cron target is unavailable"),
+                    )), cron.orgId, projectId)
+                }
             }
         service.store.list("webhook").forEach { webhook ->
             val pending = service.store.list("webhook_delivery").filter { it.data.str("webhook_id") == webhook.id && it.data.str("state") != "delivered" }

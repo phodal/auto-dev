@@ -47,10 +47,18 @@ suspend fun runDaemon(baseUrl: String, token: String, workspace: Path, allowShel
             } catch (failure: Exception) {
                 buildJsonObject { put("ok", false); put("error", failure.message ?: "daemon error") }
             }
-            client.post("$baseUrl/daemon/v1/jobs/${job.str("id")}/result") {
-                header("Authorization", "Bearer $token")
-                contentType(ContentType.Application.Json)
-                setBody(result.toString())
+            var submitted = false
+            repeat(8) {
+                if (submitted) return@repeat
+                val posted = runCatching {
+                    client.post("$baseUrl/daemon/v1/jobs/${job.str("id")}/result") {
+                        header("Authorization", "Bearer $token")
+                        contentType(ContentType.Application.Json)
+                        setBody(result.toString())
+                    }
+                }.getOrNull()
+                if (posted != null && posted.status.value in 200..299) submitted = true
+                else delay(250)
             }
         }
     } finally {
@@ -88,7 +96,18 @@ internal suspend fun executeDaemonJob(
         "search.grep" -> buildJsonObject {
             put("ok", true)
             put("lines", buildJsonArray {
-                search.grep(payload.str("path") ?: ".", GrepQuery(payload.str("pattern") ?: "", null, false, false, 0), payload.str("maxResults")?.toInt() ?: 100, context).forEach { line ->
+                search.grep(
+                    payload.str("path") ?: ".",
+                    GrepQuery(
+                        payload.str("pattern") ?: "",
+                        payload.str("glob"),
+                        payload.str("ignoreCase") == "true" || payload["ignoreCase"]?.jsonPrimitive?.content == "true",
+                        payload.str("literal") == "true" || payload["literal"]?.jsonPrimitive?.content == "true",
+                        payload.str("contextLines")?.toIntOrNull() ?: 0,
+                    ),
+                    payload.str("maxResults")?.toInt() ?: 100,
+                    context,
+                ).forEach { line ->
                     add(buildJsonObject { put("path", line.path); put("lineNumber", line.lineNumber); put("text", line.text); put("isMatch", line.isMatch) })
                 }
             })

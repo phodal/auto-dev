@@ -29,13 +29,14 @@ private val permissionModes = setOf("always_allow", "always_ask", "always_deny")
 fun compileAgentConfig(source: JsonObject): CompiledAgentConfig {
     val instruction = source.str("instruction")?.trim().orEmpty()
     require(instruction.isNotEmpty()) { "instruction is required" }
-    val model = source.obj("model") ?: error("model is required")
-    val provider = model.str("provider_config") ?: model.str("provider") ?: error("model.provider_config is required")
-    val modelName = model.str("name") ?: error("model.name is required")
+    val model = source.obj("model") ?: throw IllegalArgumentException("model is required")
+    val provider = model.str("provider_config") ?: model.str("provider")
+        ?: throw IllegalArgumentException("model.provider_config is required")
+    val modelName = model.str("name") ?: throw IllegalArgumentException("model.name is required")
     val tools = linkedMapOf<String, ToolPolicy>()
     val custom = linkedMapOf<String, JsonObject>()
     source.obj("tools")?.forEach { (name, value) ->
-        val spec = value as? JsonObject ?: JsonObject(emptyMap())
+        val spec = value as? JsonObject ?: throw IllegalArgumentException("tools.$name must be an object")
         if (spec.str("type") == "custom") custom[name] = spec
         val permission = spec.obj("permission")?.str("mode") ?: spec.str("permission") ?: defaultPermission(name)
         require(permission in permissionModes) { "Unsupported permission mode for $name" }

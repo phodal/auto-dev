@@ -1,5 +1,6 @@
 package cc.unitmesh.autodev.platform
 
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
 
@@ -15,10 +16,21 @@ object UrlPolicy {
         require(host != "localhost" && !host.endsWith(".localhost")) { "Private hosts are blocked" }
         val addresses = InetAddress.getAllByName(uri.host)
         for (address in addresses) {
-            require(!address.isAnyLocalAddress && !address.isLoopbackAddress && !address.isLinkLocalAddress &&
-                !address.isSiteLocalAddress && !address.isMulticastAddress) {
-                "Private network addresses are blocked"
-            }
+            require(!isPrivateAddress(address)) { "Private network addresses are blocked" }
         }
+    }
+
+    fun isPrivateAddress(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress || address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress
+        ) {
+            return true
+        }
+        if (address is Inet6Address) {
+            val bytes = address.address
+            // Unique local addresses fc00::/7 are not covered by isSiteLocalAddress.
+            if (bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc) return true
+        }
+        return false
     }
 }
