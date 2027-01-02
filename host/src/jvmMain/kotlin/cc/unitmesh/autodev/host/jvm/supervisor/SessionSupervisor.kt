@@ -187,10 +187,21 @@ class SessionSupervisor(
     }
 
     /** One pass is also a deterministic entry point for embedded workers and restart tests. */
-    suspend fun drainOnce(limit: Int = 32): Int {
-        var handled = 0
-        for (entry in store.dueSessions(limit)) if (dispatch(entry)) handled++
-        return handled
+    suspend fun drainOnce(limit: Int = 32, parallelism: Int = 4): Int = coroutineScope {
+        require(parallelism > 0)
+        val handled = java.util.concurrent.atomic.AtomicInteger()
+        val slots = Semaphore(parallelism)
+        store.dueSessions(limit).map { entry ->
+            async {
+                slots.acquire()
+                try {
+                    if (dispatch(entry)) handled.incrementAndGet()
+                } finally {
+                    slots.release()
+                }
+            }
+        }.awaitAll()
+        handled.get()
     }
 
     /** A bad binding or a lost lease must not kill other sessions or starve later pages. */
@@ -306,12 +317,9 @@ class SessionSupervisor(
             return
         }
         factory.resolve(spec).use { capabilities ->
-            if (!session.canRecover(previous, capabilities.tools)) {
-                val leftoversAudited = store.hasUnconfirmedReceipt(id) && !store.hasBlockingUnconfirmedReceipt(id)
-                if (!leftoversAudited) {
-                    workflow.unknown(work)
-                    return
-                }
+            if (!session.canRecover(previous, capabilities.tools, store.auditedCallIds(id))) {
+                workflow.unknown(work)
+                return
             }
             val runtime = DurableRuntime(store, session.lease).forDelivery(request)
             runtime.cancelRequested = { store.isCancelSignaled(id, request) }
@@ -420,10 +428,17 @@ class SessionSupervisor(
 }
 
 /** Check the signed, final arguments of interrupted effects before allowing any further model request. */
-private suspend fun DurableSession.canRecover(previous: JsonObject?, tools: List<Registration>): Boolean {
+private suspend fun DurableSession.canRecover(
+    previous: JsonObject?,
+    tools: List<Registration>,
+    auditedCalls: Set<String> = emptySet(),
+): Boolean {
     val id = binding.sessionId
     val unfinished = store.unfinishedTasks(id).filter { it.kind == TaskKind.TOOL_CALL && it.replay == ReplayPolicy.AT_MOST_ONCE }
-    if (previous == null) return unfinished.isEmpty()
+    if (previous == null) {
+        // A new turn may proceed only when every leftover write belongs to an audited call.
+        return unfinished.all { task -> task.id in auditedCalls && auditedReceiptPresent(task.id, auditedCalls) }
+    }
     val attempt = previous.string("attemptId") ?: return false
     val messages = manager.buildSessionContext().messages.map(::Message)
     val last = messages.indexOfLast { it.role == "assistant" }
@@ -444,8 +459,19 @@ private suspend fun DurableSession.canRecover(previous: JsonObject?, tools: List
         if (task.checkpoint != args) return false
         val op = Operation(binding, OperationKey(id, STABLE_OPERATION_ATTEMPT, call.id),
             call.name, registration.version, registration.effect, args)
-        if (receipts.lookup(op) !is Receipt.Completed) return false
+        if (receipts.lookup(op) !is Receipt.Completed) {
+            if (call.id in auditedCalls && auditedReceiptPresent(call.id, auditedCalls)) {
+                confirmed += call.id
+                continue
+            }
+            return false
+        }
         confirmed += call.id
     }
-    return unfinished.all { it.id in confirmed }
+    return unfinished.all { it.id in confirmed || (it.id in auditedCalls && auditedReceiptPresent(it.id, auditedCalls)) }
+}
+
+private suspend fun DurableSession.auditedReceiptPresent(callId: String, auditedCalls: Set<String>): Boolean {
+    if (callId !in auditedCalls) return false
+    return store.listReceipts(binding.sessionId).any { it.callId == callId }
 }
