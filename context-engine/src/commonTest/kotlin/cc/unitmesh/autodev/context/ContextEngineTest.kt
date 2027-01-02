@@ -29,6 +29,17 @@ class ContextEngineTest {
     )
 
     @Test
+    fun memoraQueryKeepsHanUnigramsAndPorterStems() {
+        val query = memoraQuery("浏览器里查看 installed executables")
+        assertTrue("浏" in query, query.toString())
+        assertTrue("浏览" in query, query.toString())
+        assertTrue("execut" in query, query.toString())
+        assertTrue("的" !in query, query.toString())
+        assertEquals("assembl", porter("assembled"))
+        assertEquals("discov", porter("discovering"))
+    }
+
+    @Test
     fun javascriptClassAndMethodAreIndexed() {
         val symbols = extractSymbols(
             "pay.js",

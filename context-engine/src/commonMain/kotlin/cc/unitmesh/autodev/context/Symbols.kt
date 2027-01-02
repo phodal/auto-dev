@@ -22,7 +22,10 @@ private fun qualify(scopes: List<Scope>, name: String): String =
 private fun span(path: String, lines: List<String>, name: String, start: Int, end: Int, kind: String = "function"): SymbolSpan {
     val from = start.coerceIn(1, lines.size.coerceAtLeast(1))
     val to = end.coerceIn(from, lines.size.coerceAtLeast(from))
-    return SymbolSpan(name, path, from, to, lines.getOrNull(from - 1).orEmpty().trim(), name.substringAfterLast("::"), kind)
+    val bare = name.substringAfterLast("::")
+    val marked = lines.getOrNull(from - 2)?.contains("#[test") == true || lines.getOrNull(from - 1)?.contains("#[test") == true
+    val isTest = marked || bare.startsWith("test_") || bare.endsWith("_test") || classify(path) == FileKind.TEST
+    return SymbolSpan(name, path, from, to, lines.getOrNull(from - 1).orEmpty().trim(), bare, kind, isTest)
 }
 
 private fun rustSymbols(path: String, lines: List<String>): List<SymbolSpan> {
