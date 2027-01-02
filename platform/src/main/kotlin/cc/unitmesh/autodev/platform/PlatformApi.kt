@@ -161,6 +161,23 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             val body = call.receive<JsonObject>()
             call.respond(service.createProfile(principal, call.parameters["project"]!!, body.str("name")!!, body.str("config_id")!!))
         }
+        post("/api/v1/orgs/{org}/projects/{project}/agent-profiles/{profile}/config") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(service.advanceProfile(principal, call.parameters["profile"]!!, call.receive<JsonObject>().str("config_id")!!))
+        }
+        get("/api/v1/orgs/{org}/members") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(JsonArray(service.store.list("member", principal.orgId).map { it.data }))
+        }
+        get("/api/v1/orgs/{org}/usage") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            call.respond(JsonArray(service.store.list("usage", principal.orgId).map { it.data }))
+        }
+        get("/api/v1/orgs/{org}/skills/{id}/revisions") {
+            val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
+            service.owned(principal, "skill", call.parameters["id"]!!)
+            call.respond(JsonArray(service.store.list("skill_revision", principal.orgId).filter { it.data.str("id") == call.parameters["id"] }.map { it.data }))
+        }
         post("/api/v1/orgs/{org}/projects/{project}/agents") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
@@ -174,7 +191,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text")!!, body.str("delivery_mode") ?: "queued", body.obj("actor")))
+            call.respond(runtime.submit(principal, call.parameters["project"]!!, call.parameters["agent"]!!, body.str("request_id") ?: newId("req"), body.str("text") ?: "", body.str("delivery_mode") ?: "queued", body.obj("actor"), body.arr("attachments").map { it.jsonObject }))
         }
         get("/api/v1/orgs/{org}/projects/{project}/agents/{agent}/inputs/backlog") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

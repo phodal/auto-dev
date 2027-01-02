@@ -55,7 +55,9 @@ export AUTODEV4_MACHINE_TOKEN='mdt_...'
 
 ## 工具与权限
 
-Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。
+Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。超过 50KB 的抓取结果会存成 artifact，并返回预览。
+
+一个 Agent 可以绑定多台机器。`machine_sources` 里的自带机器和机器池必须先 grant 给项目。`switch_machine` 切换当前机器；目标离线时显式失败。输入可以带图片或其他附件，平台把它们存成 artifact，并在提示中给出引用。
 
 自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
 

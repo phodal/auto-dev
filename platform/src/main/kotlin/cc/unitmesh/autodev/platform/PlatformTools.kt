@@ -36,7 +36,7 @@ class PlatformTools(
         add("web_fetch", Effect.READ, platformTool("web_fetch", "Fetch a public HTTP URL as text") { args ->
             val url = args.str("url") ?: error("url is required")
             val (status, body) = http.get(url)
-            "HTTP $status\n${body.take(16_384)}"
+            runtime.overflow(agent, "web_fetch.txt", "HTTP $status\n$body")
         })
         add("web_search", Effect.READ, platformTool("web_search", "Search the public web") { args ->
             val query = args.str("query") ?: error("query is required")
@@ -83,6 +83,9 @@ class PlatformTools(
         })
         add("inspect_machine", Effect.READ, platformTool("inspect_machine", "Inspect one bound machine") { args ->
             runtime.inspectMachine(agent, args.str("machine_id")).toString()
+        })
+        add("switch_machine", Effect.WRITE, platformTool("switch_machine", "Switch the agent's current machine") { args ->
+            runtime.switchMachine(agent, args.str("machine_id") ?: error("machine_id is required")).toString()
         })
         add("create_machine", Effect.WRITE, platformTool("create_machine", "Create a pool machine") { args ->
             runtime.createPoolMachine(agent, args.str("machine_pool_id")).toString()

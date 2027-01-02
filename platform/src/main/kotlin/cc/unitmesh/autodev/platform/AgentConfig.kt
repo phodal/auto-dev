@@ -47,7 +47,7 @@ fun compileAgentConfig(source: JsonObject): CompiledAgentConfig {
     val machines = source.arr("machine_sources").map { it.jsonObject }
     if (machines.isNotEmpty()) {
         listOf("run_command", "read_process", "write_process", "watch_process", "stop_process", "list_processes",
-            "list_machines", "inspect_machine").forEach { name ->
+            "list_machines", "inspect_machine", "switch_machine").forEach { name ->
             tools.putIfAbsent(name, ToolPolicy(true, if (name == "run_command" || name == "write_process") "always_ask" else "always_allow", false))
         }
     }

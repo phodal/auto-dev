@@ -44,6 +44,7 @@ class PlatformRuntime(
         val compiled = compileAgentConfig(parseConfigSource(config.data.str("source")!!, config.data.str("source_format") ?: "json"))
         enforceBudget(principal.orgId!!, projectId)
         val agentId = newId("agt")
+        enforceGrants(principal, projectId, compiled)
         val workspace = bindWorkspace(principal, projectId, agentId, compiled)
         val data = buildJsonObject {
             put("id", agentId)
@@ -57,18 +58,26 @@ class PlatformRuntime(
             put("parent_agent_id", null as String?)
             actor?.let { put("actor", it) }
         }
-        service.store.put("agent", agentId, data, principal.orgId, projectId)
+        val currentMachine = service.store.get("agent", agentId)?.data?.str("current_machine_id")
+        service.store.put("agent", agentId, if (currentMachine == null) data else JsonObject(data + ("current_machine_id" to JsonPrimitive(currentMachine))), principal.orgId, projectId)
         supervisor.provision(
             SessionSpec(agentId, principal.userId ?: principal.id, "machine", workspace.toString(), "1", compiled.provider, config.id)
         )
         if (message.isNotBlank()) submit(principal, projectId, agentId, newId("req"), message, "queued")
         event(projectId, agentId, "agent_created", data)
+        recordUsage(principal.orgId!!, projectId, agentId, 0.001)
         return service.store.get("agent", agentId)!!.data
     }
 
-    suspend fun submit(principal: Principal, projectId: String, agentId: String, requestId: String, text: String, mode: String, actor: JsonObject? = null): JsonObject {
+    suspend fun submit(principal: Principal, projectId: String, agentId: String, requestId: String, text: String, mode: String, actor: JsonObject? = null, attachments: List<JsonObject> = emptyList()): JsonObject {
         val agent = agent(principal, projectId, agentId)
-        val payload = if (actor == null) text else "[${actor.str("display_name") ?: actor.str("provider_user_id")}] $text"
+        val imageNotes = attachments.map { attachment ->
+            val bytes = java.util.Base64.getDecoder().decode(attachment.str("content_base64") ?: "")
+            val id = putArtifact(agent, attachment.str("name") ?: "attachment", bytes, attachment.str("content_type") ?: "application/octet-stream")
+            "[attachment $id ${attachment.str("name") ?: "file"} ${attachment.str("content_type") ?: ""}]"
+        }
+        val spoken = (listOf(text) + imageNotes).filter { it.isNotBlank() }.joinToString("\n")
+        val payload = if (actor == null) spoken else "[${actor.str("display_name") ?: actor.str("provider_user_id")}] $spoken"
         if (mode == "steering") {
             service.store.put("steer", requestId, jsonOf("agent_id" to agentId, "text" to payload, "state" to "queued"), agent.orgId, projectId)
         }
@@ -77,6 +86,7 @@ class PlatformRuntime(
         service.store.put("input", requestId, jsonOf("id" to requestId, "agent_id" to agentId, "text" to payload, "mode" to mode, "state" to "queued"), agent.orgId, projectId)
         event(projectId, agentId, "agent_input", jsonOf("request_id" to requestId, "text" to payload, "mode" to mode, "actor" to actor))
         exportTrace(agentId)
+        recordUsage(agent.orgId!!, projectId, agentId, 0.001)
         return jsonOf("request_id" to view.requestId, "status" to view.status, "agent_id" to agentId)
     }
 
@@ -314,7 +324,12 @@ class PlatformRuntime(
     fun mcpTools(agent: Record, server: String, config: JsonObject): List<cc.unitmesh.autodev.agent.AgentTool> {
         val url = config.str("url") ?: return emptyList()
         return listOf(platformTool("mcp__${server}__proxy", "Call MCP server $server") { args ->
-            val token = config.obj("auth")?.str("secret_id")?.let { service.secretValue(agent.orgId!!, it) }
+            val auth = config.obj("auth")
+            val secretId = auth?.str("secret_id")
+            val raw = secretId?.let { service.secretValue(agent.orgId!!, it) }
+            val token = if (auth?.str("type") == "oauth" && raw != null) {
+                runCatching { platformJson.parseToJsonElement(raw).jsonObject.str("access_token") }.getOrNull() ?: raw
+            } else raw
             val headers = if (token == null) emptyMap() else mapOf("Authorization" to "Bearer $token")
             val body = buildJsonObject {
                 put("jsonrpc", "2.0"); put("id", 1); put("method", args.str("method") ?: "tools/call")
@@ -368,31 +383,82 @@ class PlatformRuntime(
     }
 
     private fun bindWorkspace(principal: Principal, projectId: String, agentId: String, compiled: CompiledAgentConfig): Path {
-        val source = compiled.machines.firstOrNull()
-        val machine = when {
-            source?.str("machine_name") != null -> service.store.list("machine", principal.orgId).first { it.data.str("name") == source.str("machine_name") }
-            source?.str("machine_pool_name") != null -> {
-                val pool = service.store.list("pool", principal.orgId).first { it.data.str("name") == source.str("machine_pool_name") }
-                val created = createPoolMachine(
-                    Record("agent", agentId, principal.orgId, projectId, jsonOf("id" to agentId), 0),
-                    pool.id,
-                )
-                service.store.get("machine", created.str("id")!!)!!
-            }
-            else -> {
-                val workspace = service.dataDir.resolve("workspaces").resolve(agentId)
-                Files.createDirectories(workspace)
-                val id = newId("mch")
-                val data = jsonOf("id" to id, "name" to id, "source_kind" to "local", "workspace" to workspace.toString(), "lifecycle_state" to "active")
-                service.store.put("machine", id, data, principal.orgId)
-                service.store.get("machine", id)!!
+        val agent = Record("agent", agentId, principal.orgId, projectId, jsonOf("id" to agentId), 0)
+        val bound = mutableListOf<Record>()
+        if (compiled.machines.isEmpty()) {
+            val workspace = service.dataDir.resolve("workspaces").resolve(agentId)
+            Files.createDirectories(workspace)
+            val id = newId("mch")
+            val data = jsonOf("id" to id, "name" to id, "source_kind" to "local", "workspace" to workspace.toString(), "lifecycle_state" to "active")
+            service.store.put("machine", id, data, principal.orgId)
+            bound += service.store.get("machine", id)!!
+        } else {
+            for (source in compiled.machines) {
+                val machine = when {
+                    source.str("machine_name") != null -> service.store.list("machine", principal.orgId).first { it.data.str("name") == source.str("machine_name") }
+                    source.str("machine_pool_name") != null -> {
+                        val pool = service.store.list("pool", principal.orgId).first { it.data.str("name") == source.str("machine_pool_name") }
+                        val created = createPoolMachine(agent, pool.id)
+                        service.store.get("machine", created.str("id")!!)!!
+                    }
+                    else -> error("machine_sources entries need machine_name or machine_pool_name")
+                }
+                bound += machine
             }
         }
-        if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machine.id)) {
-            throw PlatformException(409, "Machine ${machine.id} is offline")
+        val current = bound.first()
+        if (current.data.str("source_kind") == "byo" && !service.machines.isOnline(current.id)) {
+            throw PlatformException(409, "Machine ${current.id} is offline")
         }
-        bind(Record("agent", agentId, principal.orgId, projectId, jsonOf("id" to agentId), 0), machine.id)
-        return Path.of(machine.data.str("workspace") ?: service.dataDir.resolve("workspaces").resolve(agentId).toString()).also { Files.createDirectories(it) }
+        bound.forEach { bind(agent, it.id) }
+        service.store.put("agent", agentId, jsonOf("id" to agentId, "current_machine_id" to current.id), principal.orgId, projectId)
+        return Path.of(current.data.str("workspace") ?: service.dataDir.resolve("workspaces").resolve(agentId).toString()).also { Files.createDirectories(it) }
+    }
+
+    fun switchMachine(agent: Record, machineId: String): JsonObject {
+        val bound = listMachines(agent).any { it.str("machine_id") == machineId }
+        if (!bound) throw PlatformException(404, "Machine is not bound")
+        val machine = service.store.get("machine", machineId) ?: throw PlatformException(404, "Machine not found")
+        if (machine.data.str("source_kind") == "byo" && !service.machines.isOnline(machineId)) {
+            throw PlatformException(409, "Machine $machineId is offline")
+        }
+        service.store.put("agent", agent.id, JsonObject(agent.data + ("current_machine_id" to JsonPrimitive(machineId))), agent.orgId, agent.projectId)
+        return jsonOf("machine_id" to machineId, "connection_state" to "online")
+    }
+
+    fun overflow(agent: Record, name: String, text: String, limit: Int = 50_000): String {
+        if (text.length <= limit) return text
+        val id = putArtifact(agent, name, text.toByteArray(), "text/plain")
+        return text.take(8_192) + "\n[truncated artifact /artifacts/$id size=${text.length}]"
+    }
+
+    private fun enforceGrants(principal: Principal, projectId: String, compiled: CompiledAgentConfig) {
+        val provider = service.store.list("provider", principal.orgId).firstOrNull { it.data.str("name") == compiled.provider }
+        if (provider != null && !service.granted(projectId, "provider", provider.id) && provider.projectId != projectId) {
+            throw PlatformException(403, "Model provider is not granted to this project")
+        }
+        compiled.machines.forEach { source ->
+            source.str("machine_name")?.let { name ->
+                val machine = service.store.list("machine", principal.orgId).firstOrNull { it.data.str("name") == name }
+                    ?: throw PlatformException(404, "Machine $name not found")
+                if (!service.granted(projectId, "machine", machine.id)) throw PlatformException(403, "Machine $name is not granted to this project")
+            }
+            source.str("machine_pool_name")?.let { name ->
+                val pool = service.store.list("pool", principal.orgId).firstOrNull { it.data.str("name") == name }
+                    ?: throw PlatformException(404, "Machine pool $name not found")
+                if (!service.granted(projectId, "pool", pool.id)) throw PlatformException(403, "Machine pool $name is not granted to this project")
+            }
+        }
+    }
+
+    private fun recordUsage(orgId: String, projectId: String, agentId: String, amount: Double) {
+        val id = "usage-$agentId"
+        val current = service.store.get("usage", id)?.data?.str("amount")?.toDoubleOrNull() ?: 0.0
+        service.store.put("usage", id, jsonOf("id" to id, "agent_id" to agentId, "project_id" to projectId, "amount" to (current + amount).toString()), orgId, projectId)
+        service.store.list("budget", orgId).forEach { budget ->
+            val usage = (budget.data.str("usage")?.toDoubleOrNull() ?: 0.0) + amount
+            service.store.put("budget", budget.id, JsonObject(budget.data + ("usage" to JsonPrimitive(usage.toString()))), orgId)
+        }
     }
 
     private fun bind(agent: Record, machineId: String) {
@@ -403,8 +469,9 @@ class PlatformRuntime(
     private fun environment(spec: SessionSpec, agent: Record, compiled: CompiledAgentConfig) =
         machineEnv(
             spec.target,
-            service.store.list("binding", projectId = agent.projectId).first { it.data.str("agent_id") == agent.id }
-                .let { service.store.get("machine", it.data.str("machine_id")!!)!! },
+            (agent.data.str("current_machine_id")
+                ?: service.store.list("binding", projectId = agent.projectId).first { it.data.str("agent_id") == agent.id }.data.str("machine_id"))
+                .let { service.store.get("machine", it!!)!! },
             compiled.tools["run_command"]?.enabled == true || compiled.tools["bash"]?.enabled == true,
         )
 
