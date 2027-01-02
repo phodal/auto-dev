@@ -2,6 +2,7 @@
 
 package cc.unitmesh.autodev.host.jvm
 
+import cc.unitmesh.autodev.agent.AgentState
 import cc.unitmesh.autodev.ai.*
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.coding.CompactionPolicy
@@ -11,6 +12,7 @@ import cc.unitmesh.autodev.coding.nested.NestedToolCallRunner
 import cc.unitmesh.autodev.coding.isVirtualModel
 import cc.unitmesh.autodev.coding.prompt.BuildSystemPromptOptions
 import cc.unitmesh.autodev.coding.prompt.PromptContextFile
+import cc.unitmesh.autodev.coding.prompt.SystemPromptPresentation
 import cc.unitmesh.autodev.coding.prompt.buildSystemPromptSections
 import cc.unitmesh.autodev.coding.resources.*
 import cc.unitmesh.autodev.coding.tools.*
@@ -30,7 +32,7 @@ import java.nio.file.Path
 import java.text.Normalizer
 import kotlin.uuid.Uuid
 
-private class LocalResources(root: Path) : ResourceSource {
+internal class LocalResources(root: Path) : ResourceSource {
     private val workspace = JvmWorkspace(root)
     private fun checked(path: String): Path {
         require(workspace.real.toRealPath() == workspace.real) { "Workspace root changed" }
@@ -103,9 +105,18 @@ class LocalCodingAgent private constructor(
     private val skills: List<Skill>,
     private val templates: List<PromptTemplate>,
     val diagnostics: List<ResourceDiagnostic>,
-    private val codeModeEngine: QuickJsCodeModeEngine? = null
+    private val codeModeEngine: QuickJsCodeModeEngine? = null,
+    private val harness: ExecutionHarness? = null,
+    private val promptSections: (AgentState) -> JsonObject,
+    private val snapshotMode: HarnessMode,
+    private val skillText: (Skill) -> String,
 ) : AutoCloseable {
     val sessionId get() = runtime.binding.sessionId
+
+    /** Effective section names, tool names and skill digests. Omits source text, paths and credentials. */
+    fun harnessSnapshot(): JsonObject = buildHarnessSnapshot(
+        runtime.state, promptSections(runtime.state), skills, snapshotMode, harness, skillText,
+    )
 
     /** Read the selected branch in journal order, without running historical tool calls. */
     fun conversation(): List<Message> {
@@ -153,17 +164,30 @@ class LocalCodingAgent private constructor(
             storage: SessionStorage = SessionStorage.FILES,
             executionEnvFactory: ExecutionEnvFactory = LocalJvmExecutionEnvFactory,
             codeMode: Boolean = false,
+            harnessDir: Path? = null,
         ): LocalCodingAgent {
             require(pluginGrants.all { effects.containsAll(it.tools.values) }) {
                 "A plugin cannot expand the host's enabled effects"
             }
             val root = workspace.toRealPath()
             require(Files.isDirectory(root))
+            val harness = harnessDir?.let { loadExecutionHarness(it, root) }
             val binding = ExecutionBinding(principal, sessionId, target, root.toString())
-            val executionEnv = kotlinx.coroutines.runBlocking { executionEnvFactory.create(binding) }
-            val resources = ResourceLoader(LocalResources(root), binding.workspace, configDir = ".autodev3")
+            val baseEnv = kotlinx.coroutines.runBlocking { executionEnvFactory.create(binding) }
             val readResources = loadProjectResources && Effect.READ in effects
-            val skills = resources.loadSkills(includeDefaults = readResources)
+            val skillMap = if (harness != null && readResources) harness.skillFiles else emptyMap()
+            val executionEnv = if (harness == null) baseEnv else OverlayExecutionEnv(
+                baseEnv, HarnessFileOperations(baseEnv.files, skillMap),
+            )
+            val workspaceFiles = LocalResources(root)
+            val resourceFiles = if (harness == null) workspaceFiles else HarnessResources(workspaceFiles, skillMap)
+            val resources = ResourceLoader(resourceFiles, binding.workspace, configDir = ".autodev3")
+            val discovered = resources.loadSkills(includeDefaults = readResources && harness == null)
+            val skills = when {
+                harness == null -> discovered
+                readResources -> LoadSkillsResult(harness.skills, discovered.diagnostics)
+                else -> LoadSkillsResult(emptyList(), discovered.diagnostics)
+            }
             val prompts = resources.loadPromptTemplates(includeDefaults = readResources)
             val sources = if (readResources && loadProjectContext) loadWorkspacePromptSources(root) else null
             val directory = when (storage) {
@@ -221,33 +245,46 @@ class LocalCodingAgent private constructor(
                         "1"
                     )
                 }
+                val custom = systemPrompt ?: if (harness != null) harness.customPrompt else sources?.systemPrompt
+                val snapshotMode = if (!custom.isNullOrEmpty()) HarnessMode.CUSTOM else HarnessMode.DEFAULT
+                val sections = { state: AgentState ->
+                    buildSystemPromptSections(BuildSystemPromptOptions(
+                        cwd = binding.workspace,
+                        selectedTools = state.tools.map { it.name },
+                        toolSnippets = state.tools.associate {
+                            it.name to (builtinContributions[it.name]?.snippet ?: it.declaration.description)
+                        },
+                        toolGuidelines = state.tools.associate { tool ->
+                            val fallback = builtinContributions[tool.name]?.guidelines.orEmpty()
+                            tool.name to (harness?.guidelinesFor(tool.name, fallback) ?: fallback)
+                        },
+                        skills = skills.skills,
+                        model = state.model,
+                        customPrompt = custom,
+                        appendSystemPrompt = harness?.addendum ?: sources?.appendSystemPrompt?.joinToString("\n\n").orEmpty(),
+                        contextFiles = sources?.agentsFiles.orEmpty().map { PromptContextFile(it.path, it.content) },
+                        presentation = harness?.presentation() ?: SystemPromptPresentation(),
+                        sections = buildMap {
+                            harness?.guardrails?.takeIf { it.isNotBlank() }?.let { put("guardrails", it) }
+                            harness?.memory?.takeIf { it.isNotBlank() }?.let { put("memory", it) }
+                        },
+                    ))
+                }
                 host = ExecutionHost(
                     binding, directory.manager, model, stream, registrations, authorizer,
                     directory.receipts, options = modelOptions, thinkingLevel = thinkingLevel,
                     compaction = compaction, automaticCompaction = automaticCompaction, retryPolicy = retryPolicy,
                     sessionHooks = sessionHooks, pluginGrants = pluginGrants, nestedCalls = nested,
                     modelTargets = modelTargets, durable = directory.durable, executionEnv = executionEnv,
-                    systemSections = { state ->
-                        buildSystemPromptSections(BuildSystemPromptOptions(
-                            cwd = binding.workspace,
-                            selectedTools = state.tools.map { it.name },
-                            toolSnippets = state.tools.associate {
-                                it.name to (builtinContributions[it.name]?.snippet ?: it.declaration.description)
-                            },
-                            toolGuidelines = state.tools.associate { it.name to builtinContributions[it.name]?.guidelines.orEmpty() },
-                            skills = skills.skills,
-                            model = state.model,
-                            customPrompt = systemPrompt ?: sources?.systemPrompt,
-                            appendSystemPrompt = sources?.appendSystemPrompt?.joinToString("\n\n").orEmpty(),
-                            contextFiles = sources?.agentsFiles.orEmpty().map { PromptContextFile(it.path, it.content) }
-                        ))
-                    }
+                    systemSections = sections,
                 )
                 return LocalCodingAgent(
                     host, directory, directory.durable, resources, skills.skills, prompts.templates,
                     skills.diagnostics + prompts.diagnostics,
-                    engine
-                )
+                    engine, harness, sections, snapshotMode,
+                ) { skill ->
+                    resourceFiles.read(skill.filePath)
+                }
             } catch (e: Throwable) {
                 directory.close()
                 engine?.close()

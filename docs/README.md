@@ -21,6 +21,7 @@
 | 文档 | 内容 |
 |---|---|
 | [架构设计](ARCHITECTURE.md) | 模块边界、执行顺序、授权与回执 |
+| [两层 Harness 演进](HARNESS-EVOLUTION.md) | 导出、挂载、隔离探测、领域经验库及独立对照 |
 | [检查命令](CHECKS.md) | 对当前 Git 工作区运行 Node 测试并核对版本 |
 | [云端会话与工作流](CLOUD-RUNTIME.md) | 异步受理、请求审批、跨进程恢复与 oMLX 验证 |
 | [托管 Agent 平台](PLATFORM.md) | 组织、机器、工具审批、事件流与自托管入口 |
