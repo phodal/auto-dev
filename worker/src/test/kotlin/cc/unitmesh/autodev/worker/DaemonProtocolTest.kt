@@ -1,0 +1,118 @@
+package cc.unitmesh.autodev.worker
+
+import cc.unitmesh.autodev.host.jvm.JvmFileOperations
+import cc.unitmesh.autodev.host.jvm.JvmProcessOperations
+import cc.unitmesh.autodev.host.jvm.JvmSearchOperations
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.request.header
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class DaemonProtocolTest {
+    @Test fun daemonMainRequiresTokenAndWorkspace() {
+        val workspace = Files.createTempDirectory("autodev-daemon-main")
+        val missingToken = runDaemonMain(workspace, token = null)
+        assertTrue(missingToken.first != 0)
+        assertTrue(missingToken.second.contains("AUTODEV4_MACHINE_TOKEN"))
+        val missingWorkspace = runDaemonMain(workspace = null, token = "mdt_fixture")
+        assertTrue(missingWorkspace.first != 0)
+        assertTrue(missingWorkspace.second.contains("workspace"))
+    }
+
+    @Test fun daemonExecutesFileSearchAndProcessJobs() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon")
+        val files = JvmFileOperations(workspace)
+        val search = JvmSearchOperations(workspace)
+        val process = JvmProcessOperations(workspace)
+        executeDaemonJob("files.write", buildJsonObject { put("path", "note.txt"); put("content", "daemon-ok") }, files, search, process)
+        val read = executeDaemonJob("files.read", buildJsonObject { put("path", "note.txt") }, files, search, process)
+        assertEquals("daemon-ok", read["content"]!!.jsonPrimitive.content)
+        val listed = executeDaemonJob("search.list", buildJsonObject { put("path", ".") }, files, search, process)
+        assertTrue(listed.toString().contains("note.txt"))
+        val ran = executeDaemonJob("process.run", buildJsonObject { put("command", "echo shell-ok") }, files, search, process)
+        assertTrue(ran["output"]!!.jsonPrimitive.content.contains("shell-ok"))
+    }
+
+    @Test fun daemonDialsOutPollsJobsAndPostsResults() = runBlocking {
+        val workspace = Files.createTempDirectory("autodev-daemon-outbound")
+        val token = "mdt_outbound_fixture"
+        val connected = AtomicBoolean(false)
+        val results = ConcurrentLinkedQueue<String>()
+        val pending = ConcurrentLinkedQueue<String>()
+        pending += """{"id":"job1","kind":"files.write","payload":{"path":"from-daemon.txt","content":"outbound-ok"}}"""
+        val server = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
+            routing {
+                post("/daemon/v1/connect") {
+                    assertEquals("Bearer $token", call.request.header("Authorization"))
+                    connected.set(true)
+                    call.respondText("""{"machine_id":"mch","poll_seconds":1}""", ContentType.Application.Json)
+                }
+                post("/daemon/v1/poll") {
+                    val job = pending.poll()
+                    if (job == null) call.respond(HttpStatusCode.NoContent) else call.respondText(job, ContentType.Application.Json)
+                }
+                post("/daemon/v1/jobs/{id}/result") {
+                    results += call.receiveText()
+                    call.respond(HttpStatusCode.NoContent)
+                }
+            }
+        }
+        server.start(wait = false)
+        val port = server.engine.resolvedConnectors().single().port
+        val daemon = async { runDaemon("http://127.0.0.1:$port", token, workspace, allowShell = false) }
+        try {
+            val deadline = System.currentTimeMillis() + 8_000
+            while (System.currentTimeMillis() < deadline && (results.isEmpty() || !Files.exists(workspace.resolve("from-daemon.txt")))) {
+                delay(50)
+            }
+            assertTrue(connected.get())
+            assertEquals("outbound-ok", Files.readString(workspace.resolve("from-daemon.txt")))
+            val result = Json.parseToJsonElement(results.first()).jsonObject
+            assertEquals("true", result["ok"]!!.jsonPrimitive.content)
+        } finally {
+            daemon.cancelAndJoin()
+            server.stop(100, 1_000)
+        }
+    }
+}
+
+private fun runDaemonMain(workspace: Path?, token: String?): Pair<Int, String> {
+    val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+    val command = mutableListOf(java, "-cp", System.getProperty("java.class.path"), "cc.unitmesh.autodev.worker.DaemonMainKt")
+    if (workspace != null) {
+        command += listOf("--workspace", workspace.toString())
+    }
+    val log = Files.createTempFile("autodev-daemon-main", ".log")
+    val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
+        if (token == null) environment().remove("AUTODEV4_MACHINE_TOKEN") else environment()["AUTODEV4_MACHINE_TOKEN"] = token
+    }.start()
+    val finished = process.waitFor(8, TimeUnit.SECONDS)
+    if (!finished) {
+        process.destroyForcibly()
+        return 124 to "timeout"
+    }
+    return process.exitValue() to Files.readString(log)
+}

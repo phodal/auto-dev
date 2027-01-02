@@ -1,0 +1,16 @@
+{
+  "instruction": "You are an engineering assistant. Use your machine to inspect the workspace and answer clearly.",
+  "model": {
+    "provider_config": "local",
+    "name": "faux-1"
+  },
+  "tools": {
+    "read": {},
+    "ls": {},
+    "grep": {},
+    "ask_question": {},
+    "web_fetch": {
+      "permission": { "mode": "always_ask" }
+    }
+  }
+}

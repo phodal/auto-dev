@@ -33,4 +33,7 @@ interface SessionInboxStore : DurableStore {
     /** Candidates are advisory. Re-read [dueHead] under a new lease before dispatch. */
     suspend fun dueSessions(limit: Int, afterPosition: Long = 0): List<InboxEntry>
     suspend fun dueHead(lease: SessionLease): InboxEntry?
+    /** Persist a cancel request without taking the execution lease. Idempotent for the same request. */
+    suspend fun signalCancel(sessionId: String, requestId: String)
+    suspend fun isCancelSignaled(sessionId: String, requestId: String): Boolean
 }

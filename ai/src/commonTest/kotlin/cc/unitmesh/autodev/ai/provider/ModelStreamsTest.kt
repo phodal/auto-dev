@@ -59,6 +59,7 @@ class ModelStreamsTest {
             "openai-completions" to "/chat/completions", "openai-responses" to "/responses",
             "anthropic-messages" to "/messages", "mistral-conversations" to "/chat/completions",
             "pi-messages" to "/messages", "openai-codex-responses" to "/codex/responses",
+            "google-generative" to "/models/test:generateContent",
         )
         assertEquals(expected.keys, ModelProtocol.entries.map { it.api }.toSet())
         for ((api, path) in expected) {

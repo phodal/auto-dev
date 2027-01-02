@@ -28,6 +28,7 @@ class MemoryDurableStore(
         val documents = mutableMapOf<DocumentRef, JsonObject>()
         val submissions = mutableMapOf<String, JsonObject>()
         val inbox = linkedMapOf<String, InboxEntry>()
+        val cancels = mutableSetOf<String>()
         fun head() = inbox.values.firstOrNull { !it.finished }
     }
 
@@ -96,6 +97,18 @@ class MemoryDurableStore(
 
     override suspend fun dueHead(lease: SessionLease) = mutex.withLock {
         writable(lease).head()?.takeIf { it.dueAtMillis != null && it.dueAtMillis <= nowMillis() }
+    }
+
+    override suspend fun signalCancel(sessionId: String, requestId: String) = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        require(sessionId.isNotBlank() && requestId.isNotBlank())
+        val session = checkNotNull(sessions[sessionId]) { "Session not found" }
+        session.cancels += requestId
+    }
+
+    override suspend fun isCancelSignaled(sessionId: String, requestId: String) = mutex.withLock {
+        check(!closed) { "Durable store is closed" }
+        sessions[sessionId]?.cancels?.contains(requestId) == true
     }
 
     override suspend fun acquire(sessionId: String, owner: String, ttlMillis: Long): SessionLease = mutex.withLock {

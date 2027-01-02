@@ -30,6 +30,7 @@ class SessionSupervisor(
     val store: SessionInboxStore,
     private val factory: HostFactory,
     private val ttlMillis: Long = DEFAULT_LEASE_TTL_MILLIS,
+    private val leaseHeartbeat: Boolean = true,
 ) {
     init { require(ttlMillis > 0) }
 
@@ -88,6 +89,90 @@ class SessionSupervisor(
             submitted?.string("attemptId"), state?.untilMillis, answer)
     }
 
+    /**
+     * Cancel the observed request. A late completion cannot overwrite the terminal checkpoint.
+     * In-flight AT_MOST_ONCE work stays UNKNOWN instead of being treated as a clean cancel.
+     */
+    suspend fun cancel(sessionId: String, principal: String, requestId: String): SubmissionView? {
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        val current = checkpoint(entry)
+        if (current?.status?.terminal == true) return view(entry)
+        store.signalCancel(sessionId, requestId)
+        return try {
+            withContext(Dispatchers.IO) {
+                open(spec).use { session ->
+                    val workflow = workflow(spec, session.lease, entry)
+                    val head = store.dueHead(session.lease)
+                    if (checkpoint(entry) == null && head?.requestId != entry.requestId) {
+                        return@use view(entry)
+                    }
+                    if (checkpoint(entry) == null) {
+                        workflow.start(buildJsonObject {
+                            put("position", entry.position)
+                            put("requestId", entry.requestId)
+                            put("specVersion", spec.version)
+                        })
+                    }
+                    if (store.hasBlockingUnconfirmedReceipt(sessionId)) workflow.abandonUnknown()
+                    else workflow.cancel()
+                    view(checkNotNull(store.inboxEntry(sessionId, requestId)))
+                }
+            }
+        } catch (_: SessionLeaseHeldException) {
+            view(checkNotNull(store.inboxEntry(sessionId, requestId)))
+        }
+    }
+
+    /**
+     * Human audit for a blocked UNKNOWN or FAILED head. This never re-executes the original work.
+     * Finishing the inbox is the only way later requests become schedulable.
+     */
+    suspend fun reconcile(
+        sessionId: String,
+        principal: String,
+        requestId: String,
+        outcome: String,
+        note: String,
+    ): SubmissionView? {
+        require(outcome in setOf("completed", "failed")) { "Reconcile outcome must be completed or failed" }
+        val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
+        val entry = store.inboxEntry(sessionId, requestId) ?: return null
+        val state = checkpoint(entry) ?: return null
+        if (state.status != RunStatus.UNKNOWN && state.status != RunStatus.FAILED) {
+            throw IllegalStateException("Only UNKNOWN or FAILED heads can be reconciled")
+        }
+        val pending = store.listReceipts(sessionId)
+        val previousAudit = store.readDocument(sessionId, receiptAuditRef(sessionId))
+        return withContext(Dispatchers.IO) {
+            open(spec).use { session ->
+                store.commit(session.lease) {
+                    putDocument(
+                        DocumentRef("unknown-audit", sessionId, requestId),
+                        buildJsonObject {
+                            put("requestId", requestId)
+                            put("outcome", outcome)
+                            put("note", note)
+                            put("status", state.status.name)
+                        },
+                    )
+                    putDocument(
+                        receiptAuditRef(sessionId),
+                        mergeReceiptAudit(previousAudit, requestId, outcome, pending),
+                    )
+                    updateInbox(entry.position, finished = true)
+                    retireActiveSubmission(sessionId, requestId)
+                }
+                view(checkNotNull(store.inboxEntry(sessionId, requestId)))
+            }
+        }
+    }
+
+    suspend fun audit(sessionId: String, principal: String, requestId: String): JsonObject? {
+        if (!owns(sessionId, principal)) return null
+        return store.readDocument(sessionId, DocumentRef("unknown-audit", sessionId, requestId))
+    }
+
     /** A gate covers this immutable request, never an arbitrary tool or a future request. */
     suspend fun decide(sessionId: String, principal: String, requestId: String, decision: Decision): Delivery? {
         val spec = spec(sessionId)?.takeIf { it.principal == principal } ?: return null
@@ -107,10 +192,21 @@ class SessionSupervisor(
     }
 
     /** One pass is also a deterministic entry point for embedded workers and restart tests. */
-    suspend fun drainOnce(limit: Int = 32): Int {
-        var handled = 0
-        for (entry in store.dueSessions(limit)) if (dispatch(entry)) handled++
-        return handled
+    suspend fun drainOnce(limit: Int = 32, parallelism: Int = 4): Int = coroutineScope {
+        require(parallelism > 0)
+        val handled = java.util.concurrent.atomic.AtomicInteger()
+        val slots = Semaphore(parallelism)
+        store.dueSessions(limit).map { entry ->
+            async {
+                slots.acquire()
+                try {
+                    if (dispatch(entry)) handled.incrementAndGet()
+                } finally {
+                    slots.release()
+                }
+            }
+        }.awaitAll()
+        handled.get()
     }
 
     /** A bad binding or a lost lease must not kill other sessions or starve later pages. */
@@ -163,6 +259,7 @@ class SessionSupervisor(
 
     private fun open(spec: SessionSpec, create: Boolean = false) = DurableSession.open(
         store, spec.binding, createIfMissing = create, owner = "supervisor-${UUID.randomUUID()}", ttlMillis = ttlMillis,
+        heartbeat = if (leaseHeartbeat) null else { { AutoCloseable { } } },
     )
 
     private suspend fun dispatch(candidate: InboxEntry): Boolean = withContext(Dispatchers.IO) {
@@ -189,8 +286,10 @@ class SessionSupervisor(
             when (state.status) {
                 RunStatus.WAITING -> updateInbox(entry.position, checkNotNull(state.untilMillis))
                 RunStatus.UNKNOWN, RunStatus.FAILED -> updateInbox(entry.position)
-                RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.DENIED, RunStatus.TIMED_OUT ->
+                RunStatus.COMPLETED, RunStatus.CANCELLED, RunStatus.DENIED, RunStatus.TIMED_OUT -> {
                     updateInbox(entry.position, finished = true)
+                    retireActiveSubmission(entry.sessionId, entry.requestId)
+                }
                 else -> updateInbox(entry.position, timestampMillis)
             }
         },
@@ -203,7 +302,12 @@ class SessionSupervisor(
         val request = entry.requestId
         val text = checkNotNull(entry.input.string("text"))
         val previous = store.findSubmission(id, request)
-        if (store.hasUnconfirmedReceipt(id)) {
+        if (store.isCancelSignaled(id, request)) {
+            if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+            else workflow.cancel()
+            return
+        }
+        if (store.hasBlockingUnconfirmedReceipt(id)) {
             workflow.unknown(work)
             return
         }
@@ -220,11 +324,12 @@ class SessionSupervisor(
             return
         }
         factory.resolve(spec).use { capabilities ->
-            if (!session.canRecover(previous, capabilities.tools)) {
+            if (!session.canRecover(previous, capabilities.tools, store.auditedCallIds(id))) {
                 workflow.unknown(work)
                 return
             }
             val runtime = DurableRuntime(store, session.lease).forDelivery(request)
+            runtime.cancelRequested = { store.isCancelSignaled(id, request) }
             val host = ExecutionHost(
                 spec.binding, session.manager, capabilities.model, capabilities.stream,
                 capabilities.tools, capabilities.authorizer, session.receipts,
@@ -232,17 +337,56 @@ class SessionSupervisor(
                 durable = runtime, executionEnv = capabilities.environment,
             )
             try {
-                // prompt with the original key handles both a new delivery and a pending selected branch.
-                host.prompt(text, request)
+                coroutineScope {
+                    val prompt = async {
+                        // prompt with the original key handles both a new delivery and a pending selected branch.
+                        host.prompt(text, request)
+                    }
+                    val watch = launch {
+                        while (isActive && prompt.isActive) {
+                            if (store.isCancelSignaled(id, request)) {
+                                host.abortActive()
+                                prompt.cancel()
+                                break
+                            }
+                            delay(20)
+                        }
+                    }
+                    try {
+                        prompt.await()
+                    } catch (cancelled: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        if (!store.isCancelSignaled(id, request)) throw cancelled
+                    } finally {
+                        watch.cancel()
+                    }
+                }
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (store.hasUnconfirmedReceipt(id)) workflow.unknown(work) else workflow.fail(work)
+                if (store.isCancelSignaled(id, request)) {
+                    if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+                    else workflow.cancel()
+                    return
+                }
+                if (store.hasBlockingUnconfirmedReceipt(id)) {
+                    workflow.unknown(work)
+                    throw failure
+                }
+                // A model or transport crash without an unconfirmed write stays recoverable.
+                // The SAFE delivery step retries under a new lease until maxAttempts is exhausted.
                 throw failure
             } finally {
                 host.close()
             }
         }
-        if (store.hasUnconfirmedReceipt(id)) {
+        if (store.isCancelSignaled(id, request)) {
+            val archived = store.findSubmission(id, request)
+            if (store.hasBlockingUnconfirmedReceipt(id)) workflow.unknown(work)
+            else if (archived?.string("status") == "cancelled") settle(session, workflow, work, request, archived)
+            else workflow.cancel()
+            return
+        }
+        if (store.hasBlockingUnconfirmedReceipt(id)) {
             workflow.unknown(work)
             return
         }
@@ -290,11 +434,23 @@ class SessionSupervisor(
     }
 }
 
+private fun DurableTransaction.retireActiveSubmission(sessionId: String, requestId: String) {
+    val active = document(activeSubmission(sessionId)) ?: return
+    if (active.string("requestId") == requestId) putDocument(activeSubmission(sessionId), null)
+}
+
 /** Check the signed, final arguments of interrupted effects before allowing any further model request. */
-private suspend fun DurableSession.canRecover(previous: JsonObject?, tools: List<Registration>): Boolean {
+private suspend fun DurableSession.canRecover(
+    previous: JsonObject?,
+    tools: List<Registration>,
+    auditedCalls: Set<String> = emptySet(),
+): Boolean {
     val id = binding.sessionId
     val unfinished = store.unfinishedTasks(id).filter { it.kind == TaskKind.TOOL_CALL && it.replay == ReplayPolicy.AT_MOST_ONCE }
-    if (previous == null) return unfinished.isEmpty()
+    if (previous == null) {
+        // A new turn may proceed only when every leftover write belongs to an audited call.
+        return unfinished.all { task -> task.id in auditedCalls && auditedReceiptPresent(task.id, auditedCalls) }
+    }
     val attempt = previous.string("attemptId") ?: return false
     val messages = manager.buildSessionContext().messages.map(::Message)
     val last = messages.indexOfLast { it.role == "assistant" }
@@ -315,8 +471,19 @@ private suspend fun DurableSession.canRecover(previous: JsonObject?, tools: List
         if (task.checkpoint != args) return false
         val op = Operation(binding, OperationKey(id, STABLE_OPERATION_ATTEMPT, call.id),
             call.name, registration.version, registration.effect, args)
-        if (receipts.lookup(op) !is Receipt.Completed) return false
+        if (receipts.lookup(op) !is Receipt.Completed) {
+            if (call.id in auditedCalls && auditedReceiptPresent(call.id, auditedCalls)) {
+                confirmed += call.id
+                continue
+            }
+            return false
+        }
         confirmed += call.id
     }
-    return unfinished.all { it.id in confirmed }
+    return unfinished.all { it.id in confirmed || (it.id in auditedCalls && auditedReceiptPresent(it.id, auditedCalls)) }
+}
+
+private suspend fun DurableSession.auditedReceiptPresent(callId: String, auditedCalls: Set<String>): Boolean {
+    if (callId !in auditedCalls) return false
+    return store.listReceipts(binding.sessionId).any { it.callId == callId }
 }

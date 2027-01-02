@@ -67,7 +67,7 @@ jobs:
           ./gradlew :schema:jvmTest :ai:jvmTest :agent:jvmTest :coding-agent:jvmTest :durable:jvmTest \
             :context-engine:jvmTest :context-engine:jsNodeTest \
             :storage-sqlite:test :storage-postgres:test :host:jvmTest :gateway:test :worker:test \
-            :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
+            :platform:test :cli:test :host:installCli :host:compileKotlinJs :host:testAndroidHostTest \
             :codemode:jvmTest :codemode:jsNodeTest :host:jsNodeTest :host:wasmJsNodeTest
 
       - name: Check Durable contract discovery in JUnit XML

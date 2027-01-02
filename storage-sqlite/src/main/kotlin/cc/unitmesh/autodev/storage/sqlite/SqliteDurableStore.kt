@@ -265,6 +265,17 @@ class SqliteDurableStore private constructor(
             statement.execute("CREATE INDEX IF NOT EXISTS inbox_due ON session_inbox(due_at, position) WHERE NOT finished AND due_at IS NOT NULL")
             statement.execute(
                 """
+                CREATE TABLE IF NOT EXISTS session_cancel (
+                  session_id TEXT NOT NULL,
+                  request_id TEXT NOT NULL,
+                  requested_at INTEGER NOT NULL,
+                  PRIMARY KEY (session_id, request_id),
+                  FOREIGN KEY (session_id) REFERENCES sessions(session_id)
+                )
+                """.trimIndent()
+            )
+            statement.execute(
+                """
                 CREATE TABLE IF NOT EXISTS submissions (
                   session_id TEXT NOT NULL,
                   request_id TEXT NOT NULL,
@@ -356,6 +367,31 @@ class SqliteDurableStore private constructor(
         transaction {
             writable(lease)
             readInbox(lease.sessionId)?.takeIf { (it.dueAtMillis ?: return@takeIf false) <= nowMillis() }
+        }
+    }
+
+    override suspend fun signalCancel(sessionId: String, requestId: String): Unit = exclusive {
+        require(sessionId.isNotBlank() && requestId.isNotBlank())
+        transaction {
+            checkNotNull(readSession(sessionId)) { "Session not found" }
+            connection.prepareStatement(
+                "INSERT OR IGNORE INTO session_cancel(session_id, request_id, requested_at) VALUES (?, ?, ?)"
+            ).use { statement ->
+                statement.setString(1, sessionId)
+                statement.setString(2, requestId)
+                statement.setLong(3, nowMillis())
+                statement.executeUpdate()
+            }
+        }
+    }
+
+    override suspend fun isCancelSignaled(sessionId: String, requestId: String) = exclusive {
+        connection.prepareStatement(
+            "SELECT 1 FROM session_cancel WHERE session_id = ? AND request_id = ? LIMIT 1"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.setString(2, requestId)
+            statement.executeQuery().use { rows -> rows.next() }
         }
     }
 
@@ -756,6 +792,19 @@ class SqliteDurableStore private constructor(
         connection.prepareStatement("SELECT 1 FROM receipts WHERE session_id = ? AND result_json IS NULL LIMIT 1").use {
             it.setString(1, sessionId)
             it.executeQuery().use { rows -> rows.next() }
+        }
+    }
+
+    override suspend fun unconfirmedReceiptKeys(sessionId: String) = exclusive {
+        connection.prepareStatement(
+            "SELECT attempt_id, call_id FROM receipts WHERE session_id = ? AND result_json IS NULL"
+        ).use { statement ->
+            statement.setString(1, sessionId)
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add("${rows.getString("attempt_id")}/${rows.getString("call_id")}")
+                }
+            }
         }
     }
 

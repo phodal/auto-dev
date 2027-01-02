@@ -1,0 +1,12 @@
+{
+  "instruction": "You are an engineering assistant. Answer clearly.",
+  "model": {
+    "provider_config": "deepseek",
+    "name": "deepseek-flash"
+  },
+  "tools": {
+    "read": {},
+    "ls": {},
+    "grep": {}
+  }
+}

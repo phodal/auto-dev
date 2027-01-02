@@ -3,6 +3,7 @@ package cc.unitmesh.autodev.host.jvm
 import cc.unitmesh.autodev.coding.tools.FileOperations
 import cc.unitmesh.autodev.coding.tools.ProcessOperations
 import cc.unitmesh.autodev.coding.tools.SearchOperations
+import cc.unitmesh.autodev.host.EnvironmentCapabilities
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionEnv
 import cc.unitmesh.autodev.host.ExecutionEnvFactory
@@ -15,6 +16,7 @@ class LocalJvmExecutionEnv(
     override val files: FileOperations = JvmFileOperations(root)
     override val search: SearchOperations = JvmSearchOperations(root)
     override val process: ProcessOperations = JvmProcessOperations(root)
+    override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.local
 }
 
 object LocalJvmExecutionEnvFactory : ExecutionEnvFactory {

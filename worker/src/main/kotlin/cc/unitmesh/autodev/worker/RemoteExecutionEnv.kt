@@ -7,6 +7,7 @@ import cc.unitmesh.autodev.coding.tools.GrepQuery
 import cc.unitmesh.autodev.coding.tools.OperationContext
 import cc.unitmesh.autodev.coding.tools.ProcessOperations
 import cc.unitmesh.autodev.coding.tools.SearchOperations
+import cc.unitmesh.autodev.host.EnvironmentCapabilities
 import cc.unitmesh.autodev.host.ExecutionBinding
 import cc.unitmesh.autodev.host.ExecutionEnv
 import cc.unitmesh.autodev.host.ExecutionEnvFactory
@@ -47,6 +48,7 @@ class RemoteExecutionEnv(
     override val files: FileOperations = RemoteFileOperations(baseUrl, client, bearerToken)
     override val search: SearchOperations = RemoteSearchOperations(baseUrl, client, bearerToken)
     override val process: ProcessOperations = RemoteProcessOperations(baseUrl, client, bearerToken)
+    override val capabilities: EnvironmentCapabilities = EnvironmentCapabilities.remote
 }
 
 class RemoteExecutionEnvFactory(

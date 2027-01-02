@@ -22,6 +22,7 @@
 | [架构设计](ARCHITECTURE.md) | 模块边界、执行顺序、授权与回执 |
 | [检查命令](CHECKS.md) | 对当前 Git 工作区运行 Node 测试并核对版本 |
 | [云端会话与工作流](CLOUD-RUNTIME.md) | 异步受理、请求审批、跨进程恢复与 oMLX 验证 |
+| [托管 Agent 平台](PLATFORM.md) | 组织、机器、工具审批、事件流与自托管入口 |
 | [Durable 保证](DURABLE-GUARANTEES.md) | 恢复、后端与验收范围 |
 | [Pi 兼容性](CONFORMANCE.md) | 对照版本、覆盖范围与复现方法 |
 | [并行构建](GRADLE-PARALLEL.md) | 缓存、耗时与 CI 分片建议 |

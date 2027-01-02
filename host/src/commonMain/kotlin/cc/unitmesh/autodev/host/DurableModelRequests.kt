@@ -27,7 +27,10 @@ internal fun DurableRuntime.modelStream(
 ): ModelStream = ModelStream { request, emit ->
     // Tool transport failures can be converted to error messages by the agent loop. Stop before
     // another model request can propose a replacement effect under a different operation id.
-    if (supervisedRequest != null && store.hasUnconfirmedReceipt(sessionId)) {
+    if (supervisedRequest != null && cancelRequested?.invoke() == true) {
+        throw kotlinx.coroutines.CancellationException("Supervised run cancelled")
+    }
+    if (supervisedRequest != null && store.hasBlockingUnconfirmedReceipt(sessionId)) {
         throw SubmissionConflict("Unconfirmed operation requires reconciliation")
     }
     val attempt = owner()

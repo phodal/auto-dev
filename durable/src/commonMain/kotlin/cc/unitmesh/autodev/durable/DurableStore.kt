@@ -234,6 +234,8 @@ interface DurableStore : LeaseManager, AutoCloseable {
     suspend fun readDocument(sessionId: String, ref: DocumentRef): JsonObject?
     suspend fun listReceipts(sessionId: String): List<DurableReceipt>
     suspend fun hasUnconfirmedReceipt(sessionId: String): Boolean = listReceipts(sessionId).any { it.result == null }
+    suspend fun unconfirmedReceiptKeys(sessionId: String): List<String> =
+        listReceipts(sessionId).filter { it.result == null }.map { "${it.attemptId}/${it.callId}" }
 }
 
 const val DEFAULT_LEASE_TTL_MILLIS: Long = 30_000

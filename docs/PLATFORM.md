@@ -1,0 +1,123 @@
+# 托管 Agent 平台
+
+AutoDev 4 在现有 `cloudGateway`、`SessionSupervisor` 和 Durable 回执之上增加 `:platform` 控制面，以及 `:worker` 的出站机器守护进程。本地 CLI 与 ACP 入口保持不变。
+
+对照能力来自托管 Agent 平台的常见需求：组织与项目、密钥、机器、工具审批、事件流和自托管启动。实现留在本仓库的 Kotlin/JVM 模块中，不引入 Omnara 的 Go 控制面。
+
+## 启动
+
+```sh
+./gradlew :platform:installDist :worker:classes
+export AUTODEV4_PLATFORM="$PWD/platform/build/install/autodev4-platform/bin/autodev4-platform"
+"$AUTODEV4_PLATFORM" --data-dir "$PWD/.tmp/platform" --port 8080 --faux
+```
+
+`--faux` 使用本地固定回复，便于无模型密钥时验收控制面。生产环境去掉该开关，并在组织中配置模型供应商与密钥。`--allow-private-network` 仅用于本地测试 webhook 与 MCP。本地或池机器上的 shell 默认关闭，因为命令会以平台进程用户运行；只有受信任的单租户部署才应加上 `--allow-local-shell`。
+
+也可以用 Compose 启动同一入口：
+
+```sh
+docker compose -f compose.platform.yaml up --build
+```
+
+示例配置见 [`examples/platform-agent/agent.json`](../examples/platform-agent/agent.json)。
+
+打开 [http://127.0.0.1:8080](http://127.0.0.1:8080) 使用控制台。首次部署调用 `POST /api/v1/bootstrap`。
+
+## DeepSeek
+
+平台通过 DeepSeek 的 OpenAI 兼容接口访问模型。`GET /api/v1/provider-catalog` 中的 `deepseek` 项默认 `api` 为 `openai-completions`，`base_url` 为 `https://api.deepseek.com`，默认模型为 `deepseek-flash`。创建组织供应商时可以省略 `api` 和 `base_url`，平台会填入上述默认值。
+
+密钥只通过组织 secret 保存，再把 `secret_id` 绑到供应商。宿主在模型请求里注入凭据，事件、日志和控制台响应都不回显密钥。供应商必须 grant 给项目后，Agent 才能使用。
+
+```sh
+# 去掉 --faux 后启动平台，再用组织管理员 token 配置
+curl -s http://127.0.0.1:8080/api/v1/provider-catalog
+# POST /api/v1/orgs/{org}/secrets  {"name":"deepseek","value":"<从环境或密钥库读取>"}
+# POST /api/v1/orgs/{org}/model-providers  {"name":"deepseek","secret_id":"<secret-id>"}
+# POST /api/v1/orgs/{org}/projects/{project}/grants  {"kind":"provider","resource_id":"<provider-id>"}
+```
+
+Agent 配置示例见 [`examples/platform-agent/deepseek-agent.json`](../examples/platform-agent/deepseek-agent.json)：
+
+```json
+{
+  "instruction": "You are an engineering assistant. Answer clearly.",
+  "model": { "provider_config": "deepseek", "name": "deepseek-flash" }
+}
+```
+
+本地 CLI 仍可用仓库根目录的 `.env` 与 `DEEPSEEK_API_KEY`，见[使用说明](usage.md)。平台路径不读取该文件，只使用组织 secret。真实模型验收可运行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`，脚本只从环境读取密钥，默认测试与 CI 不执行该付费调用。
+
+## 机器
+
+自带机器先在 API 创建记录，保存一次性 token，再在目标机器运行：
+
+```sh
+export AUTODEV4_MACHINE_TOKEN='mdt_...'
+./gradlew :worker:runDaemon --args="--api-url http://127.0.0.1:8080 --workspace /absolute/path --allow-shell"
+```
+
+守护进程只向外连接。机器离线时，绑定该机器的工具调用显式失败，不会改到另一台机器。`local` 机器池在平台本机目录创建工作区，用于自托管和测试。第三方沙箱账号需要宿主自行接入提供方凭据。
+
+## API 与 MCP
+
+- OpenAPI 摘要：`GET /api/openapi.json`
+- 启动 Agent：`POST /api/v1/orgs/{org}/projects/{project}/agents`
+- 发送输入：`POST .../agents/{agent}/inputs`
+- 事件：`GET .../events` 与 `GET .../events/stream`
+- 审批与提问：`GET .../interactions`、`POST .../interactions/{id}/resolve`
+- 平台 MCP：`POST /mcp`
+- 健康检查：`/healthz`、`/readyz`、`/metrics`
+
+命令行：
+
+```sh
+"$AUTODEV4_PLATFORM" cli login http://127.0.0.1:8080
+# 非交互：cli login http://127.0.0.1:8080 owner@example.com password
+"$AUTODEV4_PLATFORM" cli launch examples/platform-agent/agent.json "检查仓库"
+"$AUTODEV4_PLATFORM" cli chat <agent-id>
+```
+
+## 工具与权限
+
+Agent 配置支持 JSON 或 YAML。工具权限为 `always_allow`、`always_ask`、`always_deny`。`always_ask` 会打开交互，直到控制台或 API 给出决定。内置工具包括文件与搜索、`web_search`、`web_fetch`、`ask_question`、进程工具、调度、存储、skill、子 Agent、自定义工具和 MCP 代理。`web_fetch` 默认拒绝回环与私网地址。超过 50KB 的抓取结果会存成 artifact，并返回预览。
+
+一个 Agent 可以绑定多台机器。`machine_sources` 里的自带机器和机器池必须先 grant 给项目。`switch_machine` 切换当前机器；目标离线时显式失败。输入可以带图片或其他附件，平台把它们存成 artifact，并在提示中给出引用。小于 32KB 的图片会以内联 data URL 交给模型。
+
+自定义工具进入 `ready` 后，由外部系统 `POST .../tool-calls/{id}/result` 提交结果。
+
+`run_command` 在本地机器上以后台进程运行。`wait_ms` 为 0 时立即返回 `process_id`，随后可用 `read_process`、`write_process`、`watch_process`、`stop_process`、`list_processes` 跟进。
+
+Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并记录 actor。Slack 使用 `X-Slack-Signature`，GitHub 使用 `X-Hub-Signature-256`。`int__<name>__post_message` 在供应商出站投递接通前返回明确的能力错误，不会把本地事件记成已发送。
+
+## Managed Agent 控制面
+
+`:durable` 的租约和 fencing token 是唯一执行权威。`SessionSupervisor` 只领取并投递收件箱，`PlatformRuntime.drainOnce` 把执行交给 Supervisor。`Maintenance` 只做输入投递、审批到期、webhook 和机器健康检查，不另开调度器。`:worker` 守护进程的 heartbeat / poll 只证明机器在线，不授予会话执行权。
+
+Run 处于 `RUNNING` 而原 executor 消失时，新的 Supervisor 在租约过期后领取同一会话。`AT_MOST_ONCE` 步骤只能核对，不能重做。无法确认副作用时进入 `UNKNOWN` 并阻塞队首。人工核对接口是 `POST .../runs/{request}/reconcile`，只记录审计结果并解除队首，不重新执行原操作。核对标记绑定到本次已核对的 requestId 和当时未确认的 receipt 集合，同会话后续新的未确认回执仍会进入 `UNKNOWN`。
+
+运行中的请求通过持久 cancel signal 取消。取消方不抢占执行租约；正在运行的 executor 在步骤、模型和工具边界看到该信号后中止，并收束到 `CANCELLED`。若取消时仍有未核对的写入回执，终态保持 `UNKNOWN`。重复取消是幂等的。
+
+执行环境通过 `ExecutionEnv.capabilities` 声明四层恢复和隔离能力：
+
+| 字段 | 本地机器 | 出站 BYO 机器 |
+|---|---|---|
+| 历史恢复 `history_recovery` | 是 | 是，日志在控制面 |
+| 逻辑恢复 `logical_recovery` | 是 | 是 |
+| 现场恢复 `live_recovery` | `semantic_continuation` | `none` |
+| 副作用安全恢复 `side_effect_safe_recovery` | 是，靠回执 | 是，靠控制面回执 |
+| 凭据出口 `credential_egress` | 否 | 否 |
+| 网络隔离 `network_isolation` | 否 | 否 |
+
+请求 `required_capabilities` 超出目标环境时返回 409，不静默降级。远端机器离线时显式失败，并说明现场不能迁移到另一台机器或本地目录。
+
+一次 Run 分别记录三个事实：`run_completed`、`artifact_delivered`、`verification_passed`。执行完成不会自动把后两项标为通过。产物上传或验证失败可以单独重试。`POST .../runs/{request}/verify` 记录外部校验结果，必须带 `verifier`、`evidence_ref`、`checked_at`，并且只能在 `run_completed` 之后标记通过。`kind=attestation` 记录人工确认，不改写自动验证结果。非法 `outcome` 或 `live_recovery` 返回 400。产物接口不接受客户端故障开关；空内容返回 400。
+
+忙时输入策略是显式枚举：`steer`、`follow_up`、`cancel`、`enqueue`。`queued` / `steering` 仍作为别名。`steer` 会尽快排入 Durable 收件箱，在当前回合结束后作为下一回合投递，不会改写正在执行的工具调用。`follow_up` 等当前回合结束后优先于普通 `enqueue` 队列投递；`enqueue` 按入队顺序等待空闲。`cancel` 写入持久取消信号，不要求会话空闲。逐工具审批写入持久 interaction，带 `deadline_at`，相同决定重放是幂等的，冲突决定返回 409。崩溃循环上限沿用会话 `maxAttempts`，默认 3。
+
+本阶段不覆盖真实多租户 microVM、Egress 凭据代理、跨重启 Worker 结果查询，以及原生 provider session 续接。这些仍属后续阶段。
+
+## 验收范围
+
+`:platform:test` 覆盖初始化、登录、个人与组织 API Key、密钥轮换、grant、离线机器拒绝与切换失败、配置热更新后的下一回合模型与指令、输入排队/插话/取消/定时、记忆与存储工具、skill 工具、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程读写、自定义工具、提问、always_allow/always_ask/always_deny、MCP 客户端与平台 MCP `tools/call`、子 Agent 查看与追加指令、Webhook 签名与失败重试、事件流、预算拦截、控制台页面、CLI 登录/启动/聊天、Bedrock 签名、Gemini 目录解析、DeepSeek 目录、默认端点、配置编译和密钥注入，以及 8 个 Managed Agent 故障合同：接受后重启、模型中途崩溃与崩溃循环上限、回执丢失进入 `UNKNOWN`、接管后旧写者失效、审批跨副本、取消与完成竞争、远端离线、完成但产物或验证失败。`:worker:test` 覆盖守护进程启动校验、出站 connect/poll/result 循环、文件与进程作业，以及接管后过期 fencing token 写回被拒绝。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。本仓库默认测试与 CI 不跑付费模型；平台 DeepSeek Flash 真调用需在具备凭据的环境执行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入。Slack 与 GitHub 使用 HMAC；Discord 的 `signing_secret` 是应用公钥，按 Ed25519 校验 `X-Signature-Ed25519` 与 `X-Signature-Timestamp`。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队。取消可以作用于尚未投递的输入，也可以取消已投递但仍在执行的请求；取消后的完成结果不能复活该请求。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。

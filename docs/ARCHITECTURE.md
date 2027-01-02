@@ -31,7 +31,7 @@ flowchart TD
 
 ## KMP 边界
 
-八个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`context-engine`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。五个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
+八个共享模块 `schema`、`ai`、`agent`、`coding-agent`、`codemode`、`context-engine`、`durable`、`host` 均声明 JVM、Android、iOS、JS 和 Wasm。六个 JVM 模块为 `storage-sqlite`、`storage-postgres`、`gateway`、`worker`、`platform`、`cli`，目标字节码为 JVM 17。`expect`/`actual` 用于平台 HTTP、插件格式、对象身份与后台任务等待等少量平台差异。文件、进程、会话目录和插件装载由宿主注入或平台源集实现。能力缺失时显式报错。
 
 | 层 | 共享实现 | 平台实现 | 当前缺口 |
 |---|---|---|---|
@@ -64,7 +64,8 @@ Node 内置本地 Shell 在主进程退出后继续读取输出，连续 100 毫
 | `storage-postgres` | JVM PostgreSQL 实现的 DurableStore | 事务 SQL 与 fencing token。无数据库时只跑 schema/contract 测试 |
 | `host` | 会话所有权、执行位置、授权、幂等和执行回执 | 模型无权指定身份、放宽权限或切换设备。宿主授权最终的参数和目标。未知结果必须先核对。默认仍使用 `SessionDirectory` 文件后端 |
 | `gateway` | Ktor 会话 API 与 `ConversationView.watch()` | 多客户端只读已提交 seq。写入仍受单写者租约约束 |
-| `worker` | 远端执行面 | 授权和回执保留在 host，远端只执行已批准的请求 |
+| `worker` | 远端执行面与出站机器守护进程 | 授权和回执保留在 host，远端只执行已批准的请求。守护进程只向外连接 |
+| `platform` | 组织、项目、密钥、机器、Agent 配置与事件 API | 控制面状态与会话 DurableStore 分开存放。机器离线时显式失败 |
 | `cli` | JVM 应用、终端和 ACP stdio | 只有这里依赖 ACP SDK。协议数据不进入共享模型，标准输出按模式分离 |
 | 各端适配 | 本地文件系统、进程、网络、凭据、存储、事件投影 | JVM/Android/iOS/JS/Wasm 共享协议。能力不可用时显式禁用或报错，不返回伪成功 |
 
@@ -79,6 +80,10 @@ flowchart TD
   Gateway[gateway] --> Host
   Gateway --> Durable[durable]
   Worker[worker] --> Host
+  Platform[platform] --> Gateway
+  Platform --> Host
+  Platform --> Durable
+  Platform --> SQLite
   Host --> Coding[coding-agent]
   Host --> Code[codemode]
   Host --> Context[context-engine]
@@ -112,7 +117,7 @@ flowchart TD
 
 协议编解码在 `commonMain`。`ChatHttpTransport.post` 只负责发出请求并交付状态码与字节流。`ModelStreams` 按 `model.api` 选择适配器，每次请求再读取当前模型，因此回合中换模型会换协议。`ModelStreams.builtIn()` 默认取当前平台的 `platformChatTransport()`。宿主也可以传入自己的 transport 或整份 `ModelStream`。
 
-内置协议是 `openai-completions`、`openai-responses`、`anthropic-messages`、`mistral-conversations`、`pi-messages`、`openai-codex-responses`。模型目录由宿主提供静态列表，运行时不做网络发现。CLI 与 ACP 使用 SSE。嵌入式宿主可再注入 `CodexWebSocketSessions`。请求了 WebSocket 但没有连接池时，返回明确的不可用错误。
+内置协议是 `openai-completions`、`openai-responses`、`anthropic-messages`、`mistral-conversations`、`pi-messages`、`openai-codex-responses`、`google-generative`。模型目录由宿主提供静态列表，运行时不做网络发现。CLI 与 ACP 使用 SSE。嵌入式宿主可再注入 `CodexWebSocketSessions`。请求了 WebSocket 但没有连接池时，返回明确的不可用错误。
 
 原生 `LoopConfig` 必须带 `ModelStream`。JS 兼容层保留 Pi 的 `setDefaultStreamFn`。调用方省略 `streamFn` 时使用已安装的默认流，未安装则失败。`LocalCodingAgent` 在物理模型上绑定 `ModelStreams.builtIn().boundTo(model)`，目标的 provider、api、baseUrl 或 headers 变化时拒绝继续用旧绑定。虚拟模型必须同时给出已批准的物理目标和各自的流。
 
@@ -205,7 +210,7 @@ Pi 仍提供完整的交互终端、RPC、打印模式、MCP、包管理、OAuth
 | 命令重名 | 改写成带序号的调用名 | 宿主重名直接失败。SDK 会话命令保持 Pi 分派 |
 | 会话替换 | 先拆除当前运行时再创建 | 先创建候选，失败时保留原会话 |
 | 前置钩子改参 | 循环层改参后不再次校验 | 循环层同样不再次校验。宿主插件拦截改参后重新校验并授权 |
-| 供应商 | Google、Bedrock、Azure、Vertex、图像等 | 上述六种对话协议。OAuth 运行时未接入共享内核 |
+| 供应商 | Google、Bedrock、Azure、Vertex、图像等 | 共享内核提供原有六种对话协议，以及 `google-generative`。Bedrock Converse 由平台宿主注入 SigV4 流。OAuth 运行时未接入共享内核 |
 | 本机执行 | Node 上的本地文件、shell 与 TUI | JVM CLI / ACP 与 Node SDK。Android、iOS、Wasm 需宿主自行注入端口 |
 | 对照范围 | 各包完整测试树 | 以 `conformance/suites.mjs` 选入的原测为准，混合夹具单独报告 |
 

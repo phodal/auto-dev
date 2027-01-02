@@ -32,3 +32,9 @@ application {
     applicationName = "autodev4-worker"
     mainClass.set("cc.unitmesh.autodev.worker.WorkerMainKt")
 }
+
+tasks.register<JavaExec>("runDaemon") {
+    group = "application"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("cc.unitmesh.autodev.worker.DaemonMainKt")
+}

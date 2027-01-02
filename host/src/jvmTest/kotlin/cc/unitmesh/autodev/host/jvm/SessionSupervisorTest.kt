@@ -401,4 +401,53 @@ class SessionSupervisorTest {
             }
         }
     }
+
+    @Test fun cancelKeepsATerminalStateAndDoesNotResurrectOnDrain() = runBlocking {
+        MemoryDurableStore().use { store ->
+            val calls = AtomicInteger()
+            val service = SessionSupervisor(store, HostFactory {
+                HostCapabilities(model, ModelStream { _, _ -> calls.incrementAndGet(); reply }, emptyList(), allow)
+            })
+            service.provision(spec)
+            service.submit("session", "alice", "cancel-me", "hello")
+            assertEquals("CANCELLED", service.cancel("session", "alice", "cancel-me")?.status)
+            assertEquals(0, service.drainOnce())
+            assertEquals("CANCELLED", service.status("session", "alice", "cancel-me")?.status)
+            assertEquals(0, calls.get())
+        }
+    }
+
+    @Test fun auditedReceiptDoesNotHideALaterCrashBeforeReceipt() = runBlocking {
+        MemoryDurableStore().use { store ->
+            val writes = AtomicInteger()
+            val arguments = buildJsonObject { put("path", "a") }
+            val entered = CompletableDeferred<Unit>()
+            val change = AgentTool(ToolDeclaration("change", "write", Json.parseToJsonElement(
+                """{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"""
+            ).jsonObject)) { _, _, _, _ ->
+                if (writes.incrementAndGet() == 1) throw java.io.IOException("lost response")
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+            val service = SessionSupervisor(store, HostFactory {
+                HostCapabilities(model, ModelStream { request, _ ->
+                    val lastUser = request.messages.indexOfLast { it.role == "user" }
+                    val answered = lastUser >= 0 && request.messages.drop(lastUser + 1).any { it.role == "toolResult" }
+                    if (!answered) Message.assistant(model, listOf(ToolCall("w${writes.get() + 1}", "change", arguments).fields), StopReason.TOOL_USE)
+                    else reply
+                }, listOf(Registration(change, Effect.WRITE, "1")), allow)
+            })
+            service.provision(spec)
+            service.submit("session", "alice", "first", "change")
+            assertEquals(1, service.drainOnce())
+            assertEquals("UNKNOWN", service.status("session", "alice", "first")?.status)
+            service.reconcile("session", "alice", "first", "failed", "checked")
+            service.submit("session", "alice", "second", "change again")
+            val running = launch { service.drainOnce() }
+            withTimeout(5_000) { entered.await() }
+            running.cancelAndJoin()
+            service.drainOnce()
+            assertEquals("UNKNOWN", service.status("session", "alice", "second")?.status)
+        }
+    }
 }
