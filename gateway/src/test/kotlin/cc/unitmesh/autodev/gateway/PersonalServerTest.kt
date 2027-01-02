@@ -82,6 +82,10 @@ class PersonalServerTest {
                 assertEquals(HttpStatusCode.NotFound, client.get("$sessions/hidden") { bearerAuth(device) }.status)
                 assertEquals(HttpStatusCode.BadRequest, post(sessions, """{"id":"wrong","workspace":"/tmp"}""", device).status)
                 assertEquals(HttpStatusCode.BadRequest, post(sessions, """{"id":"a/b"}""", device).status)
+                for (id in listOf("_review", "review-", "_", "a".repeat(65))) {
+                    assertEquals(HttpStatusCode.BadRequest, post(sessions, """{"id":"$id"}""", device).status)
+                }
+                assertEquals(HttpStatusCode.OK, post(sessions, """{"id":"test.01"}""", device).status)
                 repeat(2) { assertEquals(HttpStatusCode.OK, post(sessions, """{"id":"project"}""", device).status) }
                 assertEquals(HttpStatusCode.BadRequest, post(sessions, """{"id":"hidden"}""", device).status)
                 val listing = client.get(sessions) { bearerAuth(device) }.bodyAsText()
@@ -145,6 +149,31 @@ class PersonalServerTest {
                         assertNull(channel.readLine())
                     }
                 }
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun interruptedCreationDoesNotBlockExistingSessionsOnRestart() = runBlocking<Unit> {
+        val root = Files.createTempDirectory("personal-interrupted")
+        try {
+            val file = root.resolve("server.sqlite")
+            SqliteDurableStore.open(file).use { db ->
+                val service = PersonalSessions(db, spec, factory, Pairing(key))
+                service.initialize()
+                service.supervisor.submit("main", "alice", "original", "remember")
+                // Stop after acquiring the new row, before binding it to a principal.
+                db.acquire("new", "interrupted", 60_000).release()
+                assertNull(db.cursor("new"))
+            }
+            SqliteDurableStore.open(file).use { db ->
+                val service = PersonalSessions(db, spec, factory, Pairing(key))
+                service.initialize()
+                assertEquals("QUEUED", service.supervisor.status("main", "alice", "original")?.status)
+                assertFalse(service.supervisor.owns("new", "alice"))
+                service.create("new")
+                assertTrue(service.supervisor.owns("new", "alice"))
+                service.supervisor.provision(spec.copy(sessionId = "foreign", principal = "bob"))
+                assertFailsWith<IllegalArgumentException> { service.initialize() }
             }
         } finally { root.toFile().deleteRecursively() }
     }

@@ -2,6 +2,8 @@ package cc.unitmesh.autodev.cli
 
 import cc.unitmesh.autodev.ai.provider.ModelStreams
 import cc.unitmesh.autodev.ai.string
+import cc.unitmesh.autodev.coding.session.isValidSessionId
+import cc.unitmesh.autodev.gateway.isPersonalSessionId
 import cc.unitmesh.autodev.gateway.servePersonalSessions
 import cc.unitmesh.autodev.host.*
 import cc.unitmesh.autodev.host.jvm.LocalJvmExecutionEnv
@@ -28,7 +30,10 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 internal val remoteCommands = setOf("server", "sessions", "attach", "pair", "logout")
-internal val remoteId = Regex("[a-zA-Z0-9_-]{1,64}")
+
+internal fun requireRemoteRequestId(id: String) {
+    require(id.length <= 128 && isValidSessionId(id)) { label("invalidOption") }
+}
 
 internal class RemoteArguments(args: List<String>) {
     val command = if (args.take(2) == listOf("server", "pair")) "server pair" else args.first()
@@ -62,11 +67,11 @@ internal class RemoteArguments(args: List<String>) {
         }
         require(get("--port") == null || get("--port")?.toIntOrNull() in 0..65535) { label("invalidOption") }
         require(command != "pair" || get("--server") != null) { label("remoteHelp") }
-        require(command != "attach" || (session?.matches(remoteId) == true && values.keys.count { it in actions } <= 1 &&
+        require(command != "attach" || (session != null && isPersonalSessionId(session) && values.keys.count { it in actions } <= 1 &&
             (action == "--send" || get("--request-id") == null) && (!json || action != null))) { label("remoteHelp") }
-        get("--create")?.let { require(it.matches(remoteId)) { label("invalidOption") } }
+        get("--create")?.let { require(isPersonalSessionId(it)) { label("invalidOption") } }
         for (key in listOf("--approve", "--deny", "--status", "--request-id")) {
-            get(key)?.let { require(it.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { label("invalidOption") } }
+            get(key)?.let(::requireRemoteRequestId)
         }
     }
 }
@@ -150,7 +155,8 @@ internal suspend fun runRemote(
             out.println(label("remotePaired"))
         }
         "logout" -> {
-            try { state.connect(state.device).post("/logout") } finally { Files.deleteIfExists(state.device) }
+            state.connect(state.device).post("/logout")
+            Files.deleteIfExists(state.device)
             out.println(label("remoteLoggedOut"))
         }
         "sessions" -> {

@@ -73,13 +73,17 @@ agent.example.com {
 adb devices -l
 # 替换为已授权设备的序列号
 adb -s SERIAL reverse tcp:18080 tcp:18080
-# 使用结束后删除这一条转发
+```
+
+在手机浏览器打开 [AutoDev](http://127.0.0.1:18080/)，输入配对码后保持 USB 连接。使用结束后，再单独删除这条转发。
+
+```sh
 adb -s SERIAL reverse --remove tcp:18080
 ```
 
 ### 使用另一台电脑的终端
 
-在另一台电脑安装 JDK 17+ 和完整的 CLI 发行目录。SSH 隧道建立后，在那台电脑上运行以下命令并按提示输入新配对码。模型配置只由服务端读取。
+在另一台电脑安装 JDK 17+ 和完整的 CLI 发行目录。Linux 终端请使用 UTF-8 语言环境，未设置语言环境变量时启动器会使用 `C.UTF-8`。SSH 隧道建立后，在那台电脑上运行以下命令并按提示输入新配对码。模型配置只由服务端读取。
 
 ```sh
 autodev3 pair --server http://127.0.0.1:28080
@@ -91,18 +95,24 @@ autodev3 attach main
 
 ## 3. 用一条消息验证交接
 
-1. 在服务端终端运行 `autodev3 attach main --send '记住交接编号 WX-7429，只回复编号。' --request-id first`。这条命令在请求入队后退出。
-2. 在手机打开 `main`。如果启用了 `--approval`，请核对原文和到期时间再点“批准执行”。可在电脑运行 `autodev3 attach main --status first --json` 查看回答。
+1. 在服务端第二个终端运行下面两行。每次验证都生成新的请求编号。命令在请求入队后退出。
+
+   ```sh
+   request_id="check-$(uuidgen)"
+   autodev3 attach main --send '记住交接编号 WX-7429，只回复编号。' --request-id "$request_id"
+   ```
+
+2. 在手机打开 `main`。如果启用了 `--approval`，请核对原文和到期时间再点“批准执行”。在刚才的终端运行 `autodev3 attach main --status "$request_id" --json` 查看回答。
 3. 换到桌面网页，发送“刚才的交接编号是多少？”。在手机批准，检查两个页面是否都显示同一回答。桌面按 Enter 发送，Shift + Enter 换行。手机点箭头发送。
 4. 在终端运行 `autodev3 attach main` 持续查看和输入。用 `/approve 请求编号` 或 `/deny 请求编号` 处理队首，输入 `/quit` 离开。其他设备仍可继续。
 
-`autodev3 sessions --create review` 可新建会话，网页也有“新建会话”入口。名称使用 1 到 64 个英文字母、数字、短横线或下划线。相同名称打开已有会话。`attach review --once --json` 只获取一次快照，包含用户与助手的文本、当前请求和后续排队数量。脚本也可用 `--approve first`、`--deny first` 和 `--status first`。
+`autodev3 sessions --create review` 可新建会话，网页也有“新建会话”入口。会话名称长 1 到 64 个字符，请求编号长 1 到 128 个字符。两者首尾须为英文字母或数字，中间还可用点号、短横线或下划线。相同名称打开已有会话。`autodev3 attach review --once --json` 只获取一次快照，包含用户与助手的文本、当前请求和后续排队数量。脚本也可用 `--approve "$request_id"`、`--deny "$request_id"` 和 `--status "$request_id"`。
 
 ## 4. 断线、退出和恢复
 
 - 网页和交互终端按修订号获取已提交的对话，内容未变时服务器返回 304。手机回到前台会立即刷新。界面显示已提交的消息，暂不逐字输出模型流。切换会话会在当前页面内保留各自草稿，刷新页面会丢弃未提交草稿。
 - 同一会话按入队顺序执行。网页若提示提交未确认，保留原文直接重试即可复用请求编号。脚本应保存 `--request-id`，同一编号与原文重发只取回原请求。用相同编号发送不同文本会返回 409。审批冲突时刷新并核对当前队首。
-- 设备有效期为 12 小时。浏览器凭据仅保存在当前标签页的 `sessionStorage` 中。退出请用菜单里的“退出此设备”，远端终端运行 `autodev3 logout`。关闭标签页不会主动撤销服务端凭据。服务重启后所有旧设备均需重新配对，已提交的历史、队列和原审批截止时间保留。
+- 设备有效期为 12 小时。浏览器凭据仅保存在当前标签页的 `sessionStorage` 中。退出请用菜单里的“退出此设备”，远端终端运行 `autodev3 logout`。终端收到撤销确认后才会删除本地凭据，断网时请恢复连接后重试。关闭标签页不会主动撤销服务端凭据。服务重启后所有旧设备均需重新配对，已提交的历史、队列和原审批截止时间保留。
 - `DENIED` 和 `TIMED_OUT` 会推进队列。`FAILED` 和 `UNKNOWN` 会暂停当前会话。请先检查模型服务、原请求及回执，需要继续其他工作时新建会话。恢复期间可能重新请求模型并产生费用，详见[恢复协议](CLOUD-RUNTIME.md#恢复协议)。
 
 ## 接入其他客户端
@@ -132,9 +142,17 @@ mkdir "$work/fixture"
 printf '%s\n' 'indigo voyage 7284' > "$work/fixture/README.md"
 npm install --prefix "$work/browser" playwright@1.61.1
 "$work/browser/node_modules/.bin/playwright" install chromium webkit
-autodev3 server --state-dir "$work/server" --workspace "$work/fixture" --approval --port 18080 &
-server_pid=$!
-# 看到监听地址后继续
-node docs/test-scripts/remote-browser-smoke.mjs http://127.0.0.1:18080 "$work/server" "$work/screens" "$work/browser/node_modules/playwright"
-kill "$server_pid"
+(
+  set -e
+  autodev3 server --state-dir "$work/server" --workspace "$work/fixture" --approval --port 0 > "$work/origin" &
+  server_pid=$!
+  trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+  for attempt in $(seq 1 100); do
+    [ -s "$work/origin" ] && break
+    kill -0 "$server_pid"
+    sleep 0.2
+  done
+  test -s "$work/origin"
+  node docs/test-scripts/remote-browser-smoke.mjs "$(head -n 1 "$work/origin")" "$work/server" "$work/screens" "$work/browser/node_modules/playwright"
+)
 ```

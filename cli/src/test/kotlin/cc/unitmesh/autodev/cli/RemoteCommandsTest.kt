@@ -11,10 +11,14 @@ class RemoteCommandsTest {
         for (value in listOf("attach", "attach ../bad", "attach main --json", "attach main --request-id key",
             "attach main --send hi --deny id", "attach main --status ../id", "pair --server http://localhost --json",
             "server --allow-write", "server --plugins anything", "server --allow-shell", "server --port 65536",
-            "server --approval --approval", "sessions --create other/project")) {
+            "server --approval --approval", "sessions --create other/project", "sessions --create _review",
+            "attach review-", "attach _", "attach main --status .unsafe", "attach main --deny bad-",
+            "attach main --approve ${"a".repeat(129)}", "sessions --create ${"a".repeat(65)}")) {
             assertFailsWith<IllegalArgumentException>(value) { RemoteArguments(value.split(' ')) }
         }
         assertEquals("--once", RemoteArguments(listOf("attach", "main", "--once")).action)
+        assertEquals("review.1", RemoteArguments(listOf("attach", "main", "--status", "review.1"))["--status"])
+        assertEquals("test.01", RemoteArguments(listOf("attach", "test.01")).session)
         assertEquals(18080, RemoteArguments(listOf("server")).port)
     }
 

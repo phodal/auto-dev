@@ -320,7 +320,9 @@ class SqliteDurableStore private constructor(
 
     /** Read-only discovery for the single-owner SQLite server. Authorization is checked by the host. */
     suspend fun sessionIds(principal: String? = null): List<String> = exclusive {
-        val where = if (principal == null) "" else "WHERE principal = ?"
+        // An interrupted acquire can leave a lease-only row before bind. It has no session to discover.
+        val where = if (principal == null) "WHERE principal IS NOT NULL OR header_json IS NOT NULL OR seq <> 0"
+            else "WHERE principal = ?"
         connection.prepareStatement("SELECT session_id FROM sessions $where ORDER BY session_id").use {
             if (principal != null) it.setString(1, principal)
             it.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(1)) } }

@@ -32,6 +32,7 @@ internal class RemoteClient(private val origin: String, private val token: Strin
         } catch (_: IOException) { throw IOException(label("remoteNetwork")) }
         when (val status = result.statusCode()) {
             304 -> return null
+            408, 429, in 500..599 -> throw IOException("${label("remoteHttp")} $status")
             401 -> error(label("remoteAuth"))
             404 -> error(label("remoteNotFound"))
             409 -> error(label("remoteConflict"))
@@ -83,7 +84,7 @@ internal class RemoteClient(private val origin: String, private val token: Strin
             revision = view.getValue("revision").jsonPrimitive.content
         }
         suspend fun decide(key: String, approved: Boolean): JsonObject {
-            require(key.matches(Regex("[A-Za-z0-9_-]{1,128}"))) { label("invalidOption") }
+            requireRemoteRequestId(key)
             return post("$submissions/$key/decision", buildJsonObject {
                 put("id", "decision-$key"); put("approved", approved)
             })

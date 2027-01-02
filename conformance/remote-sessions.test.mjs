@@ -108,8 +108,8 @@ test('distributed server, paired CLI, approval after restart and idempotent hand
   await pair(first.origin);
   assert.equal(await run(other,['sessions']),'main');
   assert.equal(await run(other,['sessions','--create','project']),'main\nproject');
-  const request = ['attach','main','--send','记住这条消息','--request-id','r1','--json'];
-  assert.equal(JSON.parse(await run(home,request)).requestId,'r1');
+  const request = ['attach','main','--send','记住这条消息','--request-id','review.1','--json'];
+  assert.equal(JSON.parse(await run(home,request)).requestId,'review.1');
   const pending = await first.wait('WAITING');
   assert.equal(pending.current.text,'记住这条消息');
   assert.deepEqual(JSON.parse(await run(other,['attach','main','--once','--json'])),pending);
@@ -124,16 +124,16 @@ test('distributed server, paired CLI, approval after restart and idempotent hand
   await pair(second.origin);
   const watcher = start(['attach','main'],other);
   await until(() => watcher.err.includes('记住这条消息'),'Interactive watcher did not show approval input');
-  watcher.process.stdin.write('/approve r1\n');
+  watcher.process.stdin.write('/approve review.1\n');
   await second.wait('COMPLETED');
   await until(() => watcher.out.includes('reply 1'),'Interactive client did not display the answer');
   watcher.process.stdin.end('/quit\n');
   assert.deepEqual(await watcher.closed,[0,null]);
   assert.equal(JSON.parse(await run(other,request)).answer,'reply 1');
-  await run(other,['attach','main','--send','changed','--request-id','r1'],{status:1});
-  assert.equal(JSON.parse(await run(home,['attach','main','--status','r1','--json'])).status,'COMPLETED');
-  assert.equal(await run(other,['attach','main','--approve','r1']),'DUPLICATE');
-  await run(other,['attach','main','--deny','r1'],{status:1});
+  await run(other,['attach','main','--send','changed','--request-id','review.1'],{status:1});
+  assert.equal(JSON.parse(await run(home,['attach','main','--status','review.1','--json'])).status,'COMPLETED');
+  assert.equal(await run(other,['attach','main','--approve','review.1']),'DUPLICATE');
+  await run(other,['attach','main','--deny','review.1'],{status:1});
   await run(home,['attach','main','--send','second','--request-id','r2']);
   await second.wait('WAITING','r2');
   await run(other,['attach','main','--deny','r2']);
@@ -163,4 +163,35 @@ test('workspace is opt-in and only the four read tools reach the model', {timeou
   await server.wait('COMPLETED');
   assert.deepEqual(calls[0].body.tools.map(tool => tool.function.name).sort(),['find','grep','ls','read']);
   await server.stop();
+});
+
+test('interactive attach reconnects after proxy errors and logout remains retryable', {timeout:60000}, async t => {
+  const {other,run,start} = await fixture(t);
+  let polls = 0, exits = 0;
+  const proxy = createServer((req, res) => {
+    req.resume();
+    if (req.url === '/v1/pair') return res.end(JSON.stringify({token: 'a'.repeat(43)}));
+    if (req.url === '/v1/logout') return res.writeHead(++exits === 1 ? 503 : 204).end();
+    if (req.url !== '/v1/sessions/main') return res.writeHead(404).end();
+    if (++polls === 2) return res.writeHead(502).end();
+    const messages = polls > 2 ? [{role:'assistant', text:'reconnected'}] : [];
+    res.end(JSON.stringify({id:'main', revision:polls, messages, current:null, queued:0}));
+  });
+  proxy.listen(0,'127.0.0.1');
+  await once(proxy,'listening');
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  await run(other,['pair','--server',`http://127.0.0.1:${proxy.address().port}`],{input:'fixture\n'});
+  const watcher = start(['attach','main'],other);
+  await until(() => {
+    assert.equal(watcher.process.exitCode, null, watcher.err);
+    return watcher.out.includes('reconnected');
+  }, 'Interactive attach did not recover from a 502');
+  assert.match(watcher.err,/正在重连/);
+  watcher.process.stdin.end('/quit\n');
+  assert.deepEqual(await watcher.closed,[0,null]);
+  await run(other,['logout'],{status:1});
+  assert((await readdir(other)).includes('device.json'));
+  await run(other,['logout']);
+  assert.equal(exits,2);
+  assert(!(await readdir(other)).includes('device.json'));
 });

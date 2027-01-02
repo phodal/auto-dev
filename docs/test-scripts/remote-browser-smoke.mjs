@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 const [origin, home, output, packageDir] = process.argv.slice(2);
@@ -38,11 +39,29 @@ async function open(engine, options, name) {
   await layout(page);
   return page;
 }
-const waitForReply = async (page, count) => {
-  await page.waitForFunction(n => document.querySelectorAll('.assistant').length === n || document.getElementById('status').textContent.includes('失败'), count, {timeout: 210000});
-  assert.equal(await page.locator('.assistant').count(), count);
-  return (await page.locator('.assistant p').last().innerText()).trim();
-};
+async function completedReply(requestId) {
+  const end = Date.now() + 210000;
+  while (Date.now() < end) {
+    const result = JSON.parse(run('attach', 'main', '--status', requestId, '--json'));
+    assert.equal(result.requestId, requestId);
+    if (result.status === 'COMPLETED') {
+      assert(result.answer?.trim(), 'Expected a final assistant reply');
+      return result.answer.trim();
+    }
+    assert(['QUEUED','READY','WAITING','RUNNING','VERIFYING'].includes(result.status), result.status);
+    await delay(1000);
+  }
+  throw Error(`Request ${requestId} did not finish`);
+}
+async function verifyReply(page, turn, answer) {
+  // A tool turn may include intermediate assistant text. Check the final reply after this user turn.
+  await page.waitForFunction(({turn, answer}) => {
+    const log = document.getElementById('messages');
+    const last = log.lastElementChild;
+    return log.querySelectorAll('.user').length === turn && last?.classList.contains('assistant') &&
+      last.querySelector('p').textContent.trim() === answer;
+  }, {turn, answer});
+}
 try {
   const phone = await open(webkit, devices['iPhone 13'], 'phone');
   const desktop = await open(chromium, {viewport: {width:1280,height:800}}, 'desktop');
@@ -61,30 +80,35 @@ try {
   await capture(phone, 'phone-approve');
   await desktop.context().setOffline(true);
   await phone.locator('#approve').click();
-  const answer = await waitForReply(phone, 1);
+  const answer = await completedReply('first');
+  await verifyReply(phone, 1, answer);
   assert.match(answer,/WX-7429/);
   console.log('phone approved submitted request, provider returned the code');
   await desktop.getByText('正在重连').waitFor();
   await desktop.context().setOffline(false);
-  assert.equal(await waitForReply(desktop, 1), answer);
+  await verifyReply(desktop, 1, answer);
   await phone.reload();
-  assert.equal(await waitForReply(phone, 1), answer);
+  await verifyReply(phone, 1, answer);
   const second = '刚才的交接编号是什么？只回复编号。';
   await send(desktop, second);
   await phone.locator('#approval').waitFor();
+  const recallId = await phone.locator('#requestId').textContent();
   await phone.locator('#approve').click();
-  const recalled = await waitForReply(desktop, 2);
+  const recalled = await completedReply(recallId);
+  await verifyReply(desktop, 2, recalled);
   assert.match(recalled,/WX-7429/);
-  assert.equal(await waitForReply(phone, 2), recalled);
+  await verifyReply(phone, 2, recalled);
   console.log('desktop reconnected, mobile reloaded, conversation recalled on both');
   await send(phone, '请读取 README.md，原样回复文件里的一行内容。');
   await desktop.locator('#approval').waitFor();
   await capture(phone, 'phone-handoff');
   await capture(desktop, 'desktop-handoff');
+  const readId = await desktop.locator('#requestId').textContent();
   await desktop.locator('#approve').click();
-  const readback = await waitForReply(phone, 3);
+  const readback = await completedReply(readId);
+  await verifyReply(phone, 3, readback);
   assert.match(readback,/indigo voyage 7284/);
-  assert.equal(await waitForReply(desktop,3), readback);
+  await verifyReply(desktop, 3, readback);
   for (const [name,page] of [['desktop', desktop],['phone',phone]]) {
     await layout(page);
     await capture(page,name+'-chat');
@@ -93,13 +117,16 @@ try {
   await phone.locator('#prompt').fill('草稿不应串到另一个会话');
   await phone.locator('#showMenu').click();
   await phone.locator('#create').click();
-  await phone.locator('#newId').fill('review');
+  await phone.locator('#newId').fill('_review');
+  await phone.locator('#confirm').click();
+  await phone.getByText('请检查会话名称，首尾须为英文字母或数字。').waitFor();
+  await phone.locator('#newId').fill('review.1');
   await phone.locator('#confirm').click();
   await phone.locator('#empty').waitFor();
   assert.equal(await phone.locator('#prompt').inputValue(), '');
   // Simulate a lost acknowledgement after the server has already accepted the request.
   const sent = [];
-  await phone.route('**/sessions/review/submissions', async route => {
+  await phone.route('**/sessions/review.1/submissions', async route => {
     sent.push(route.request().postDataJSON().requestId);
     if (sent.length > 1) return route.continue();
     const response = await route.fetch();
@@ -110,6 +137,13 @@ try {
   await phone.locator('#prompt').fill(literal);
   await phone.locator('#send').click();
   await phone.getByText('提交未确认，直接重试会保留请求编号。').waitFor();
+  // A temporary proxy error must not replace the unresolved submission notice.
+  await phone.route('**/sessions/review.1', route => route.fulfill({status: 502}), {times: 1});
+  await phone.locator('#pollError').waitFor();
+  assert.match(await phone.locator('#pollError').textContent(), /502/);
+  await phone.locator('#pollError').waitFor({state:'hidden'});
+  await phone.locator('#connection[data-online=true]').waitFor();
+  assert.match(await phone.locator('#problem').textContent(), /提交未确认/);
   assert.equal(await phone.locator('#prompt').inputValue(), literal);
   await phone.locator('#send').click();
   await phone.locator('#approval').waitFor();
@@ -118,7 +152,7 @@ try {
   assert.equal(sent[0], sent[1]);
   assert.equal(await phone.locator('#original').textContent(), literal);
   assert.equal(await phone.locator('#original strong').count(), 0);
-  await desktop.locator('nav button[title="review"][data-waiting="true"]').waitFor({timeout:20000});
+  await desktop.locator('nav button[title="review.1"][data-waiting="true"]').waitFor({timeout:20000});
   assert.equal(await desktop.locator('#title').innerText(), 'main');
   assert.equal(await desktop.locator('#approval').isVisible(),false);
   const portrait = phone.viewportSize();
@@ -130,7 +164,7 @@ try {
   await layout(phone);
   await phone.setViewportSize({width:320,height:568});
   await layout(phone);
-  run('attach','review','--send','队列里第二条','--request-id','behind');
+  run('attach','review.1','--send','队列里第二条','--request-id','behind');
   await phone.getByText('另有 1 条消息排队中').waitFor();
   assert.equal(await phone.locator('#original').textContent(), literal);
   await phone.locator('#deny').click();
@@ -139,7 +173,7 @@ try {
   await phone.getByText('上一次请求已拒绝').waitFor();
   await phone.locator('#showMenu').click();
   await phone.getByRole('button',{name:'main',exact:true}).click();
-  await waitForReply(phone,3);
+  await verifyReply(phone, 3, readback);
   assert.equal(await phone.locator('#prompt').inputValue(), '草稿不应串到另一个会话');
   await phone.locator('#showMenu').click();
   await phone.locator('#logout').click();

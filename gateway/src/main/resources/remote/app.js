@@ -69,7 +69,7 @@ function reset(message = '') {
   delete el('sessions').dataset.ids;
   el('app').hidden = true;
   el('login').hidden = false;
-  for (const id of ['model', 'title', 'messages', 'original', 'sessions', 'requestId', 'problem', 'status']) el(id).replaceChildren();
+  for (const id of ['model', 'title', 'messages', 'original', 'sessions', 'requestId', 'problem', 'pollError', 'status']) el(id).replaceChildren();
   el('prompt').value = el('code').value = el('newId').value = '';
   el('pairError').textContent = message;
   el('code').focus();
@@ -99,7 +99,7 @@ function select(id) {
   el('messages').replaceChildren();
   el('prompt').value = draft().text;
   el('problem').textContent = draft().retry ? '上一次提交未确认，原文重试会保留请求编号。' : '';
-  el('status').textContent = el('original').textContent = '';
+  el('status').textContent = el('original').textContent = el('pollError').textContent = '';
   el('empty').hidden = el('approval').hidden = true;
   connection(false, '连接中');
   resize();
@@ -201,11 +201,12 @@ async function refresh() {
       render(result.data);
       etag = result.tag;
     }
+    el('pollError').textContent = '';
     connection(true, '已连接');
   } catch (error) {
     if (signal.aborted) return;
     connection(false, '正在重连');
-    if (error instanceof HttpError) el('problem').textContent = error.message;
+    el('pollError').textContent = error instanceof HttpError ? error.message : '';
     delay = 3000;
   } finally {
     if (!signal.aborted && token) refreshTimer = setTimeout(refresh, delay);
@@ -253,7 +254,10 @@ el('cancel').onclick = () => el('newSession').close();
 el('newForm').onsubmit = async event => {
   event.preventDefault();
   const id = el('newId').value.trim();
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) { el('createError').textContent = '请检查会话名称。'; return; }
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/.test(id)) {
+    el('createError').textContent = '请检查会话名称，首尾须为英文字母或数字。';
+    return;
+  }
   const version = generation;
   el('confirm').disabled = true;
   try {
@@ -261,7 +265,9 @@ el('newForm').onsubmit = async event => {
     if (generation !== version || !el('newSession').open) return;
     el('newSession').close();
     select(id);
-  } catch { el('createError').textContent = '创建失败，请检查网络后重试。'; }
+  } catch (error) {
+    el('createError').textContent = error instanceof HttpError ? error.message : '创建失败，请检查网络后重试。';
+  }
   finally { el('confirm').disabled = false; }
 };
 el('prompt').oninput = () => {

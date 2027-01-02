@@ -71,6 +71,7 @@
           <div class="row"><small id="requestId"></small><button id="deny" class="outline">拒绝</button><button id="approve" class="primary">批准执行</button></div>
         </section>
         <div id="status" role="status"></div>
+        <div id="pollError" role="status" class="error"></div>
         <div id="problem" role="alert" class="error"></div>
         <form id="compose">
           <textarea id="prompt" rows="1" aria-label="消息" placeholder="发送消息…" maxlength="32000" required></textarea>
@@ -85,7 +86,7 @@
       <h2 id="newTitle">新建会话</h2>
       <label for="newId">会话名称</label>
       <input id="newId" maxlength="64" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="例如 project-review">
-      <p>使用英文字母、数字、短横线或下划线，最多 64 个字符。</p>
+      <p>最多 64 个字符，首尾用英文字母或数字，中间也可用点号、短横线和下划线。</p>
       <p id="createError" role="alert" class="error"></p>
       <div class="row"><button type="button" id="cancel" class="outline">取消</button><button class="primary" id="confirm">创建</button></div>
     </form>

@@ -1,6 +1,7 @@
 package cc.unitmesh.autodev.gateway
 
 import cc.unitmesh.autodev.ai.Message
+import cc.unitmesh.autodev.coding.session.isValidSessionId
 import cc.unitmesh.autodev.host.jvm.supervisor.HostFactory
 import cc.unitmesh.autodev.host.jvm.supervisor.RequestSummary
 import cc.unitmesh.autodev.host.jvm.supervisor.SessionSpec
@@ -69,6 +70,8 @@ internal class Pairing(private val local: String, private val clock: () -> Long 
     val id: String, val revision: Long, val messages: List<ChatLine>, val current: RequestSummary?, val queued: Int,
 )
 
+fun isPersonalSessionId(id: String): Boolean = id.length <= 64 && isValidSessionId(id)
+
 internal class PersonalSessions(
     private val store: SqliteDurableStore, private val template: SessionSpec,
     factory: HostFactory, val pairing: Pairing,
@@ -91,7 +94,7 @@ internal class PersonalSessions(
     }
 
     suspend fun create(id: String) = provisionLock.withLock {
-        require(id.matches(Regex("[A-Za-z0-9_-]{1,64}")))
+        require(isPersonalSessionId(id))
         supervisor.provision(template.copy(sessionId = id))
     }
 
