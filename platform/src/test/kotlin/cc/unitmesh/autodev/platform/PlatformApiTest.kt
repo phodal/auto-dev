@@ -91,6 +91,8 @@ class PlatformApiTest {
         assertTrue(metrics.bodyAsText().contains("autodev_agents"))
         val catalog = client.get("/api/v1/provider-catalog")
         assertTrue(catalog.bodyAsText().contains("gemini"))
+        assertTrue(catalog.bodyAsText().contains("deepseek"))
+        assertTrue(catalog.bodyAsText().contains("https://api.deepseek.com"))
         val memory = client.post("/api/v1/orgs/$org/projects/$project/memory-stores") {
             header(HttpHeaders.Authorization, "Bearer $token")
             contentType(ContentType.Application.Json)

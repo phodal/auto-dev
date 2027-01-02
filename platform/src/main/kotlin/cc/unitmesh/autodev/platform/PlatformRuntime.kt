@@ -659,14 +659,15 @@ class PlatformRuntime(
 
     private fun resolveModel(orgId: String, compiled: CompiledAgentConfig): Model {
         val provider = service.store.list("provider", orgId).firstOrNull { it.data.str("name") == compiled.provider }
-            ?: return Model(compiled.model, compiled.provider, "openai-completions")
-        val api = provider.data.str("api") ?: "openai-completions"
-        val baseUrl = provider.data.str("base_url")
+        val catalog = ProviderCatalog.find(compiled.provider)
+        val api = provider?.data?.str("api") ?: catalog?.api ?: "openai-completions"
+        val baseUrl = provider?.data?.str("base_url")?.takeIf { it.isNotBlank() } ?: catalog?.baseUrl
         return Model(buildJsonObject {
             put("id", compiled.model)
             put("provider", compiled.provider)
             put("api", api)
             if (baseUrl != null) put("baseUrl", baseUrl)
+            if (compiled.provider.equals("deepseek", ignoreCase = true)) put("reasoning", true)
         })
     }
 

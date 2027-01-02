@@ -61,15 +61,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
             call.respond(service.issuePersonalKey(principal, call.receive<JsonObject>().str("name") ?: "personal"))
         }
         get("/api/v1/provider-catalog") {
-            call.respond(JsonArray(listOf(
-                jsonOf("name" to "openai", "api" to "openai-completions"),
-                jsonOf("name" to "anthropic", "api" to "anthropic-messages"),
-                jsonOf("name" to "openrouter", "api" to "openai-completions"),
-                jsonOf("name" to "gemini", "api" to "google-generative", "base_url" to "https://generativelanguage.googleapis.com/v1beta"),
-                jsonOf("name" to "bedrock", "api" to "bedrock-converse"),
-                jsonOf("name" to "ollama", "api" to "openai-completions", "base_url" to "http://127.0.0.1:11434/v1"),
-                jsonOf("name" to "litellm", "api" to "openai-completions"),
-            )))
+            call.respond(ProviderCatalog.json())
         }
         post("/api/v1/orgs/{org}/otel-exporters") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
@@ -118,7 +110,7 @@ fun Application.platformApi(service: PlatformService, runtime: PlatformRuntime) 
         post("/api/v1/orgs/{org}/model-providers") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)
             val body = call.receive<JsonObject>()
-            call.respond(service.createProvider(principal, body.str("name")!!, body.str("api") ?: "openai-completions", body.str("base_url")!!, body.str("secret_id")))
+            call.respond(service.createProvider(principal, body.str("name")!!, body.str("api"), body.str("base_url"), body.str("secret_id")))
         }
         post("/api/v1/orgs/{org}/model-providers/{id}/models") {
             val principal = org(service, call.request.header(HttpHeaders.Authorization), call.parameters["org"]!!)

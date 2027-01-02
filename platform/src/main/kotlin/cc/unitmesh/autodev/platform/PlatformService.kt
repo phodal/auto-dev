@@ -136,10 +136,18 @@ class PlatformService(
         return data
     }
 
-    fun createProvider(principal: Principal, name: String, api: String, baseUrl: String, secretId: String?): JsonObject {
+    fun createProvider(principal: Principal, name: String, api: String?, baseUrl: String?, secretId: String?): JsonObject {
         requireAdmin(principal)
+        val catalog = ProviderCatalog.find(name)
+        val resolvedApi = api?.takeIf { it.isNotBlank() } ?: catalog?.api ?: "openai-completions"
+        val resolvedBase = baseUrl?.takeIf { it.isNotBlank() } ?: catalog?.baseUrl
+            ?: throw PlatformException(400, "base_url is required")
+        if (secretId != null) {
+            val secret = store.get("secret", secretId) ?: throw PlatformException(404, "Secret not found")
+            if (secret.orgId != principal.orgId) throw PlatformException(404, "Secret not found")
+        }
         val id = newId("mpc")
-        val data = jsonOf("id" to id, "name" to name, "api" to api, "base_url" to baseUrl, "secret_id" to secretId)
+        val data = jsonOf("id" to id, "name" to name, "api" to resolvedApi, "base_url" to resolvedBase, "secret_id" to secretId)
         store.put("provider", id, data, principal.orgId)
         return data
     }

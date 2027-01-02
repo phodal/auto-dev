@@ -24,6 +24,31 @@ docker compose -f compose.platform.yaml up --build
 
 打开 [http://127.0.0.1:8080](http://127.0.0.1:8080) 使用控制台。首次部署调用 `POST /api/v1/bootstrap`。
 
+## DeepSeek
+
+平台通过 DeepSeek 的 OpenAI 兼容接口访问模型。`GET /api/v1/provider-catalog` 中的 `deepseek` 项默认 `api` 为 `openai-completions`，`base_url` 为 `https://api.deepseek.com`，默认模型为 `deepseek-flash`。创建组织供应商时可以省略 `api` 和 `base_url`，平台会填入上述默认值。
+
+密钥只通过组织 secret 保存，再把 `secret_id` 绑到供应商。宿主在模型请求里注入凭据，事件、日志和控制台响应都不回显密钥。供应商必须 grant 给项目后，Agent 才能使用。
+
+```sh
+# 去掉 --faux 后启动平台，再用组织管理员 token 配置
+curl -s http://127.0.0.1:8080/api/v1/provider-catalog
+# POST /api/v1/orgs/{org}/secrets  {"name":"deepseek","value":"<从环境或密钥库读取>"}
+# POST /api/v1/orgs/{org}/model-providers  {"name":"deepseek","secret_id":"<secret-id>"}
+# POST /api/v1/orgs/{org}/projects/{project}/grants  {"kind":"provider","resource_id":"<provider-id>"}
+```
+
+Agent 配置示例见 [`examples/platform-agent/deepseek-agent.json`](../examples/platform-agent/deepseek-agent.json)：
+
+```json
+{
+  "instruction": "You are an engineering assistant. Answer clearly.",
+  "model": { "provider_config": "deepseek", "name": "deepseek-flash" }
+}
+```
+
+本地 CLI 仍可用仓库根目录的 `.env` 与 `DEEPSEEK_API_KEY`，见[使用说明](usage.md)。平台路径不读取该文件，只使用组织 secret。真实模型验收可运行 `python3 docs/test-scripts/autodev4-platform-deepseek-smoke.py`，脚本只从环境读取密钥，默认测试与 CI 不执行该付费调用。
+
 ## 机器
 
 自带机器先在 API 创建记录，保存一次性 token，再在目标机器运行：
@@ -68,4 +93,4 @@ Slack、Discord、GitHub 集成会把供应商事件归一成 Agent 输入，并
 
 ## 验收范围
 
-`:platform:test` 覆盖初始化、个人与组织 API Key、密钥轮换、grant、离线机器拒绝、配置热更新、输入排队/插话/取消/定时、记忆读写、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程、自定义工具、提问、always_ask、always_deny、MCP 客户端、子 Agent、Webhook、事件流、预算拦截和 Bedrock 签名。`:worker:test` 覆盖守护进程的文件与进程作业。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队，取消只作用于尚未投递的输入。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
+`:platform:test` 覆盖初始化、个人与组织 API Key、密钥轮换、grant、离线机器拒绝、配置热更新、输入排队/插话/取消/定时、记忆读写、Agent 消息、机器池工具、Cron 表达式、Discord 与自定义集成、后台进程、自定义工具、提问、always_ask、always_deny、MCP 客户端、子 Agent、Webhook、事件流、预算拦截、Bedrock 签名，以及 DeepSeek 目录、默认端点、配置编译和密钥注入。`:worker:test` 覆盖守护进程的文件与进程作业。`:ai:jvmTest` 覆盖 Gemini `generateContent` 映射。真实模型、真实 Slack/Discord/GitHub App、真实第三方沙箱账号需要另行验收。集成入口把 Slack、Discord、GitHub 和自定义事件映射为启动或输入；配置了 `signing_secret` 时校验 HMAC。供应商 OAuth 需在部署时补上真实凭据。Gemini 使用 `google-generative`，DeepSeek 使用 OpenAI 兼容的 `openai-completions`，Bedrock 由平台注入 Converse + SigV4 流。控制台可以创建 Agent、查看事件与工具调用、处理审批，并登记机器和密钥。排队输入在当前回合结束后投递，插话会作为下一回合立即入队，取消只作用于尚未投递的输入。回合完成后，事件流会写出 `assistant_message`。事件、附件和自定义工具结果都按项目校验归属。供应商 `secret_id` 由宿主注入模型请求，不进入事件或日志。
