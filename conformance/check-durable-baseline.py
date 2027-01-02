@@ -59,6 +59,7 @@ CONTRACTS = {
         ],
         "host.jvm.SessionSupervisorTest": [
             "serviceShutdownReleasesTheLeaseAndRetainsTheOriginalSubmission",
+            "sqliteShutdownDuringReadAndItsReplayKeepsTheChildClaimable",
             "fullSchedulerKeepsItsPositionWhenTheOldestSessionCannotBeOpened",
             "supervisedEffectsInOneBatchWaitForThePreviousReceipt",
             "redeliveryCannotAcknowledgeAnAnswerFromADifferentBranch",

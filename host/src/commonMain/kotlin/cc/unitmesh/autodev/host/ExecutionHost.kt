@@ -509,6 +509,8 @@ class ExecutionHost(
                 registration?.effect == Effect.READ && bound != null -> try {
                     bound.execute(call.id, call.arguments, signal) { }
                 } catch (failure: Exception) {
+                    // Service shutdown during replay must not journal a synthetic tool error.
+                    currentCoroutineContext().ensureActive()
                     replayFailed = true
                     ToolResult.text(failure.message ?: "Read tool replay failed")
                 }
@@ -619,7 +621,11 @@ class ExecutionHost(
                     )
                 }
             } catch (failure: Throwable) {
-                runtime.runner.interrupt(runtime.lease, id, args)
+                // A stopped supervisor hands an unfinished read to the next lease. Interrupt is
+                // terminal and would make the original call id impossible to claim on redelivery.
+                val handoff = runtime.supervisedRequest != null && registration.effect == Effect.READ &&
+                    !currentCoroutineContext().isActive && !signal.aborted
+                if (!handoff) runtime.runner.interrupt(runtime.lease, id, args)
                 throw failure
             }
         }

@@ -8,8 +8,10 @@ import cc.unitmesh.autodev.durable.workflow.Decision
 import cc.unitmesh.autodev.durable.workflow.Delivery
 import cc.unitmesh.autodev.host.*
 import cc.unitmesh.autodev.host.jvm.supervisor.*
+import cc.unitmesh.autodev.storage.sqlite.SqliteDurableStore
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
@@ -45,6 +47,70 @@ class SessionSupervisorTest {
             assertEquals(1, store.readEntries("session").count { (it.entry["message"] as? JsonObject)?.string("role") == "user" })
             assertTrue(store.unfinishedTasks("session").isEmpty())
         }
+    }
+
+    @Test fun sqliteShutdownDuringReadAndItsReplayKeepsTheChildClaimable() = runBlocking {
+        val home = Files.createTempDirectory("read-handoff-")
+        try {
+            val file = home.resolve("state.sqlite")
+            val reads = AtomicInteger()
+            val permissions = AtomicInteger()
+            val models = AtomicInteger()
+            var original: String? = null
+            repeat(3) { generation ->
+                SqliteDurableStore.open(file).use { store ->
+                    val entered = CompletableDeferred<Unit>()
+                    val read = AgentTool(ToolDeclaration("read", "read", buildJsonObject { put("type", "object") })) {
+                        _, _, _, _ ->
+                        reads.incrementAndGet()
+                        entered.complete(Unit)
+                        if (generation < 2) awaitCancellation()
+                        ToolResult.text("recovered value")
+                    }
+                    val service = SessionSupervisor(store, HostFactory {
+                        HostCapabilities(model, ModelStream { request, _ ->
+                            if (models.getAndIncrement() == 0) Message.assistant(model,
+                                listOf(ToolCall("read-1", "read", buildJsonObject {}).fields), StopReason.TOOL_USE)
+                            else {
+                                val result = request.messages.last { it.role == "toolResult" }
+                                assertEquals("recovered value", result.text)
+                                assertEquals(JsonPrimitive(false), result.fields["isError"])
+                                reply
+                            }
+                        }, listOf(Registration(read, Effect.READ, "1")), Authorizer {
+                            permissions.incrementAndGet()
+                            Permission.Allow
+                        })
+                    })
+                    if (generation == 0) {
+                        service.provision(spec)
+                        service.submit("session", "alice", "r", "read a file")
+                    }
+                    if (generation < 2) {
+                        val job = launch { service.drainOnce() }
+                        try { withTimeout(5_000) { entered.await() } } finally { job.cancelAndJoin() }
+                        val pending = checkNotNull(store.findSubmission("session", "r"))
+                        assertEquals("pending", pending.string("status"))
+                        if (generation == 0) original = pending.string("attemptId")
+                        assertEquals(original, pending.string("attemptId"))
+                        assertEquals(TaskStatus.RUNNING, store.lookupTask("session", "read-1")?.status)
+                        assertTrue(store.readEntries("session").none {
+                            (it.entry["message"] as? JsonObject)?.string("role") == "toolResult"
+                        })
+                    } else {
+                        assertEquals(1, service.drainOnce())
+                        val done = checkNotNull(service.status("session", "alice", "r"))
+                        assertEquals("COMPLETED", done.status)
+                        assertEquals(original, done.attemptId)
+                        assertEquals(TaskStatus.COMPLETED, store.lookupTask("session", "read-1")?.status)
+                        assertTrue(store.unfinishedTasks("session").isEmpty())
+                        assertEquals(3, permissions.get())
+                        assertEquals(3, reads.get())
+                        assertEquals(2, models.get())
+                    }
+                }
+            }
+        } finally { home.toFile().deleteRecursively() }
     }
 
     @Test fun supervisedEffectsInOneBatchWaitForThePreviousReceipt() = runBlocking {
